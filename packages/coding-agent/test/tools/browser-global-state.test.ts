@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "../../src/config/settings";
+import { createBrowserPrelude } from "../../src/tools/browser";
 import * as launch from "../../src/tools/browser/launch";
 import {
 	collectOrphanTargets,
@@ -11,6 +13,8 @@ import {
 } from "../../src/tools/browser/orphan-registry";
 import { acquireBrowser, browserKey, type BrowserHandle, releaseBrowser } from "../../src/tools/browser/registry";
 import * as shared from "../../src/tools/browser/shared-daemon";
+import * as supervisor from "../../src/tools/browser/tab-supervisor";
+import type { ToolSession } from "../../src/tools/index";
 
 const roots: string[] = [];
 
@@ -35,6 +39,47 @@ describe("global browser state", () => {
 		expect(global).not.toBe(project);
 		expect(headed).not.toBe(global);
 		expect(browserKey({ kind: "headless", headless: true, globalState: false })).toBe(project);
+	});
+
+	it.each([undefined, false])("rejects automatic Tern reuse with globalState=%s", async globalState => {
+		const env = {
+			TERN_PANE_SOCKET: process.env.TERN_PANE_SOCKET,
+			TERN_PANE: process.env.TERN_PANE,
+			PI_BROWSER_TERN: process.env.PI_BROWSER_TERN,
+			PI_BROWSER_RELAY: process.env.PI_BROWSER_RELAY,
+		};
+		process.env.TERN_PANE_SOCKET = "/tmp/omp-global-state.sock";
+		process.env.TERN_PANE = "42";
+		process.env.PI_BROWSER_TERN = "1";
+		process.env.PI_BROWSER_RELAY = "0";
+		const existing = spyOn(supervisor, "getTab").mockReturnValue({
+			kindTag: "headless",
+			browser: { kind: { kind: "headless", headless: true, globalState: true } },
+		} as unknown as supervisor.TabSession);
+		const executable = spyOn(launch, "ensureChromiumExecutable").mockRejectedValue(new Error("unexpected launch"));
+		try {
+			const session: ToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated({ "browser.enabled": true, "browser.relay": false, "browser.cmux": false }),
+			};
+			await expect(
+				createBrowserPrelude(session).invoke(
+					{ action: "open", name: "global-profile", ...(globalState === undefined ? {} : { globalState }) },
+					{ session, toolCallId: `browser-global-reuse-${crypto.randomUUID()}` },
+				),
+			).rejects.toThrow("is bound to a different browser");
+			expect(executable).not.toHaveBeenCalled();
+		} finally {
+			existing.mockRestore();
+			executable.mockRestore();
+			for (const [key, value] of Object.entries(env)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
 	});
 
 	it("fails instead of substituting a temporary profile when the global broker is unavailable", async () => {

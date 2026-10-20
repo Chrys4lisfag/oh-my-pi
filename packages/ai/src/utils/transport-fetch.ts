@@ -22,8 +22,8 @@ type TransportFetch = FetchImpl & {
 /**
  * What makes a built transport reusable. Everything the closure captures must
  * appear here: the provider (proxy lookup, cowork base fetch), the api (base
- * fetch selection) and the model's TLS opt-in. A fetch built for one model is
- * NOT valid for another — reusing it silently dropped the second model's
+ * fetch selection), base URL (dispatch-origin cache), and the model's TLS opt-in.
+ * A fetch built for one model is not valid for another: stale reuse dropped
  * `tls.rejectUnauthorized`, so a session that started on an ordinary model and
  * switched (`set_model`, role cycling, retry fallback) to a bare-IP gateway
  * kept failing `ERR_TLS_CERT_ALTNAME_INVALID` with the opt-in configured.
@@ -34,6 +34,7 @@ function transportIdentity(model: Model<Api>): string {
 	return [
 		model.provider,
 		model.id,
+		model.baseUrl,
 		model.api,
 		model.tls?.rejectUnauthorized === false ? "insecure-tls" : "",
 		noLogIdentity,
@@ -81,6 +82,9 @@ export function transportFetch(model: Model<Api>, fetchImpl: FetchImpl | undefin
 
 	const fetch: TransportFetch = async (input, init) => {
 		await assertConfiguredNoLogRequest(input, init, configuredExtraBody);
+		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
+			recordDispatchOrigin(model, input);
+		}
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
@@ -95,6 +99,40 @@ export function transportFetch(model: Model<Api>, fetchImpl: FetchImpl | undefin
 	// Keep the unwrapped base so a later model can rebuild without layering.
 	if (unwrapped !== undefined) fetch[TRANSPORT_FETCH_BASE] = unwrapped;
 	return fetch;
+}
+
+const dispatchOrigins = new Map<string, string>();
+const DISPATCH_ORIGIN_CACHE_MAX = 1024;
+
+function dispatchKey(model: Model<Api>): string {
+	return `${model.provider}\u0000${model.baseUrl}`;
+}
+
+function recordDispatchOrigin(model: Model<Api>, input: string | URL | Request): void {
+	let origin: string;
+	try {
+		origin = new URL(input instanceof Request ? input.url : input).origin;
+	} catch {
+		return;
+	}
+	const key = dispatchKey(model);
+	if (dispatchOrigins.get(key) === origin) return;
+	if (dispatchOrigins.size >= DISPATCH_ORIGIN_CACHE_MAX) dispatchOrigins.clear();
+	dispatchOrigins.set(key, origin);
+}
+
+/**
+ * Origin of the last inference request {@link model} actually sent, after
+ * every dispatch-time rewrite (credential endpoints, env overrides, regional
+ * hosts); `undefined` before its first request.
+ */
+export function lastDispatchOrigin(model: Model<Api>): string | undefined {
+	return dispatchOrigins.get(dispatchKey(model));
+}
+
+/** Test hook: forgets every recorded dispatch origin. */
+export function resetDispatchOriginsForTesting(): void {
+	dispatchOrigins.clear();
 }
 
 /** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */

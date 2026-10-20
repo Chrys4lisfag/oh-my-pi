@@ -1741,9 +1741,9 @@ describe("ModelRegistry", () => {
 			expect(new Set(cacheIds).size).toBe(2);
 		});
 
-		test("isolates configured discovery cache when provider base URL changes", async () => {
-			const baseA = "https://provider-a.example.com/v1";
-			const baseB = "https://provider-b.example.com/v1";
+		test.each([true, false])("isolates configured discovery endpoint caches with injectV1=%s", async injectV1 => {
+			const baseA = injectV1 ? "https://provider-a.example.com/v1" : "https://provider.example.com/root";
+			const baseB = injectV1 ? "https://provider-b.example.com/v1" : "https://provider.example.com/root/v1";
 			const requestedUrls: string[] = [];
 			const fetchMock: FetchImpl = async input => {
 				const url = String(input);
@@ -1762,7 +1762,7 @@ describe("ModelRegistry", () => {
 						baseUrl,
 						apiKey: "TEST_KEY",
 						api: "openai-completions",
-						discovery: { type: "openai-models-list" },
+						discovery: { type: "openai-models-list", injectV1 },
 						models: [],
 					},
 				});
@@ -1781,9 +1781,9 @@ describe("ModelRegistry", () => {
 			expect(requestedUrls).toEqual([`${baseA}/models`, `${baseB}/models`]);
 		});
 
-		test("preserves discovery query routing and isolates query-specific caches", async () => {
+		test.each([true, false])("isolates discovery query routing with injectV1=%s", async injectV1 => {
 			const inferenceBaseUrl = "https://example.com/v1/oneapi/proxy/11";
-			const discoveryBaseUrl = "https://catalog.example.com/v1";
+			const discoveryBaseUrl = injectV1 ? "https://catalog.example.com/v1" : "https://catalog.example.com/bare";
 			const requestedUrls: string[] = [];
 			const fetchMock: FetchImpl = async input => {
 				const url = String(input);
@@ -1804,6 +1804,7 @@ describe("ModelRegistry", () => {
 						api: "openai-completions",
 						discovery: {
 							type: "openai-models-list",
+							injectV1,
 							baseUrl: `${discoveryBaseUrl}?signature=a%20~&tenant=${tenant}`,
 						},
 						models: [],

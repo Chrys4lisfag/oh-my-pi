@@ -70,7 +70,7 @@ import {
 	getOrCreateAdvisorProviderSessionId,
 	isAdvisorInterruptImmuneTurnActive,
 	isClassifierRefusal,
-	isInterruptingSeverity,
+	meetsAdvisorSeverity,
 	quarantineAdvisorUnsafeOutput,
 	resolveAdvisorDeliveryChannel,
 	slugifyAdvisorName,
@@ -134,6 +134,7 @@ import { buildSessionMetadata } from "./session-metadata";
 import type { YieldQueue } from "./yield-queue";
 
 import {
+	cfgAdvisorContinueSeverity,
 	cfgAdvisorEvictStaleResults,
 	cfgAdvisorImmuneTurns,
 	cfgAdvisorMaxNotesPerUpdate,
@@ -499,7 +500,6 @@ export interface SessionAdvisorsOptions {
 	/** Active memory backend's developer instructions, wrapped for advisors. */
 	memoryPrompt?: string;
 	configs?: AdvisorConfig[];
-	initialToolStats?: ReadonlyMap<string, readonly AdvisorTranscriptToolStat[]>;
 	/** WATCHDOG.yml problems found during discovery; surfaced once as a warning. */
 	configWarnings?: string[];
 	streamFn?: StreamFn;
@@ -625,7 +625,7 @@ export class SessionAdvisors {
 	#advisorAutoResumeSuppressed = false;
 	#preserveAdvisorAdvice = false;
 	#preserveTerminalYieldAdvice = false;
-	/** Keeps terminal non-blocker advice on the visible card route during unwind. */
+	/** Routes late advice against a finished run through the boundary-flush continuation policy during unwind. */
 	#terminalUnwindActive = false;
 	#advisorPrimaryTurnsCompleted = 0;
 	#advisorPrimaryWillContinue = false;
@@ -681,9 +681,6 @@ export class SessionAdvisors {
 		this.#advisorConfigWarnings = options.configWarnings ?? [];
 		this.#advisorStreamFn = options.streamFn;
 		this.#transformProviderContext = options.transformProviderContext;
-		for (const [slug, stats] of options.initialToolStats ?? []) {
-			this.#advisorToolStats.set(slug, new Map(stats.map(stat => [stat.name, { ...stat }])));
-		}
 		if (this.#advisorEnabled) this.#buildAdvisorRuntime();
 	}
 
@@ -774,8 +771,8 @@ export class SessionAdvisors {
 			// off the review drain can still emit after it returns; those late notes
 			// deliver individually through #routeAdvice, and `#terminalUnwindActive`
 			// (held until the next primary turn starts), not the merge window, is what
-			// keeps them from steering finished work — only a blocker or an
-			// agent-end reviewer's concern may still request a continuation.
+			// keeps them from steering finished work — only a note at or above
+			// `advisor.continueSeverity` may still request a continuation.
 			if (!terminalBoundary) this.#terminalUnwindActive = false;
 		}
 	}
@@ -935,16 +932,24 @@ export class SessionAdvisors {
 	 */
 	beginCostRestoreSnapshot(): {
 		costsAtSnapshot: ReadonlyMap<string, number>;
+		toolStatsAtSnapshot: ReadonlyMap<string, ReadonlyMap<string, AdvisorToolStat>>;
 		ready: Promise<unknown>;
 		release: () => void;
 	} {
 		const costsAtSnapshot = this.costSnapshot();
+		const toolStatsAtSnapshot = new Map<string, Map<string, AdvisorToolStat>>(
+			[...this.#advisorToolStats].map(([slug, tools]) => [
+				slug,
+				new Map([...tools].map(([name, stat]) => [name, { ...stat }])),
+			]),
+		);
 		const gate = Promise.withResolvers<void>();
 		this.#advisorCostSnapshotBarrier = gate.promise;
 		const ready = Promise.all(this.#advisors.map(advisor => advisor.recorder.blockWritesUntil(gate.promise)));
 		let released = false;
 		return {
 			costsAtSnapshot,
+			toolStatsAtSnapshot,
 			ready,
 			release: () => {
 				if (released) return;
@@ -977,6 +982,36 @@ export class SessionAdvisors {
 		}
 		this.#advisorCosts = restored;
 		this.#advisorSubscriptionSlugs = subscription;
+	}
+
+	/** Restore the fixed-prefix counters, retaining only live growth after the snapshot. */
+	restoreToolStats(
+		stats: ReadonlyMap<string, readonly AdvisorTranscriptToolStat[]>,
+		statsAtSnapshot?: ReadonlyMap<string, ReadonlyMap<string, AdvisorToolStat>>,
+	): void {
+		const restored = new Map<string, Map<string, AdvisorToolStat>>(
+			[...stats].map(([slug, tools]) => [slug, new Map(tools.map(stat => [stat.name, { ...stat }]))]),
+		);
+		if (statsAtSnapshot) {
+			for (const [slug, tools] of this.#advisorToolStats) {
+				for (const [name, current] of tools) {
+					const baseline = statsAtSnapshot.get(slug)?.get(name);
+					const attempts = Math.max(0, current.attempts - (baseline?.attempts ?? 0));
+					const successful = Math.max(0, current.successful - (baseline?.successful ?? 0));
+					if (attempts === 0 && successful === 0) continue;
+					let restoredTools = restored.get(slug);
+					if (!restoredTools) {
+						restoredTools = new Map();
+						restored.set(slug, restoredTools);
+					}
+					const stat = restoredTools.get(name) ?? { name, successful: 0, attempts: 0 };
+					stat.attempts += attempts;
+					stat.successful += successful;
+					restoredTools.set(name, stat);
+				}
+			}
+		}
+		this.#advisorToolStats = restored;
 	}
 
 	/**
@@ -1377,7 +1412,11 @@ export class SessionAdvisors {
 		this.#stopAdvisorRuntime();
 		try {
 			const rebuilt = this.#buildAdvisorRuntime(seedToCurrent, emitWarnings, carried);
-			if (!rebuilt && previousDescriptors.length > 0) {
+			if (
+				!rebuilt &&
+				previousDescriptors.length > 0 &&
+				(!this.#advisorConfigs?.length || this.#advisorConfigs.some(config => config.enabled !== false))
+			) {
 				throw new Error("advisor runtime rebuild produced no active advisors");
 			}
 			return rebuilt;
@@ -1868,19 +1907,7 @@ export class SessionAdvisors {
 		return this.#advisors.length > 0;
 	}
 
-	/**
-	 * Route one accepted advice note from `advisor` to the primary. Concern and
-	 * blocker interrupt the running agent through the steering channel; once the
-	 * loop has yielded, `triggerTurn` resumes it. After a terminal text answer with
-	 * no queued work, late non-blocker advice (a nit or concern) is preserved as a
-	 * visible advisor card, while a blocker wakes the primary to acknowledge work
-	 * it handed off incorrectly. After a deliberate user interrupt auto-resume is
-	 * suppressed while idle/unwinding (the note becomes a preserved card re-entering
-	 * on resume); a live-streaming turn is steered in directly. A plain nit rides
-	 * the non-interrupting YieldQueue aside during streaming. The emission guard
-	 * has already accepted the note; rejected calls never enter this route and
-	 * receive their specific policy outcome from `AdviseTool`.
-	 */
+	/** Whether the primary's tail (past advisor cards) is a terminal text answer with nothing queued behind it. */
 	#hasTerminalTextAnswerWithoutQueuedWork(): boolean {
 		if (this.#host.agent.hasQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
 		const messages = this.#host.agent.state.messages;
@@ -1889,10 +1916,18 @@ export class SessionAdvisors {
 		return isTerminalTextAssistantAnswer(messages[tail]);
 	}
 
-	/** Route an already-accepted advice note to the primary. Never re-runs
-	 *  admission — the note cleared the emission guard inside AdviseTool when it
-	 *  was emitted, so a deferred flush replays the backlog without
-	 *  re-filtering. */
+	/**
+	 * Route one accepted advice note from `advisor` to the primary. Concern and
+	 * blocker interrupt the running agent through the steering channel; a plain nit
+	 * rides the non-interrupting YieldQueue aside during streaming. After a terminal
+	 * text answer with no queued work, a note below `advisor.continueSeverity` is
+	 * preserved as a visible advisor card, while one at or above it wakes the
+	 * primary for one continuation. After a deliberate user interrupt auto-resume is
+	 * suppressed while idle/unwinding (the note becomes a preserved card re-entering
+	 * on resume); a live-streaming turn is steered in directly. Never re-runs
+	 * admission — the note cleared the emission guard inside AdviseTool when it was
+	 * emitted, so a deferred flush replays the backlog without re-filtering.
+	 */
 	#routeAdvice(advisor: ActiveAdvisor, note: string, severity?: AdvisorSeverity, turn?: number): void {
 		// The implicit single ("default") advisor stamps no source name, so its
 		// agent-facing `<advisory>` bytes stay identical to the pre-multi-advisor path.
@@ -1903,8 +1938,9 @@ export class SessionAdvisors {
 		// finished, and N simultaneous notes would force N separate deliveries
 		// (#4840's spurious post-completion calls; N blockers = N identical "Done"
 		// continuations). Buffer everything — nits, concerns, blockers — and deliver
-		// once when the window closes: any blocker steers one merged continuation,
-		// otherwise one preserved card re-enters context on the next user turn.
+		// once when the window closes: any note at `advisor.continueSeverity` steers
+		// one merged continuation, otherwise one preserved card re-enters context on
+		// the next user turn.
 		if (this.#advisorTerminalBoundaryOpen) {
 			this.#advisorBoundaryNotes.push({
 				note,
@@ -1914,31 +1950,29 @@ export class SessionAdvisors {
 			});
 			return;
 		}
-		const interrupting = isInterruptingSeverity(severity);
+		const notes: AdvisorNote[] = [{ note, severity, advisor: source }];
 		const terminalAnswerNoQueuedWork = this.#hasTerminalTextAnswerWithoutQueuedWork();
-		// A final-review concern that lands after the boundary window closed
-		// (catch-up off, or a review slower than its wait) keeps the one
-		// continuation the merged boundary flush would have granted it.
-		const finalReviewConcern =
-			severity === "concern" &&
-			this.#terminalUnwindActive &&
-			(advisor.reviewMode ?? cfgAdvisorReviewMode.get(this.#host.settings)) === "agent-end";
-		const terminalUnwindPreserve =
-			this.#terminalUnwindActive && severity !== "blocker" && !finalReviewConcern && terminalAnswerNoQueuedWork;
+		// A note that lands after the boundary window closed (catch-up off, or a
+		// review slower than its wait) gets exactly what the merged boundary flush
+		// would have granted it. The loop may still report streaming here, and an
+		// aside would be drained into an extra turn that skips the continuation latch.
+		if (this.#terminalUnwindActive && terminalAnswerNoQueuedWork) {
+			this.#deliverAdvisorBatch(notes, formatAdvisorBatchContent(notes), this.#continuesFinishedRun(severity));
+			return;
+		}
 		const channel = resolveAdvisorDeliveryChannel({
 			severity,
+			continueSeverity: cfgAdvisorContinueSeverity.get(this.#host.settings),
 			autoResumeSuppressed: this.#advisorAutoResumeSuppressed,
-			preserveOnly: this.#preserveAdvisorAdvice || terminalUnwindPreserve,
+			preserveOnly: this.#preserveAdvisorAdvice,
 			// Key on the live agent-core loop, not session `isStreaming` (which also
 			// counts `#promptInFlightCount` during post-turn unwind). Only a running
 			// loop consumes a steer at its next boundary.
-			streaming: this.#host.agent.state.isStreaming && !this.#preserveTerminalYieldAdvice && !terminalUnwindPreserve,
+			streaming: this.#host.agent.state.isStreaming && !this.#preserveTerminalYieldAdvice,
 			aborting: this.#host.abortInProgress(),
 			terminalAnswerNoQueuedWork,
-			allowTerminalConcernSteering: finalReviewConcern,
-			interruptImmuneTurnActive: interrupting && this.#isAdvisorInterruptImmuneTurnActive(),
+			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
 		});
-		const notes: AdvisorNote[] = [{ note, severity, advisor: source }];
 		if (channel === "aside") {
 			this.#host.yieldQueue.enqueue("advisor", { note, severity, advisor: source });
 			return;
@@ -1955,13 +1989,9 @@ export class SessionAdvisors {
 	 * uses — user-stop suppression, headless/terminal-yield preservation, and
 	 * the post-interrupt cooldown all gate a final-review continuation exactly
 	 * as they gate a live steer. The batch steers at most ONE continuation, only
-	 * when a note qualifies on its own merits: a blocker, or a concern from an
-	 * agent-end advisor (it reviewed the complete run, so a material issue in
-	 * finished work deserves one steering turn — the sleep latch prevents
-	 * cascade). For those final-review concerns `allowTerminalConcernSteering`
-	 * lifts ONLY the terminal-answer preservation — the turn they reviewed has
-	 * by definition just answered — never the stop/abort/preserve/cooldown
-	 * gates. Otherwise preserves as a single visible card.
+	 * when a note qualifies on its own merits: its severity meets
+	 * `advisor.continueSeverity` (the advisor continuation latch prevents a
+	 * cascade). Otherwise preserves as a single visible card.
 	 */
 	#flushAdvisorBoundaryNotes(): void {
 		if (this.#advisorBoundaryNotes.length === 0) return;
@@ -1980,46 +2010,36 @@ export class SessionAdvisors {
 		if (showGuidance) this.#advisorBoundaryGuidanceLastTurn = this.#advisorPrimaryTurnsCompleted;
 		const batch = formatAdvisorBatchContent(notes, { currentTurn: this.#advisorPrimaryTurnsCompleted });
 		const content = showGuidance ? `${ADVISOR_BOUNDARY_GUIDANCE}\n${batch}` : batch;
-		// Snapshot the shared policy inputs once: they cannot change while this
-		// synchronous flush runs. `streaming` is forced false — the primary's turn
-		// IS final even though the loop still reports streaming during the
-		// boundary callback, so "steer" here means triggering one continuation
-		// turn, never steering into the just-completed one. Forcing false also
-		// keeps user-stop suppression independent of the exact unwind state.
-		const aborting = this.#host.abortInProgress();
-		const terminalAnswerNoQueuedWork = this.#hasTerminalTextAnswerWithoutQueuedWork();
-		const interruptImmuneTurnActive = this.#isAdvisorInterruptImmuneTurnActive();
-		const shouldSteer = notes.some(n => {
-			// Steering eligibility: a blocker, or a concern from an agent-end
-			// reviewer. A turn-mode concern at a terminal boundary still
-			// preserves: the work was already reviewed per-turn.
-			const finalReviewConcern = n.severity === "concern" && this.#noteAdvisorIsAgentEnd(n.advisor);
-			if (n.severity !== "blocker" && !finalReviewConcern) return false;
-			return (
-				resolveAdvisorDeliveryChannel({
-					severity: n.severity,
-					autoResumeSuppressed: this.#advisorAutoResumeSuppressed,
-					preserveOnly: this.#preserveAdvisorAdvice,
-					streaming: false,
-					aborting,
-					terminalAnswerNoQueuedWork,
-					interruptImmuneTurnActive,
-					allowTerminalConcernSteering: finalReviewConcern,
-				}) === "steer"
-			);
-		});
-		this.#deliverAdvisorBatch(notes, content, shouldSteer);
+		this.#deliverAdvisorBatch(
+			notes,
+			content,
+			notes.some(n => this.#continuesFinishedRun(n.severity)),
+		);
 	}
 
-	/** Whether the advisor that produced `sourceName` reviews only at agent end.
-	 *  For the default advisor (no name), falls back to the live `advisor.reviewMode`. */
-	#noteAdvisorIsAgentEnd(sourceName: string | undefined): boolean {
-		for (const a of this.#advisors) {
-			if (sourceName === undefined ? !a.slug : a.name === sourceName) {
-				return (a.reviewMode ?? cfgAdvisorReviewMode.get(this.#host.settings)) === "agent-end";
-			}
-		}
-		return false;
+	/**
+	 * Whether a note against a finished primary run may start one continuation:
+	 * its severity meets `advisor.continueSeverity` (even when the tail is not a
+	 * clean answer) and the shared delivery policy would steer it. `streaming` is
+	 * forced false — the turn IS final even while the loop still reports
+	 * streaming, so "steer" means triggering one latched continuation turn, never
+	 * steering into the completed one; it also keeps user-stop suppression
+	 * independent of the exact unwind state.
+	 */
+	#continuesFinishedRun(severity: AdvisorSeverity | undefined): boolean {
+		const continueSeverity = cfgAdvisorContinueSeverity.get(this.#host.settings);
+		if (!meetsAdvisorSeverity(severity, continueSeverity)) return false;
+		const channel = resolveAdvisorDeliveryChannel({
+			severity,
+			continueSeverity,
+			autoResumeSuppressed: this.#advisorAutoResumeSuppressed,
+			preserveOnly: this.#preserveAdvisorAdvice,
+			streaming: false,
+			aborting: this.#host.abortInProgress(),
+			terminalAnswerNoQueuedWork: this.#hasTerminalTextAnswerWithoutQueuedWork(),
+			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
+		});
+		return channel === "steer";
 	}
 
 	/**

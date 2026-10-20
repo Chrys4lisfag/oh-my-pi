@@ -13,7 +13,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 type TlsInit = RequestInit & { tls?: { rejectUnauthorized?: boolean } };
 
@@ -80,6 +80,20 @@ describe("transportFetch model identity", () => {
 		expect(forRelaxed).not.toBe(forPlain);
 		await forRelaxed("https://10.0.0.1/v1/chat", {});
 		expect(base.init()?.tls?.rejectUnauthorized).toBe(false);
+	});
+
+	it("rebuilds for a changed base URL and records dispatch under the current endpoint", async () => {
+		const base = recorder();
+		const firstModel = { ...PLAIN, baseUrl: "https://first-gateway.example/v1" };
+		const nextModel = { ...firstModel, baseUrl: "https://next-gateway.example/v1" };
+		const firstFetch = transportFetch(firstModel, base.fetch);
+		await firstFetch("https://first-dispatch.example/v1/chat", { method: "POST", body: "{}" });
+		const nextFetch = transportFetch(nextModel, firstFetch);
+		expect(nextFetch).not.toBe(firstFetch);
+		await nextFetch("https://next-dispatch.example/v1/chat", { method: "POST", body: "{}" });
+		expect(lastDispatchOrigin(firstModel)).toBe("https://first-dispatch.example");
+		expect(lastDispatchOrigin(nextModel)).toBe("https://next-dispatch.example");
+		expect(base.calls()).toBe(2);
 	});
 
 	it("rebuilds from the original base, without double-layering", async () => {

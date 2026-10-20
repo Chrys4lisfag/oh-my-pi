@@ -123,6 +123,7 @@ async function createContext() {
 		abort,
 		retry,
 		cycleThinkingLevel,
+		prewarmModelConnection: vi.fn(),
 	};
 	const updatePendingMessagesDisplay = vi.fn();
 	const handleBtwBranchKey = vi.fn(async () => true);

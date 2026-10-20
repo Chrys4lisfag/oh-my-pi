@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
 import { fingerprintMessage } from "./message-fingerprint";
@@ -40,89 +40,7 @@ export interface AdvisorTranscriptToolStat {
 	attempts: number;
 }
 
-/**
- * Reconstruct per-advisor tool usage from the owning session's append-only
- * advisor transcripts. Used once during process startup so advisor status
- * survives restarts without putting counters on the render path.
- */
-export async function loadAdvisorTranscriptToolStats(
-	sessionFile: string | undefined,
-): Promise<Map<string, AdvisorTranscriptToolStat[]>> {
-	const restored = new Map<string, AdvisorTranscriptToolStat[]>();
-	if (!sessionFile?.endsWith(JSONL_SUFFIX)) return restored;
-	const artifactsDir = sessionFile.slice(0, -JSONL_SUFFIX.length);
-	let names: string[];
-	try {
-		names = (await fs.readdir(artifactsDir, { withFileTypes: true }))
-			.filter(entry => entry.isFile() && isAdvisorTranscriptName(entry.name))
-			.map(entry => entry.name)
-			.sort();
-	} catch (err) {
-		if (!isEnoent(err)) logger.debug("advisor tool stats restore scan failed", { err: String(err) });
-		return restored;
-	}
-
-	for (const filename of names) {
-		const slug =
-			filename === ADVISOR_TRANSCRIPT_FILENAME
-				? ""
-				: filename.slice(`${ADVISOR_TRANSCRIPT_STEM}.`.length, -JSONL_SUFFIX.length);
-		const stats = new Map<string, AdvisorTranscriptToolStat>();
-		const callStates = new Map<string, "pending" | "completed">();
-		const recordAttempt = (toolCallId: string, toolName: string): void => {
-			if (typeof toolCallId !== "string" || typeof toolName !== "string" || !toolCallId || !toolName) return;
-			const key = `${toolName}\0${toolCallId}`;
-			if (callStates.get(key) === "pending") return;
-			const stat = stats.get(toolName) ?? { name: toolName, successful: 0, attempts: 0 };
-			stat.attempts++;
-			stats.set(toolName, stat);
-			callStates.set(key, "pending");
-		};
-		const recordResult = (toolCallId: string, toolName: string, isError: boolean): void => {
-			if (typeof toolCallId !== "string" || typeof toolName !== "string" || !toolCallId || !toolName) return;
-			const key = `${toolName}\0${toolCallId}`;
-			if (callStates.get(key) === "completed") return;
-			recordAttempt(toolCallId, toolName);
-			callStates.set(key, "completed");
-			if (isError) return;
-			const stat = stats.get(toolName);
-			if (stat) stat.successful++;
-		};
-
-		let validHeader: boolean | undefined;
-		try {
-			await visitEntriesFromFileStream(path.join(artifactsDir, filename), entry => {
-				const isObject = typeof entry === "object" && entry !== null;
-				if (validHeader === undefined) {
-					validHeader = isObject && entry.type === "session" && typeof entry.id === "string";
-					return;
-				}
-				if (!validHeader || !isObject || entry.type !== "message") return;
-				const message = entry.message;
-				if (!message || typeof message !== "object") return;
-				if (message.role === "assistant" && Array.isArray(message.content)) {
-					for (const block of message.content) {
-						if (block && typeof block === "object" && block.type === "toolCall") {
-							recordAttempt(block.id, block.name);
-						}
-					}
-				} else if (message.role === "toolResult") {
-					recordResult(message.toolCallId, message.toolName, message.isError);
-				}
-			});
-		} catch (err) {
-			logger.debug("advisor tool stats restore failed", { file: filename, err: String(err) });
-			continue;
-		}
-		restored.set(
-			slug,
-			[...stats.values()].map(stat => ({ ...stat })).sort((a, b) => a.name.localeCompare(b.name)),
-		);
-	}
-	return restored;
-}
-
-/** Controls resume-time advisor transcript cost restoration. */
+/** Controls resume-time advisor spend and optional tool-counter restoration. */
 export interface LoadAdvisorTranscriptCostsOptions {
 	/** Resolves once active recorder writes are paused at the snapshot boundary. */
 	beforeSnapshot?: Promise<unknown>;
@@ -141,6 +59,8 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 * scan (#10129).
 	 */
 	providersBySlug?: Map<string, Set<string>>;
+	/** Receives tool counters from the same fixed transcript prefixes as the costs. */
+	toolStatsBySlug?: Map<string, AdvisorTranscriptToolStat[]>;
 }
 
 interface AdvisorTranscriptCostFileSnapshot {
@@ -150,7 +70,7 @@ interface AdvisorTranscriptCostFileSnapshot {
 }
 
 /**
- * Sum advisor spend already persisted next to a primary session transcript,
+ * Sum persisted advisor spend and optionally restore tool counters in one scan,
  * keyed by advisor slug.
  *
  * Each transcript is read only through the byte length captured before
@@ -193,6 +113,25 @@ export async function loadAdvisorTranscriptCosts(
 	for (const snapshot of snapshots) {
 		let total = 0;
 		const providers = new Set<string>();
+		const tools = new Map<string, AdvisorTranscriptToolStat>();
+		const callStates = new Map<string, "pending" | "completed">();
+		const recordAttempt = (toolCallId: string, toolName: string): void => {
+			if (typeof toolCallId !== "string" || typeof toolName !== "string" || !toolCallId || !toolName) return;
+			const key = `${toolName}\0${toolCallId}`;
+			if (callStates.get(key) === "pending") return;
+			const stat = tools.get(toolName) ?? { name: toolName, successful: 0, attempts: 0 };
+			stat.attempts++;
+			tools.set(toolName, stat);
+			callStates.set(key, "pending");
+		};
+		const recordResult = (toolCallId: string, toolName: string, isError: boolean): void => {
+			if (typeof toolCallId !== "string" || typeof toolName !== "string" || !toolCallId || !toolName) return;
+			const key = `${toolName}\0${toolCallId}`;
+			if (callStates.get(key) === "completed") return;
+			recordAttempt(toolCallId, toolName);
+			callStates.set(key, "completed");
+			if (!isError) tools.get(toolName)!.successful++;
+		};
 		let validHeader: boolean | undefined;
 		try {
 			await visitEntriesFromFileStream(
@@ -208,7 +147,19 @@ export async function loadAdvisorTranscriptCosts(
 					// access and discard everything accumulated for this transcript.
 					if (!validHeader || !isObject || entry.type !== "message") return;
 					const message = entry.message;
-					if (!message || typeof message !== "object" || message.role !== "assistant") return;
+					if (!message || typeof message !== "object") return;
+					if (options.toolStatsBySlug) {
+						if (message.role === "assistant" && Array.isArray(message.content)) {
+							for (const block of message.content) {
+								if (block && typeof block === "object" && block.type === "toolCall") {
+									recordAttempt(block.id, block.name);
+								}
+							}
+						} else if (message.role === "toolResult") {
+							recordResult(message.toolCallId, message.toolName, message.isError);
+						}
+					}
+					if (message.role !== "assistant") return;
 					// One malformed usage block must cost that entry only, not the
 					// whole transcript's total.
 					const total_ = message.usage?.cost?.total;
@@ -225,6 +176,10 @@ export async function loadAdvisorTranscriptCosts(
 			logger.debug("advisor transcript cost read failed", { file: path.basename(snapshot.file), err: String(err) });
 			continue;
 		}
+		options.toolStatsBySlug?.set(
+			snapshot.slug,
+			[...tools.values()].sort((a, b) => a.name.localeCompare(b.name)),
+		);
 		if (total > 0) {
 			costs.set(snapshot.slug, total);
 			if (options.providersBySlug && providers.size > 0) options.providersBySlug.set(snapshot.slug, providers);

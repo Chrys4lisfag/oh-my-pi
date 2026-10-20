@@ -284,10 +284,10 @@ block, so losing `isBlockLive` silently drops status messages into scrollback.
 
 ### `packages/coding-agent/src/sdk.ts` and `session/agent-session-types.ts`
 
-Union imports and option fields. Fork side: `loadAdvisorTranscriptToolStats`,
-`sessionProfile?: string | null` (with its `null` = legacy-unbound semantics).
-Upstream side: advisor memory prompt helper and the extension-root/prepared-extension
-forwarding options.
+Preserve `sessionProfile?: string | null` (`null` = legacy-unbound) and prepared
+extension forwarding. Restore advisor tool usage through `loadAdvisorTranscriptCosts`
+and its optional `toolStatsBySlug` in the same bounded background snapshot as costs;
+merge live deltas and discard stale session generations. Never add a second startup scan.
 
 ### `packages/coding-agent/src/session/session-manager.ts`
 
@@ -344,7 +344,7 @@ git grep -n "isEpipe"
 git grep -n "PI_MCP_TIMING"
 git grep -n "jsonStringify"
 git grep -n 'process.platform !== "win32"' packages/coding-agent/src/tools/browser/launch.ts
-git grep -n "loadAdvisorTranscriptToolStats"
+git grep -n "toolStatsBySlug"
 git grep -n "Tools usage (successful/attempts)"
 git grep -n "advisor.memoryReminderInterval"
 git grep -n "Memory reminder injections"

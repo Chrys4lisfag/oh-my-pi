@@ -21,7 +21,7 @@ import {
 	AdvisorTranscriptRecorder,
 	advisorTranscriptFilename,
 	loadAdvisorTranscriptCosts,
-	loadAdvisorTranscriptToolStats,
+	type AdvisorTranscriptToolStat,
 } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -367,13 +367,18 @@ describe("AdvisorTranscriptRecorder", () => {
 			recorder.record(assistantMessage("persisted before snapshot", 1, 0.25));
 			await recorder.close();
 
+			const tools = new Map<string, AdvisorTranscriptToolStat[]>();
 			const transcript = path.join(dir, "sess", ADVISOR_TRANSCRIPT_FILENAME);
 			const appended = Promise.withResolvers<void>();
 			const costs = loadAdvisorTranscriptCosts(sessionFile, {
+				toolStatsBySlug: tools,
 				onSnapshot: () => {
 					const entry = JSON.stringify({
 						type: "message",
-						message: assistantMessage("billed after snapshot", 1, 0.5),
+						message: {
+							...assistantMessage("billed after snapshot", 1, 0.5),
+							content: [{ type: "toolCall", id: "later-read", name: "read", arguments: {} }],
+						},
 					});
 					void fs.appendFile(transcript, `${entry}\n`).then(appended.resolve, appended.reject);
 				},
@@ -381,7 +386,12 @@ describe("AdvisorTranscriptRecorder", () => {
 			await appended.promise;
 
 			expect((await costs).get("")).toBeCloseTo(0.25, 8);
-			expect((await loadAdvisorTranscriptCosts(sessionFile)).get("")).toBeCloseTo(0.75, 8);
+			expect(tools.get("")).toEqual([]);
+			expect((await loadAdvisorTranscriptCosts(sessionFile, { toolStatsBySlug: tools })).get("")).toBeCloseTo(
+				0.75,
+				8,
+			);
+			expect(tools.get("")).toEqual([{ name: "read", successful: 0, attempts: 1 }]);
 		});
 	});
 
@@ -437,7 +447,8 @@ describe("AdvisorTranscriptRecorder", () => {
 
 			const transcript = path.join(dir, "sess", advisorTranscriptFilename("memory-advisor"));
 			await fs.appendFile(transcript, "{malformed trailing record}\n");
-			const restored = await loadAdvisorTranscriptToolStats(sessionFile);
+			const restored = new Map<string, AdvisorTranscriptToolStat[]>();
+			await loadAdvisorTranscriptCosts(sessionFile, { toolStatsBySlug: restored });
 
 			expect(restored.get("memory-advisor")).toEqual([
 				{ name: "edit", successful: 2, attempts: 2 },

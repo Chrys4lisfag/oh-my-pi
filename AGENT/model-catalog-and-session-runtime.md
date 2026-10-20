@@ -26,6 +26,9 @@ Contracts:
 - `discovery.auth` defaults to `provider`; `none` suppresses automatic bearer
   authentication only for discovery. Provider inference still resolves `apiKey`.
 - Query strings are preserved byte-for-byte while endpoint paths are appended.
+- `discovery.injectV1: false` appends `/models` without inserting `/v1`, including
+  for a separate discovery URL. Discovery queries survive; inference stays query-free
+  when it shares that bare root. Cache keys use the same effective discovery URL.
 - OpenAI-list, proxy, LiteLLM rich/fallback, LM Studio native, and llama.cpp
   probes honor the discovery authentication policy.
 - Cache identities include effective endpoint, discovery protocol, and explicit

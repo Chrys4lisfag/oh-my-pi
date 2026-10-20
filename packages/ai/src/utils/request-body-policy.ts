@@ -1,4 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { decodeRequestBodyBytes } from "./request-body";
 
 const NO_LOG_FIELD = "no-log";
 
@@ -55,15 +56,36 @@ export async function assertConfiguredNoLogRequest(
 	extraBody: Readonly<Record<string, unknown>> | undefined,
 ): Promise<void> {
 	if (!extraBody || !Object.hasOwn(extraBody, NO_LOG_FIELD)) return;
-	if (init?.body !== undefined && init.body !== null) {
-		assertConfiguredNoLogBody(init.body, extraBody);
-		return;
+	let body = init?.body;
+	if ((body === undefined || body === null) && input instanceof Request) {
+		body = await input.clone().arrayBuffer();
 	}
-	if (input instanceof Request) {
-		assertConfiguredNoLogBody(await input.clone().text(), extraBody);
-		return;
+	const headers = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+	const contentEncoding = new Headers(headers).get("content-encoding")?.trim().toLowerCase();
+	if (contentEncoding && contentEncoding !== "identity") {
+		if (contentEncoding !== "gzip" && contentEncoding !== "zstd") {
+			throw new Error(
+				'Blocked provider request: required body field "no-log": true cannot be verified with unsupported Content-Encoding',
+			);
+		}
+		if (body instanceof ArrayBuffer) {
+			body = new Uint8Array(body);
+		} else if (ArrayBuffer.isView(body)) {
+			body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+		} else {
+			throw new Error(
+				'Blocked provider request: required body field "no-log": true cannot be verified in a compressed non-byte body',
+			);
+		}
+		try {
+			body = decodeRequestBodyBytes(body, contentEncoding);
+		} catch {
+			throw new Error(
+				'Blocked provider request: required body field "no-log": true cannot be verified in invalid compressed bytes',
+			);
+		}
 	}
-	assertConfiguredNoLogBody(undefined, extraBody);
+	assertConfiguredNoLogBody(body, extraBody);
 }
 
 /** Authored/resolved extraBody without assuming a particular API compat type. */

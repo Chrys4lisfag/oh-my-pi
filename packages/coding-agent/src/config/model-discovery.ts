@@ -873,16 +873,14 @@ export async function discoverOpenAIModelsList(
 	// model list under a forced `/v1/models`; discovery must match the
 	// configured base URL exactly so the full catalog is surfaced.
 	const discoverySourceUrl = providerConfig.discovery.baseUrl ?? providerConfig.baseUrl;
-	const discoveryBaseUrl = injectV1
-		? normalizeOpenAIModelsListDiscoveryBaseUrl(discoverySourceUrl)
-		: normalizeBareDiscoveryBaseUrl(discoverySourceUrl);
+	const discoveryBaseUrl = normalizeOpenAIModelsListDiscoveryBaseUrl(discoverySourceUrl, injectV1);
 	const inferenceBaseUrl =
 		providerConfig.discovery.baseUrl && providerConfig.baseUrl
 			? providerConfig.baseUrl.replace(/\/+$/g, "")
-			: normalizeOpenAIModelsListBaseUrl(discoverySourceUrl);
-	const modelsUrl = injectV1
-		? buildOpenAIModelsListDiscoveryUrl(discoverySourceUrl)
-		: appendModelsPath(discoveryBaseUrl);
+			: injectV1
+				? normalizeOpenAIModelsListBaseUrl(discoverySourceUrl)
+				: normalizeBareDiscoveryBaseUrl(discoverySourceUrl);
+	const modelsUrl = buildOpenAIModelsListDiscoveryUrl(discoverySourceUrl, injectV1);
 
 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
 	let headers = baseHeaders;
@@ -921,6 +919,7 @@ export async function discoverOpenAIModelsList(
 						context_length?: unknown;
 						max_output_tokens?: unknown;
 						max_completion_tokens?: unknown;
+						max_tokens?: unknown;
 						limits?: unknown;
 						top_provider?: unknown;
 						input?: unknown;
@@ -973,16 +972,20 @@ export async function discoverOpenAIModelsList(
 				? maxInputTokens + maxOutputTokens
 				: undefined;
 		// Gateways spell the output cap nested (`limits.max_output_tokens`),
-		// flat (`max_output_tokens`, OpenRouter-style `max_completion_tokens`),
-		// or under OpenRouter's `top_provider.max_completion_tokens` (ModelRelay
-		// and other OpenRouter-shaped catalogs). Each spelling is validated on
-		// its own so a malformed one never masks a usable sibling.
+		// flat (`max_output_tokens`, OpenRouter-style `max_completion_tokens`,
+		// generic `max_tokens` (#13062)), or under OpenRouter's
+		// `top_provider.max_completion_tokens` (ModelRelay and other
+		// OpenRouter-shaped catalogs). Each spelling is validated on its own so a
+		// malformed one never masks a usable sibling. A `/v1/models` row declares
+		// what the endpoint accepts, so `max_tokens` here is a cap — unlike
+		// llama.cpp, whose positive `max_tokens` is only a per-request default.
 		const topProvider = isRecord(item.top_provider) ? item.top_provider : undefined;
 		const reportedMaxTokens =
 			maxOutputTokens ??
 			toTokenLimitOrUndefined(item.max_output_tokens) ??
 			toTokenLimitOrUndefined(item.max_completion_tokens) ??
-			toTokenLimitOrUndefined(topProvider?.max_completion_tokens);
+			toTokenLimitOrUndefined(topProvider?.max_completion_tokens) ??
+			toTokenLimitOrUndefined(item.max_tokens);
 		const reportedContextWindow =
 			toPositiveNumberOrUndefined(item.max_model_len) ??
 			toPositiveNumberOrUndefined(item.context_length) ??
@@ -1266,8 +1269,10 @@ export function normalizeLiteLLMDiscoveryBaseUrl(baseUrl?: string): string {
 	return normalizeOpenAIModelsListBaseUrl(baseUrl ?? "http://localhost:4000/v1");
 }
 
-function normalizeOpenAIModelsListDiscoveryBaseUrl(baseUrl?: string): string {
-	const normalizedBaseUrl = normalizeOpenAIModelsListBaseUrl(baseUrl);
+function normalizeOpenAIModelsListDiscoveryBaseUrl(baseUrl?: string, injectV1 = true): string {
+	const normalizedBaseUrl = injectV1
+		? normalizeOpenAIModelsListBaseUrl(baseUrl)
+		: normalizeBareDiscoveryBaseUrl(baseUrl);
 	try {
 		const source = new URL(baseUrl ?? "http://127.0.0.1:1234/v1");
 		return `${normalizedBaseUrl}${source.search}`;
@@ -1276,8 +1281,8 @@ function normalizeOpenAIModelsListDiscoveryBaseUrl(baseUrl?: string): string {
 	}
 }
 
-export function buildOpenAIModelsListDiscoveryUrl(baseUrl?: string): string {
-	const normalizedBaseUrl = normalizeOpenAIModelsListDiscoveryBaseUrl(baseUrl);
+export function buildOpenAIModelsListDiscoveryUrl(baseUrl?: string, injectV1 = true): string {
+	const normalizedBaseUrl = normalizeOpenAIModelsListDiscoveryBaseUrl(baseUrl, injectV1);
 	try {
 		const parsed = new URL(normalizedBaseUrl);
 		parsed.pathname = `${parsed.pathname.replace(/\/+$/g, "")}/models`;
@@ -1319,21 +1324,6 @@ export function normalizeBareDiscoveryBaseUrl(baseUrl: string | undefined): stri
 		return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/g, "")}`;
 	} catch {
 		return raw.replace(/\/+$/g, "");
-	}
-}
-
-/**
- * Build the `/models` discovery URL by appending to the parsed pathname so
- * query parameters survive (`https://host/root?token=x` must become
- * `https://host/root/models?token=x`, not `https://host/root?token=x/models`).
- */
-function appendModelsPath(baseUrl: string): string {
-	try {
-		const url = new URL(baseUrl);
-		url.pathname = `${url.pathname.replace(/\/+$/g, "")}/models`;
-		return url.toString();
-	} catch {
-		return `${baseUrl}/models`;
 	}
 }
 

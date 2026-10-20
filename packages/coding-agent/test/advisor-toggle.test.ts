@@ -142,7 +142,12 @@ describe("AgentSession advisor toggle", () => {
 	 * Persist advisor turns beside a session file the same way the recorder does,
 	 * so the fixture stays valid if the transcript format ever moves.
 	 */
-	async function writeAdvisorTranscript(sessionFile: string, filename: string, costs: number[]): Promise<void> {
+	async function writeAdvisorTranscript(
+		sessionFile: string,
+		filename: string,
+		costs: number[],
+		toolResults: string[] = [],
+	): Promise<void> {
 		const dir = sessionFile.slice(0, -".jsonl".length);
 		await fs.mkdir(dir, { recursive: true });
 		const manager = await SessionManager.open(path.join(dir, filename), undefined, undefined, {
@@ -151,6 +156,16 @@ describe("AgentSession advisor toggle", () => {
 		});
 		try {
 			for (const [index, cost] of costs.entries()) manager.appendMessage(advisorMessage(cost, index + 1));
+			for (const [index, toolName] of toolResults.entries()) {
+				manager.appendMessage({
+					role: "toolResult",
+					toolCallId: `restored-${index}`,
+					toolName,
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+					timestamp: costs.length + index + 1,
+				});
+			}
 		} finally {
 			await manager.close();
 		}
@@ -594,7 +609,7 @@ describe("AgentSession advisor toggle", () => {
 		expect(pausedText).toContain("learn: 1/1");
 		expect(pausedText).toContain("read: 1/1");
 	});
-	it("seeds per-advisor tool stats restored at session startup", async () => {
+	it("restores per-advisor tool stats through the background transcript scan", async () => {
 		const restoredSettings = Settings.isolated({
 			"advisor.enabled": true,
 			"compaction.enabled": false,
@@ -609,17 +624,19 @@ describe("AgentSession advisor toggle", () => {
 			modelRegistry,
 			advisorTools: [],
 			advisorConfigs: [{ name: "Memory Advisor" }],
-			advisorToolStats: new Map([
-				[
-					"memory-advisor",
-					[
-						{ name: "learn", successful: 1, attempts: 2 },
-						{ name: "recall", successful: 8, attempts: 8 },
-					],
-				],
-			]),
+		});
+		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation(async (_file, options) => {
+			await options?.beforeSnapshot;
+			options?.onSnapshot?.();
+			options?.toolStatsBySlug?.set("memory-advisor", [
+				{ name: "learn", successful: 1, attempts: 2 },
+				{ name: "recall", successful: 8, attempts: 8 },
+			]);
+			return new Map();
 		});
 		try {
+			restoredSession.beginInitialAdvisorCostRestore();
+			await restoredSession.advisorCostRestore;
 			expect(restoredSession.getAdvisorStats().advisors[0].tools).toEqual([
 				{ name: "learn", successful: 1, attempts: 2 },
 				{ name: "recall", successful: 8, attempts: 8 },
@@ -633,6 +650,7 @@ describe("AgentSession advisor toggle", () => {
 				attempts: 8,
 			});
 		} finally {
+			load.mockRestore();
 			await restoredSession.dispose();
 		}
 	});
@@ -800,7 +818,7 @@ describe("AgentSession advisor toggle", () => {
 		});
 
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-		expect(await session.dropImages()).toEqual({ removed: 1 });
+		expect(await session.dropImages()).toMatchObject({ removed: 1 });
 		expect(advisor.state.messages).toHaveLength(0);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 		expect(session.getAdvisorStats().cost).toBeCloseTo(0.5, 8);
@@ -836,11 +854,11 @@ describe("AgentSession advisor toggle", () => {
 		await session.dispose();
 		expect((await loadAdvisorTranscriptCosts(previousSessionFile)).get("")).toBeCloseTo(0.75, 8);
 	});
-	it("adopts only the target session's recorded advisor cost after a switch", async () => {
+	it("adopts only the target session's recorded advisor cost and tools after a switch", async () => {
 		const advisor = enableAdvisor();
 		appendAdvisorCost(advisor, 0.5, 1);
 		const targetSessionFile = SessionManager.createEmptySessionFile(tempDir.path());
-		await writeAdvisorTranscript(targetSessionFile, "__advisor.jsonl", [0.25]);
+		await writeAdvisorTranscript(targetSessionFile, "__advisor.jsonl", [0.25], ["read"]);
 		const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
 		vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
 			await setSessionFile(file);
@@ -850,12 +868,13 @@ describe("AgentSession advisor toggle", () => {
 
 		expect(await session.switchSession(targetSessionFile)).toBe(true);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.25, 8);
+		expect(session.getAdvisorStats().tools).toEqual([{ name: "read", successful: 1, attempts: 1 }]);
 		await session.dispose();
 		expect((await loadAdvisorTranscriptCosts(targetSessionFile)).get("")).toBeCloseTo(0.25, 8);
 	});
-	it("hydrates persisted advisor cost during SDK session startup", async () => {
+	it("hydrates advisor cost and tools without blocking SDK session startup", async () => {
 		const sessionFile = SessionManager.createEmptySessionFile(tempDir.path());
-		await writeAdvisorTranscript(sessionFile, "__advisor.jsonl", [0.5]);
+		await writeAdvisorTranscript(sessionFile, "__advisor.jsonl", [0.5], ["read"]);
 		// A subagent advisor writes one directory deeper; its spend belongs to that
 		// subagent and must not inflate the resumed primary conversation.
 		await writeAdvisorTranscript(
@@ -869,6 +888,12 @@ describe("AgentSession advisor toggle", () => {
 			"compaction.enabled": false,
 		});
 		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		const scanMayFinish = Promise.withResolvers<void>();
+		const loadTranscript = advisorModule.loadAdvisorTranscriptCosts;
+		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation(async (file, options) => {
+			await scanMayFinish.promise;
+			return loadTranscript(file, options);
+		});
 		const result = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -891,13 +916,21 @@ describe("AgentSession advisor toggle", () => {
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
+		}).catch(error => {
+			scanMayFinish.resolve();
+			load.mockRestore();
+			throw error;
 		});
 		try {
+			scanMayFinish.resolve();
 			// The scan runs off the critical path now (issue #9553), so await the
 			// backfill signal the session exposes rather than a wall-clock guess.
 			await result.session.advisorCostRestore;
 			expect(result.session.getAdvisorCost()).toBeCloseTo(0.5, 8);
+			expect(result.session.getAdvisorStats().tools).toEqual([{ name: "read", successful: 1, attempts: 1 }]);
 		} finally {
+			scanMayFinish.resolve();
+			load.mockRestore();
 			await result.session.dispose();
 		}
 	});
@@ -935,38 +968,56 @@ describe("AgentSession advisor toggle", () => {
 			oauthSpy.mockRestore();
 		}
 	});
-	it("adds a turn billed while the resume scan is running to persisted spend", async () => {
+	it("adds advisor cost and tool deltas while the resume scan is running", async () => {
 		const restore = Promise.withResolvers<Map<string, number>>();
 		const events: string[] = [];
 		const unsubscribe = session.subscribe(event => events.push(event.type));
 		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation(async (_file, options) => {
 			await options?.beforeSnapshot;
 			options?.onSnapshot?.();
-			return restore.promise;
+			const costs = await restore.promise;
+			options?.toolStatsBySlug?.set("", [{ name: "read", successful: 5, attempts: 7 }]);
+			return costs;
 		});
 		try {
 			const advisor = enableAdvisor();
+			const result: AgentMessage = {
+				role: "toolResult",
+				toolCallId: "before-snapshot",
+				toolName: "read",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: 1,
+			};
+			advisor.emitExternalEvent({ type: "message_end", message: result });
 			session.beginInitialAdvisorCostRestore();
 			appendAdvisorCost(advisor, 0.25, 1);
+			advisor.emitExternalEvent({
+				type: "message_end",
+				message: { ...result, toolCallId: "after-snapshot", timestamp: 2 },
+			});
 			restore.resolve(new Map([["", 0.5]]));
 			await session.advisorCostRestore;
 
 			expect(session.getAdvisorCost()).toBeCloseTo(0.75, 8);
+			expect(session.getAdvisorStats().advisors[0].tools).toEqual([{ name: "read", successful: 6, attempts: 8 }]);
 			expect(events).toContain("advisor_cost_changed");
 		} finally {
 			unsubscribe();
 			load.mockRestore();
 		}
 	});
-	it("cancels an initial cost restore when the session is disposed", async () => {
+	it("cancels initial cost and tool restore when the session is disposed", async () => {
 		const restore = Promise.withResolvers<Map<string, number>>();
 		let shouldContinue: (() => boolean) | undefined;
 		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation((_file, options) => {
 			shouldContinue = options?.shouldContinue;
+			options?.toolStatsBySlug?.set("", [{ name: "read", successful: 4, attempts: 5 }]);
 			options?.onSnapshot?.();
 			return restore.promise;
 		});
 		try {
+			enableAdvisor();
 			session.beginInitialAdvisorCostRestore();
 			expect(shouldContinue?.()).toBe(true);
 			session.beginDispose();
@@ -975,23 +1026,27 @@ describe("AgentSession advisor toggle", () => {
 			await session.advisorCostRestore;
 
 			expect(session.getAdvisorCost()).toBe(0);
+			expect(session.getAdvisorStats().tools).toEqual([]);
 		} finally {
 			load.mockRestore();
 		}
 	});
-	it("ignores an initial cost restore after the active session changes", async () => {
+	it("ignores initial cost and tool restore after the active session changes", async () => {
 		const restore = Promise.withResolvers<Map<string, number>>();
 		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation((_file, options) => {
+			options?.toolStatsBySlug?.set("", [{ name: "read", successful: 4, attempts: 5 }]);
 			options?.onSnapshot?.();
 			return restore.promise;
 		});
 		try {
+			enableAdvisor();
 			session.beginInitialAdvisorCostRestore();
 			await session.newSession();
 			restore.resolve(new Map([["", 0.5]]));
 			await session.advisorCostRestore;
 
 			expect(session.getAdvisorCost()).toBe(0);
+			expect(session.getAdvisorStats().tools).toEqual([]);
 		} finally {
 			load.mockRestore();
 		}

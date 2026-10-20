@@ -111,6 +111,94 @@ describe("provider no-log request-body contract", () => {
 		expect(baseFetch).toHaveBeenCalledTimes(3);
 	});
 
+	it.each(["gzip", "zstd"])("validates %s wire bytes without changing the dispatched request", async encoding => {
+		const body =
+			encoding === "gzip"
+				? Bun.gzipSync('{"no-log":true}')
+				: Bun.zstdCompressSync(new TextEncoder().encode('{"no-log":true}'));
+		const padded = new Uint8Array(body.byteLength + 4);
+		padded.set(body, 2);
+		const bodies = [body, body.slice().buffer, new DataView(padded.buffer, 2, body.byteLength)];
+		const baseFetch = vi.fn(async () => new Response("ok")) as unknown as FetchImpl;
+		const guardedFetch = transportFetch(models[2], baseFetch);
+		for (const wireBody of bodies) {
+			const init = { method: "POST", body: wireBody, headers: { "Content-Encoding": encoding } };
+			await guardedFetch("https://proxy.example/request", init);
+			expect(baseFetch).toHaveBeenLastCalledWith(
+				"https://proxy.example/request",
+				expect.objectContaining({ body: wireBody }),
+			);
+		}
+		expect(baseFetch).toHaveBeenCalledTimes(3);
+		const request = new Request("https://proxy.example/request", {
+			method: "POST",
+			body,
+			headers: { "Content-Encoding": encoding },
+		});
+		await guardedFetch(request);
+		expect(baseFetch).toHaveBeenCalledTimes(4);
+		expect(request.bodyUsed).toBe(false);
+		expect(new Uint8Array(await request.clone().arrayBuffer())).toEqual(body);
+	});
+
+	it.each(["gzip", "zstd"])("blocks %s bodies whose decoded JSON weakens no-log", async encoding => {
+		const baseFetch = vi.fn(async () => new Response("ok")) as unknown as FetchImpl;
+		const guardedFetch = transportFetch(models[2], baseFetch);
+		for (const json of ["{}", '{"no-log":false}']) {
+			const body = encoding === "gzip" ? Bun.gzipSync(json) : Bun.zstdCompressSync(new TextEncoder().encode(json));
+			await expect(
+				guardedFetch("https://proxy.example/request", {
+					method: "POST",
+					body,
+					headers: { "Content-Encoding": encoding },
+				}),
+			).rejects.toThrow('required body field "no-log": true');
+		}
+		expect(baseFetch).not.toHaveBeenCalled();
+	});
+
+	it("uses overridden body and headers rather than the original compressed Request", async () => {
+		const baseFetch = vi.fn(async () => new Response("ok")) as unknown as FetchImpl;
+		const guardedFetch = transportFetch(models[2], baseFetch);
+		const request = new Request("https://proxy.example/request", {
+			method: "POST",
+			body: Bun.gzipSync("{}"),
+			headers: { "Content-Encoding": "gzip" },
+		});
+		await guardedFetch(request, { body: '{"no-log":true}', headers: {} });
+		expect(baseFetch).toHaveBeenCalledTimes(1);
+		expect(request.bodyUsed).toBe(false);
+		await expect(
+			guardedFetch(request, { body: Bun.gzipSync('{"no-log":false}') }),
+		).rejects.toThrow('required body field "no-log": true');
+		expect(baseFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["br", "gzip, zstd", "gzip", "zstd"])("fails closed for unreadable %s bytes", async encoding => {
+		const baseFetch = vi.fn(async () => new Response("ok")) as unknown as FetchImpl;
+		const guardedFetch = transportFetch(models[2], baseFetch);
+		await expect(
+			guardedFetch("https://proxy.example/request", {
+				method: "POST",
+				body: new TextEncoder().encode('{"no-log":true}'),
+				headers: { "Content-Encoding": encoding },
+			}),
+		).rejects.toThrow('required body field "no-log": true cannot be verified');
+		expect(baseFetch).not.toHaveBeenCalled();
+	});
+
+	it("leaves compressed requests untouched when no no-log contract is configured", async () => {
+		const baseFetch = vi.fn(async () => new Response("ok")) as unknown as FetchImpl;
+		const unconfiguredModel = { ...models[2], compat: {}, compatConfig: {} } as Model<"anthropic-messages">;
+		const unguardedFetch = transportFetch(unconfiguredModel, baseFetch);
+		await unguardedFetch("https://proxy.example/request", {
+			method: "POST",
+			body: new Uint8Array([1, 2, 3]),
+			headers: { "Content-Encoding": "unsupported" },
+		});
+		expect(baseFetch).toHaveBeenCalledTimes(1);
+	});
+
 	it("blocks unsupported/future transports centrally when their serializer drops no-log", async () => {
 		const baseFetch = vi.fn(async () => new Response("ok")) as unknown as FetchImpl;
 		const unknownDialectModel = {
