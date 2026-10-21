@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `prompt-cache-persistent` catalog axis (`isPromptCachePersistent`) for providers whose own endpoint never expires prompt caches; logged-in OpenAI Codex declares it
+
+## [18.12.5] - 2026-10-21
+
 ### Fixed
 
 - Fixed extended context staying at 128K for GPT-6.1 Sol on custom providers with incomplete discovery metadata; recognized vendor-prefixed routes now inherit the 922K input ceiling.
