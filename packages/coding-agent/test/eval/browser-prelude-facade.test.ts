@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "../tools/isolated-browser";
 import { afterAll, describe, expect, it } from "bun:test";
 import { createContext, runInContext } from "node:vm";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -9,6 +10,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { chromiumAvailable } from "../tools/chromium-probe";
 
+isolateBrowserOpens();
 interface FacadeResponse {
 	text: string;
 	details: Record<string, unknown>;
@@ -245,16 +247,16 @@ describe("browser JavaScript facade", () => {
 });
 
 describe("browser facade in real Eval runtimes", () => {
-	it("rejects conflicting global state options through both real Eval languages", async () => {
+	it("rejects external browsers even with omitted or false global state through both Eval languages", async () => {
 		let definitions: readonly EvalPreludeDefinition[] = [];
 		const session = makeSession(() => definitions);
 		definitions = [createBrowserPrelude(session)];
-		const js = await executeJs('await browser.open({ globalState: true, app: { cdp_url: "http://127.0.0.1:1" } });', {
+		const js = await executeJs('await browser.open({ app: { cdp_url: "http://127.0.0.1:1" } });', {
 			cwd: process.cwd(),
 			sessionId: `browser-global-js-${crypto.randomUUID()}`,
 			session,
 		});
-		const py = await executePython('await browser.open(globalState=True, app={"cdp_url": "http://127.0.0.1:1"})', {
+		const py = await executePython('await browser.open(globalState=False, app={"cdp_url": "http://127.0.0.1:1"})', {
 			cwd: process.cwd(),
 			sessionId: `browser-global-py-${crypto.randomUUID()}`,
 			toolSession: session,
@@ -262,7 +264,7 @@ describe("browser facade in real Eval runtimes", () => {
 		});
 		for (const result of [js, py]) {
 			expect(result.exitCode).not.toBe(0);
-			expect(result.output).toContain("globalState:true requires managed Chromium");
+			expect(result.output).toContain("browser.open always uses headed, persistent global Chromium");
 		}
 	});
 

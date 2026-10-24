@@ -19,7 +19,6 @@ import { resolveInitScriptSources } from "./browser/open-options";
 import { resolveRelayKind } from "./browser/relay/kind";
 import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./browser/tern/blocks";
 import { resolveTernKind } from "./browser/tern/kind";
-import { isTernUnavailable } from "./browser/tern/wire";
 import type { AriaSnapshotOptions } from "./browser/aria/aria-snapshot";
 import type { ScreenshotResult } from "./browser/tab-protocol";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
@@ -27,15 +26,15 @@ import {
 	type AcquireTabResult,
 	acquireTab,
 	cancelIdleCloseForOwner,
-	dropHeadlessTabs,
 	getTab,
 	listTabs,
 	releaseAllTabs,
 	releaseIdleTabsForOwner,
 	releaseTab,
+	retainManagedTab,
 	runInTab,
+	showManagedTab,
 	type TabSession,
-	type TernTabSession,
 	ternBlocksTaken,
 } from "./browser/tab-supervisor";
 import { renderTabCall } from "./browser/tab-call";
@@ -49,7 +48,6 @@ import { clampTimeout } from "./tool-timeouts";
 import {
 	cfgBrowserCdpUrl,
 	cfgBrowserCmux,
-	cfgBrowserHeadless,
 	cfgBrowserIdleCloseSec,
 	cfgBrowserRelay,
 	cfgBrowserRelayUrl,
@@ -96,16 +94,12 @@ const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
 
 const appSchema = type({
-	"path?": type("string").describe("binary path to spawn"),
-	"cdp_url?": type("string").describe("existing cdp endpoint"),
-	"relay?": type("boolean").describe(
-		"true drives the user's own tabs via the omp browser relay; false skips a relay the settings enable",
-	),
-	"tern?": type("boolean").describe("inside Tern: true forces a Tern picture-in-picture, false opts out"),
-	"args?": type("string[]").describe("extra cli args"),
-	"target?": type("string").describe(
-		"URL/title substring picking the page to drive; inside Tern, adopts the user's browser block (or its id)",
-	),
+	"path?": type("string").describe("external executable; incompatible with managed open"),
+	"cdp_url?": type("string").describe("external CDP endpoint; incompatible with managed open"),
+	"relay?": type("boolean").describe("targets: inspect relay pages; open: only false is accepted to opt out"),
+	"tern?": type("boolean").describe("targets: select Tern; open: only false is accepted"),
+	"args?": type("string[]").describe("external executable arguments; incompatible with managed open"),
+	"target?": type("string").describe("external page selector; incompatible with managed open"),
 });
 
 const tabCallStepSchema = type({
@@ -132,9 +126,11 @@ const browserSchema = type({
 	"downloads?": type("string").describe("cwd-relative download directory"),
 	"user_agent?": type("string").describe("tab user agent override"),
 	"ignore_https_errors?": type("boolean").describe("ignore invalid HTTPS certificates"),
-	"allow_file_access?": type("boolean").describe("allow file URLs to read local files"),
-	"headed?": type("boolean").describe("override the configured Chromium display mode"),
-	"globalState?": type("boolean").describe("share an autosaved OMP Chromium profile across projects (default false)"),
+	"allow_file_access?": type("boolean").describe("true is incompatible with the shared global Chromium profile"),
+	"headed?": type("boolean").describe("always true for open; false or omission still opens visible Chromium"),
+	"globalState?": type("boolean").describe(
+		"always true for open; uses the autosaved OMP Chromium profile across projects",
+	),
 	"code?": type("string").describe("js body to run in tab"),
 	"fn?": type("string").describe("serialized JavaScript function to run in tab"),
 	"args?": type("unknown[]").describe("arguments passed to a serialized function"),
@@ -142,7 +138,7 @@ const browserSchema = type({
 	"timeout?": type("number").describe("timeout in seconds"),
 	"all?": type("boolean").describe("release every managed tab"),
 	"kill?": type("boolean").describe("also kill spawned-app browsers"),
-	"persist?": type("boolean").describe("keep tab live across turn settle and idle close"),
+	"persist?": type("boolean").describe("always true for open and reuse; explicit close still releases the tab"),
 });
 
 type BrowserParams = typeof browserSchema.infer;
@@ -158,36 +154,45 @@ interface BrowserPreludeDetails {
 	value?: unknown;
 }
 
-/**
- * The browser an open drives, by precedence: explicit `app.*` options, the
- * relay, `browser.cdpUrl`, Tern (inside a Tern pane, unless `app.tern: false`;
- * `app.tern: true` forces it, `app.target` selects it over the `browser.tern`
- * setting to adopt a block; `headed` does not opt out), a cmux surface, then
- * Chromium.
- */
+/** Opens require visible global Chromium; target inspection retains configured backend selection. */
 export function resolveBrowserKind(
 	params: BrowserParams,
 	session: ToolSession,
 	env: Record<string, string | undefined> = process.env,
 ): BrowserKind {
+	if (params.action !== "open") return resolveConfiguredBrowserKind(params, session, env);
 	if (
-		params.globalState &&
 		params.app &&
 		Object.entries(params.app).some(
 			([key, value]) => value !== undefined && !((key === "relay" || key === "tern") && value === false),
 		)
 	) {
 		throw new ToolError(
-			"globalState:true requires managed Chromium and cannot be combined with app options other than relay:false or tern:false.",
+			"browser.open always uses headed, persistent global Chromium; app options other than relay:false or tern:false are incompatible.",
 		);
 	}
-	const kind = resolveConfiguredBrowserKind(params, session, env);
-	if (params.globalState && kind.kind !== "headless") {
+	if (params.allow_file_access) {
 		throw new ToolError(
-			`globalState:true requires managed Chromium, but ${kind.kind} is selected. Disable the configured CDP, relay, cmux, or Tern backend first.`,
+			"browser.open uses the shared global Chromium profile; allow_file_access:true is incompatible.",
 		);
 	}
-	return kind;
+	const relay =
+		params.app?.relay !== false &&
+		resolveRelayKind(
+			{ settingEnabled: cfgBrowserRelay.get(session.settings), url: cfgBrowserRelayUrl.get(session.settings) },
+			env,
+		);
+	if (relay) {
+		throw new ToolError(
+			"browser.open always uses headed, persistent global Chromium; the configured relay is incompatible. Pass app.relay:false or disable the relay.",
+		);
+	}
+	if (cfgBrowserCdpUrl.get(session.settings)?.trim()) {
+		throw new ToolError(
+			"browser.open always uses headed, persistent global Chromium; configured browser.cdpUrl is incompatible. Clear browser.cdpUrl before opening.",
+		);
+	}
+	return chromiumKind(params);
 }
 
 function resolveConfiguredBrowserKind(
@@ -261,16 +266,15 @@ function resolveConfiguredBrowserKind(
 	if (cmuxKind) {
 		return cmuxKind;
 	}
-	return chromiumKind(params, session);
+	return chromiumKind(params);
 }
 
-/** The Chromium browser an open launches when no attach/app mode applies. */
-function chromiumKind(params: BrowserParams, session: ToolSession): BrowserKind {
-	const headless = params.headed === undefined ? cfgBrowserHeadless.get(session.settings) : !params.headed;
+/** Agent-managed opens always use the visible, global profile. */
+function chromiumKind(params: BrowserParams): BrowserKind {
 	return {
 		kind: "headless",
-		headless,
-		globalState: params.globalState ?? false,
+		headless: false,
+		globalState: true,
 		ignoreHttpsErrors: params.ignore_https_errors,
 		allowFileAccess: params.allow_file_access,
 	};
@@ -284,12 +288,6 @@ export function createBrowserPrelude(session: ToolSession): EvalPreludeDefinitio
 	return createBrowserPreludeDefinition(session, {
 		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
 		status: describeBrowserCall,
-		// The documentation promises omp's own browser for an open without `app`; while
-		// the relay takes that open, the prompt names where `app.relay: false` goes instead.
-		relayFallback:
-			resolveBrowserKind({ action: "open" }, session).kind === "relay"
-				? resolveBrowserKind({ action: "open", app: { relay: false } }, session)
-				: undefined,
 	});
 }
 
@@ -314,11 +312,6 @@ function describeBrowserCall(parameters: unknown, result: AgentToolResult<unknow
 		case "targets":
 			return "targets";
 	}
-}
-
-/** Drop headless tabs so a browser mode change applies to the next open. */
-export async function restartBrowserForModeChange(): Promise<void> {
-	await dropHeadlessTabs();
 }
 
 /**
@@ -382,13 +375,7 @@ async function invokeBrowser(
 	}
 }
 
-/**
- * Open (or reuse) a tab. A Tern PiP chosen automatically (not forced with
- * `app.tern: true`) falls back to Chromium when Tern cannot host it — no
- * window, an unsupported platform, a refused or failed connection — and the
- * result says so; a tab that already fell back keeps its browser. Adopting a
- * Tern block (`app.target`) never falls back: Chromium would ignore the target.
- */
+/** Open or reuse a tab without permitting a profile or lifetime policy downgrade. */
 async function openBrowser(
 	session: ToolSession,
 	name: string,
@@ -397,50 +384,8 @@ async function openBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	const resolved = resolveBrowserKind(params, session);
-	const autoTern = resolved.kind === "tern" && params.app?.tern !== true && params.app?.target === undefined;
-	const existing = getTab(name);
-	const kind =
-		autoTern &&
-		existing &&
-		existing.kindTag !== "tern" &&
-		!(existing.browser.kind.kind === "headless" && existing.browser.kind.globalState)
-			? existing.browser.kind
-			: resolved;
-	const startedAt = performance.now();
-	try {
-		return await openOnKind(session, name, params, details, kind, timeoutMs, [], signal);
-	} catch (error) {
-		if (kind.kind !== "tern" || !autoTern || !isTernUnavailable(error) || signal?.aborted) throw error;
-		// A Tern tab under this name whose window went away still holds the name: release
-		// that one (and only that one) so the Chromium tab can take it.
-		if (getTab(name)?.kindTag === "tern") await releaseTab(name, { kill: false, timeoutMs }).catch(() => false);
-		const note = `Tern cannot show a browser here (${error.message}); opened Chromium instead. Pass app.tern:false to skip Tern, or app.tern:true to require it.`;
-		logger.debug("Tern browser unavailable; falling back to Chromium", { error: error.message });
-		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
-		return await openOnKind(
-			session,
-			name,
-			params,
-			details,
-			chromiumKind(params, session),
-			remainingMs,
-			[note],
-			signal,
-		);
-	}
-}
-
-async function openOnKind(
-	session: ToolSession,
-	name: string,
-	params: BrowserParams,
-	details: BrowserPreludeDetails,
-	kind: BrowserKind,
-	timeoutMs: number,
-	notes: readonly string[],
-	signal?: AbortSignal,
-): Promise<AgentToolResult<unknown>> {
+	params = { ...params, headed: true, globalState: true, persist: true };
+	const kind = resolveBrowserKind(params, session);
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
 	details.browser = kind.kind;
 
@@ -538,11 +483,13 @@ async function openOnKind(
 					ignoreHttpsErrors: params.ignore_https_errors,
 					signal: openSignal,
 					ownerSessionId: session.getSessionId?.() ?? undefined,
-					// Omitted stays undefined: creation defaults it to false
-					// while reuse by the owner leaves a set value alone.
+					// Reopening also restores persistence on an existing tab.
 					persist: params.persist,
 				}),
 			);
+			await untilAborted(openSignal, () => retainManagedTab(result.tab));
+			stage = `showing tab ${JSON.stringify(name)}`;
+			await untilAborted(openSignal, () => showManagedTab(result.tab));
 		} catch (error) {
 			await releaseBrowser(browser, {
 				kill: "subprocess" in browser && browser.subprocess !== undefined,
@@ -568,8 +515,6 @@ async function openOnKind(
 			`${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`,
 			`URL: ${url}`,
 			title ? `Title: ${title}` : null,
-			...(tab.backend === "tern" ? ternNotes(tab) : []),
-			...notes,
 			result.note,
 		].filter((line): line is string => typeof line === "string");
 		return toolResult(details).text(lines.join("\n")).done();
@@ -583,12 +528,7 @@ async function openOnKind(
 	}
 }
 
-/**
- * The user's own pages `app.target` can adopt, from the browser an open with
- * `app.target` would drive: a Tern window's browser blocks, or the relay's
- * Chrome pages. The browser is acquired as an open does (the loopback relay
- * starts on demand) and released again.
- */
+/** Inspect the user's Tern or relay pages without applying the managed-open policy. */
 async function listTargets(
 	session: ToolSession,
 	params: BrowserParams,
@@ -596,7 +536,7 @@ async function listTargets(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	// Resolve as an open naming a target: inside Tern that selects Tern even when the `browser.tern` setting is off.
+	// Naming a target selects Tern even when its automatic selection setting is off.
 	const kind = resolveBrowserKind({ ...params, app: { ...params.app, target: params.app?.target ?? "" } }, session);
 	if (kind.kind !== "tern" && kind.kind !== "relay") {
 		throw new ToolError(
@@ -736,7 +676,7 @@ function describeBrowser(tab: TabSession): string {
 	}
 	switch (handle.kind.kind) {
 		case "headless":
-			return `headless browser (${handle.kind.headless ? "hidden" : "visible"}${handle.kind.globalState ? ", global state" : ""}${handle.sharedDaemon ? ", shared" : ""})`;
+			return `Chromium (${handle.kind.headless ? "hidden" : "visible"}${handle.kind.globalState ? ", global state" : ""}${handle.sharedDaemon ? ", shared" : ""})`;
 		case "spawned":
 			return `spawned ${handle.kind.path} (pid ${handle.pid ?? "?"})`;
 		case "connected":
@@ -746,29 +686,10 @@ function describeBrowser(tab: TabSession): string {
 	}
 }
 
-/** Where a Tern tab's page is for the user: whose block it is, and whether it is on screen. */
-function ternNotes(tab: TernTabSession): string[] {
-	const notes: string[] = [];
-	const adopted = tab.ternTab.adopted;
-	if (adopted) {
-		notes.push(
-			`This is the user's own Tern browser block ${adopted.block} (${JSON.stringify(tab.info.title ?? "")} at ${tab.info.url}); closing the tab releases it to the user without closing it.`,
-		);
-	}
-	if (tab.ternTab.shown === false) {
-		notes.push(
-			adopted
-				? `Not on screen: the user is viewing another Tern tab or session. Block ${adopted.block} shows once they switch to the tab holding it; tell them where it is.`
-				: `Not on screen: the user hid pictures in picture (⌃⌥⌘P), or this Tern shows them only in the tab holding this omp pane (block ${tab.browser.kind.pane}); tell them where it is.`,
-		);
-	}
-	return notes;
-}
-
 function describeKind(kind: BrowserKind): string {
 	switch (kind.kind) {
 		case "headless":
-			return `headless ${kind.headless ? "hidden" : "visible"}${kind.globalState ? " global state" : ""}`;
+			return `Chromium ${kind.headless ? "hidden" : "visible"}${kind.globalState ? " global state" : ""}`;
 		case "spawned":
 			return `spawned:${kind.path}`;
 		case "connected":

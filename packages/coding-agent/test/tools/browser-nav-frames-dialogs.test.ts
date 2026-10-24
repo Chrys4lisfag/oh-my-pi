@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, describe, expect, test } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -8,6 +9,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const server = Bun.serve({
 	port: 0,
@@ -508,7 +510,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, dialogs, and t
 		});
 		expect(listed.find(tab => tab.name === "listed-two")).toMatchObject({
 			url: `${baseUrl}/two`,
-			persist: false,
+			persist: true,
 		});
 	}, 30_000);
 

@@ -177,10 +177,20 @@ separate closed blocks.
 
 ### `packages/coding-agent/src/tools/browser/launch.ts`
 
-Preserve upstream browser discovery and backend architecture. In
-`stealthIgnoreDefaultArgs`, suppress `--enable-automation` only outside Windows and
-for non-Edge executables. Explicit `app.path` uses the spawned backend and can hide
-this default-headless failure, so verify both paths separately.
+Preserve upstream discovery and backend internals, but agent `browser.open` always
+selects managed headed, global, persistent Chromium, including omitted/false flags.
+External backend inspection remains available through `targets`; incompatible opens
+must fail rather than silently replace a logged-in external browser.
+
+Keep `--enable-automation` on Windows. Headed daemons need `windowsHide:false`, no
+`--no-startup-window`, and activation/minimized-window restoration on every open.
+Global launches remove positional `about:blank`, use `--restore-last-session`, retain
+session files and existing preferences, and remain persistent at broker level.
+Owner disposal disconnects persistent global tabs; explicit close still closes and
+confirms target destruction. Never reap legacy global headed targets as orphans.
+
+Verify global policy, persistence, orphan-registry and lease suites plus a disposable
+headed-browser restart smoke; never use personal/global authentication profiles in tests.
 
 ### `packages/coding-agent/src/session/session-maintenance.ts`
 
@@ -275,6 +285,9 @@ fork deltas:
    (`startedAt`) AND `succeeded || chainExhausted`. Cooldown, pin, and `never`
    still gate it. Keep `#isRetryFallbackPrimary` exclusions so wrap-around cannot
    bypass restoration; a failed slow request must dispatch the next fallback.
+4. Fallback errors stay provider/model-qualified and visible after retry recovery
+   or exhaustion. Preserve the shared transcript formatter and pinned-banner parity;
+   do not restore hiding of superseded HTTP errors or compact-away their bodies.
 
 ### `packages/tui/src/chrome/transcript-container.ts`
 

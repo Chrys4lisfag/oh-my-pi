@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -6,6 +7,7 @@ import { freezeTabsForOwner, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/to
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const OWNER_ID = "browser-emulation-test-owner";
 const session: ToolSession = {
@@ -100,7 +102,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser device, network, media, and clipbo
 			expect(initialDevice.userAgent).toContain("iPhone");
 			expect(initialDevice.touch).toBe(true);
 			await call("goto", [`${pageUrl}device`]);
-			expect(await freezeTabsForOwner(OWNER_ID)).toBe(1);
+			expect(await freezeTabsForOwner(OWNER_ID)).toBe(0);
 			const navigatedDevice = (await run(
 				"return await tab.evaluate(() => ({ width: innerWidth, userAgent: navigator.userAgent, dark: matchMedia('(prefers-color-scheme: dark)').matches }))",
 			)) as { width: number; userAgent: string; dark: boolean };

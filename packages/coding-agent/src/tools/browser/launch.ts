@@ -659,13 +659,14 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
  * password" dialog; while it is open Chromium drops `Input.dispatchMouseEvent`
  * input for the tab, and a hidden browser offers no way to close it. Chromium
  * reads `Preferences` only at startup and rewrites it from memory, so call this
- * before a Chromium process starts on the profile. Best-effort: the preference
- * only suppresses a dialog, so a failure is logged and never blocks the launch.
+ * before a Chromium process starts on the profile. Global profiles also restore
+ * the previous session; preparation failures there must not discard site state.
  */
-export async function seedOwnedProfilePreferences(userDataDir: string): Promise<void> {
+export async function seedOwnedProfilePreferences(userDataDir: string, restoreSession = false): Promise<void> {
 	try {
-		await writeOwnedProfilePreferences(path.join(userDataDir, "Default", "Preferences"));
+		await writeOwnedProfilePreferences(path.join(userDataDir, "Default", "Preferences"), restoreSession);
 	} catch (error) {
+		if (restoreSession) throw error;
 		logger.warn("Could not seed browser profile preferences", {
 			userDataDir,
 			error: error instanceof Error ? error.message : String(error),
@@ -673,19 +674,26 @@ export async function seedOwnedProfilePreferences(userDataDir: string): Promise<
 	}
 }
 
-async function writeOwnedProfilePreferences(file: string): Promise<void> {
+async function writeOwnedProfilePreferences(file: string, restoreSession: boolean): Promise<void> {
 	let prefs: Record<string, unknown> = {};
 	try {
 		const parsed: unknown = JSON.parse(await fs.promises.readFile(file, "utf8"));
 		if (isRecord(parsed)) prefs = parsed;
+		else if (restoreSession) throw new Error(`Invalid browser profile preferences: ${file}`);
 	} catch (error) {
-		// Fresh profiles have no file yet; Chromium discards an unparseable one on startup anyway.
-		if (!isEnoent(error) && !(error instanceof SyntaxError)) throw error;
+		if (!isEnoent(error) && (restoreSession || !(error instanceof SyntaxError))) throw error;
 	}
 	const profile = isRecord(prefs.profile) ? prefs.profile : {};
-	if (profile.password_manager_leak_detection === false) return;
+	const session = isRecord(prefs.session) ? prefs.session : {};
+	if (profile.password_manager_leak_detection === false && (!restoreSession || session.restore_on_startup === 1)) {
+		return;
+	}
 	profile.password_manager_leak_detection = false;
 	prefs.profile = profile;
+	if (restoreSession) {
+		session.restore_on_startup = 1;
+		prefs.session = session;
+	}
 	const staged = `${file}.omp-${process.pid}`;
 	try {
 		await Bun.write(staged, JSON.stringify(prefs));
@@ -728,13 +736,14 @@ export interface SharedBrowserLaunchSpec {
  * Resolve the executable and complete argv for a shared Chromium the daemon
  * broker spawns directly (no puppeteer inside the broker). Mirrors
  * `launchHeadlessBrowser` flag assembly — puppeteer's default args minus the
- * stealth-suppressed set — suppresses Puppeteer's unowned startup window, and
+ * stealth-suppressed set — suppresses the startup window only in headless mode, and
  * exposes CDP on an ephemeral port. Returns null when no executable resolves;
  * callers surface the failure rather than substituting a temporary profile.
  */
 export async function resolveSharedBrowserLaunchSpec(opts: {
 	headless: boolean;
 	userDataDir: string;
+	restoreSession?: boolean;
 	viewport?: { width: number; height: number };
 }): Promise<SharedBrowserLaunchSpec | null> {
 	const executablePath = await ensureChromiumExecutable();
@@ -749,7 +758,12 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 	});
 	return {
 		executablePath,
-		args: [...defaults.filter(arg => !ignored.has(arg)), "--no-startup-window", "--remote-debugging-port=0"],
+		args: [
+			...defaults.filter(arg => !ignored.has(arg) && !(opts.restoreSession && arg === "about:blank")),
+			...(opts.restoreSession ? ["--restore-last-session"] : []),
+			...(opts.headless ? ["--no-startup-window"] : []),
+			"--remote-debugging-port=0",
+		],
 	};
 }
 

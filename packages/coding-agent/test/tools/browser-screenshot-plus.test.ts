@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -8,6 +9,7 @@ import type { ScreenshotResult } from "@oh-my-pi/pi-coding-agent/tools/browser/t
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
 function createHost() {

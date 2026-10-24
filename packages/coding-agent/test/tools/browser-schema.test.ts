@@ -1,8 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { createContext, runInContext } from "node:vm";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 
 import { cfgBrowserEnabled } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 
@@ -58,6 +59,34 @@ describe("browser prelude", () => {
 			await expect(prelude.invoke({ action: "open", ...invalid }, context)).rejects.toThrow(
 				/browser received invalid arguments/,
 			);
+		}
+	});
+
+	it("rejects external app selectors before installing or acquiring Chromium", async () => {
+		const session = makeSession();
+		const prelude = createBrowserPrelude(session);
+		const executable = spyOn(launch, "ensureChromiumExecutable").mockRejectedValue(
+			new Error("Unexpected browser install"),
+		);
+		try {
+			for (const app of [
+				{ path: "/test-only-chromium" },
+				{ cdp_url: "http://127.0.0.1:1" },
+				{ args: ["--headless"] },
+				{ target: "external-page" },
+				{ relay: true },
+				{ tern: true },
+			]) {
+				await expect(
+					prelude.invoke(
+						{ action: "open", app, headed: false, globalState: false, persist: false },
+						{ session, toolCallId: "browser-external-open-rejected" },
+					),
+				).rejects.toThrow("browser.open always uses headed, persistent global Chromium");
+			}
+			expect(executable).not.toHaveBeenCalled();
+		} finally {
+			executable.mockRestore();
 		}
 	});
 

@@ -8,6 +8,7 @@
  * Installation delay is controlled; the Eval regression drives real Chromium.
  */
 
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -20,6 +21,7 @@ import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const DOWNLOAD_FAILED = "sentinel: Chromium install finished after the open timeout";
 

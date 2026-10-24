@@ -485,7 +485,7 @@ async function openSharedHeadlessHandle(
 ): Promise<PuppeteerBrowserHandle> {
 	if (kind.allowFileAccess) {
 		throw new ToolError(
-			"browser.open({ allow_file_access:true }) requires a process-local Chromium launch and cannot be applied to a shared browser, including globalState. Use app.path to launch a dedicated browser.",
+			"Process-only allow_file_access cannot be applied to a shared Chromium browser, including global state.",
 		);
 	}
 	const vp = opts.viewport ?? DEFAULT_VIEWPORT;
@@ -514,15 +514,14 @@ async function openSharedHeadlessHandle(
 				: null,
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});
-		// Attaching to the shared daemon is the natural point to sweep targets
-		// left behind by omp processes that died without teardown — bounds
-		// accumulation without a background timer. Best-effort and detached so a
-		// slow reap never delays the open (issue #10022).
-		void reapOrphanSharedTargets(browser, {
-			projectDir: shared.projectDir,
-			daemonName: shared.daemonName,
-			runtimeDir: shared.runtimeDir,
-		});
+		// Global headed pages survive owner exit, including records from older OMP builds.
+		if (!kind.globalState || kind.headless) {
+			void reapOrphanSharedTargets(browser, {
+				projectDir: shared.projectDir,
+				daemonName: shared.daemonName,
+				runtimeDir: shared.runtimeDir,
+			});
+		}
 		return {
 			key: browserKey(kind),
 			kind,

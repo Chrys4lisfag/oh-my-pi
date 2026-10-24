@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -16,10 +17,14 @@ import {
 	UploadStaging,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/upload-files";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { Process } from "@oh-my-pi/pi-natives";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
+import { acquireExternalTab } from "./acquire-external-tab";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
 // File inputs reached by selector, by handle and inside a shadow root; buttons whose click opens a hidden input's
@@ -184,8 +189,8 @@ function routeProxy(route: UploadRoute, options: ProxyOptions = {}): ProxyOption
 }
 
 /**
- * Launch a Chrome omp did not start, open a fixture page in it over `app.cdp_url` through a CDP proxy, and run cells
- * there.
+ * Launch a disposable external Chrome, acquire its fixture page through a CDP proxy,
+ * and run cells there without routing through the managed browser.open policy.
  */
 async function openConnectedTab(toolCallId: string, options: { page?: string; proxy?: ProxyOptions } = {}) {
 	const exe = await ensureChromiumExecutable();
@@ -212,20 +217,20 @@ async function openConnectedTab(toolCallId: string, options: { page?: string; pr
 	const close = async () => {
 		await prelude.invoke({ action: "close", name }, context).catch(() => undefined);
 		proxy.stop();
-		child.kill();
+		if (child.exitCode === null)
+			await Process.fromPid(child.pid)?.terminate({ group: true, gracefulMs: 2_000, timeoutMs: 5_000 });
 		await child.exited;
-		await fs.rm(root, { recursive: true, force: true });
+		await removeWithRetries(root);
 	};
 	try {
 		await waitForCdp(`http://127.0.0.1:${port}`, 15_000);
-		await prelude.invoke(
+		await acquireExternalTab(
+			name,
+			{ kind: "connected", cdpUrl: `http://127.0.0.1:${proxy.port}` },
 			{
-				action: "open",
-				name,
 				url: `${url}${options.page ?? ""}`,
-				app: { cdp_url: `http://127.0.0.1:${proxy.port}` },
+				timeoutMs: 30_000,
 			},
-			context,
 		);
 	} catch (error) {
 		await close();

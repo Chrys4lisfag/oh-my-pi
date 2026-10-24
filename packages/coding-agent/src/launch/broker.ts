@@ -907,6 +907,7 @@ class DaemonBroker {
 			stdout: "pipe",
 			stderr: "pipe",
 			...DAEMON_SPAWN_OPTIONS,
+			...(record.spec.windowsHide === undefined ? {} : { windowsHide: record.spec.windowsHide }),
 		});
 		record.process = process;
 		record.input = process.stdin;

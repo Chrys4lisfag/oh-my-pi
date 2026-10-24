@@ -26,6 +26,8 @@ export interface DaemonSpec {
 	restart: DaemonRestartPolicy;
 	persist: boolean;
 	detached: boolean;
+	/** Override Windows GUI visibility; absent retains the broker's console-safe default. */
+	windowsHide?: boolean;
 }
 
 /** Serializable daemon state visible to every client in one broker scope. */

@@ -306,7 +306,7 @@ export class AssistantMessageComponent extends Container {
 	 * provider error whose tail would otherwise be unreachable in the live TUI.
 	 */
 	#errorExpanded = false;
-	/** The deduplicated message the native error frame shows (its "Copy error" copies it). */
+	/** The qualified error body the native frame shows and "Copy error" copies. */
 	#errorText: string | undefined;
 	/** A TTSR rule aborted this text; the turn re-streams below it. */
 	#rewound = false;
@@ -1060,7 +1060,7 @@ export class AssistantMessageComponent extends Container {
 	 * is one error frame (head: "Request failed" + the HTTP status chip; body:
 	 * the message once; then Retry / Copy error / Switch model), and stays in
 	 * the transcript: unlike ANSI, the pinned banner does not hide it natively.
-	 * A recovered attempt is an inline row that discloses the original error.
+	 * Recovered provider failures keep the same complete error frame.
 	 */
 	#describeError(message: AssistantMessage): NativeNode | undefined {
 		const presentation = resolveAssistantErrorPresentation(message);
@@ -1090,12 +1090,10 @@ export class AssistantMessageComponent extends Container {
 			.split("\n")
 			.map(line => line.trim())
 			.filter(line => line.length > 0);
-		// "500 upstream overloaded" → chip "500", then the message once: a
-		// line the next one repeats with more detail is dropped.
-		const code = /^(\d{3})\s+/.exec(lines[0] ?? "");
-		if (code) lines[0] = lines[0]!.slice(code[0].length);
-		const detail = lines.filter((line, index) => !lines.slice(index + 1).some(next => next.startsWith(line)));
-		const errorText = detail.join("\n") || "Unknown error";
+		// Qualified provider failures put the status on the first body line.
+		const bodyIndex = message.stopReason === "error" ? 1 : 0;
+		const code = /^(\d{3})\s+/.exec(lines[bodyIndex] ?? "");
+		const errorText = presentation.text;
 		const children: NativeChild[] = [
 			node(
 				"row",

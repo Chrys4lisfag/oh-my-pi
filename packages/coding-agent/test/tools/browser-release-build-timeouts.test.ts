@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, describe, expect, test } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -12,6 +13,7 @@ import { chromiumAvailable } from "./chromium-probe";
 // Release builds minify class names, and Puppeteer names each error after its class, so its
 // timeouts are named like `Og` in the shipped binary. These tests rename the class the same way.
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const server = Bun.serve({
 	port: 0,

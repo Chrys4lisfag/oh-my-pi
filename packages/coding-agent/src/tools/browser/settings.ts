@@ -25,7 +25,7 @@ export const cfgBrowserCdpUrl = register({
 		group: "Grep & Browser",
 		label: "Browser CDP URL",
 		description:
-			"Default HTTP CDP discovery endpoint (for example http://127.0.0.1:9222) to attach to instead of launching a browser. Explicit app.cdp_url or app.path on the tool call take precedence.",
+			"External HTTP CDP endpoint for inspection. Managed browser opens require this unset; they always use visible global Chromium.",
 	},
 });
 
@@ -38,7 +38,7 @@ export const cfgBrowserRelay = register({
 		group: "Grep & Browser",
 		label: "Browser Relay",
 		description:
-			"Drive your own Chrome tabs through the omp browser relay. Install the extension once (`omp browser-relay install`); the relay server auto-starts when the browser prelude needs it. Takes precedence over Browser CDP URL; set PI_BROWSER_RELAY=0 or PI_BROWSER_RELAY=1 to override.",
+			"Inspect Chrome tabs through the omp browser relay. Managed opens reject an active relay unless app.relay:false is supplied.",
 	},
 });
 
@@ -54,17 +54,8 @@ export const cfgBrowserRelayUrl = register({
 	},
 });
 
-export const cfgBrowserHeadless = register({
-	id: "browser.headless",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Grep & Browser",
-		label: "Headless Browser",
-		description: "Launch browser in headless mode (disable to show browser UI)",
-	},
-});
+// Keep saved configurations readable; managed opens no longer expose a hidden-mode control.
+register({ id: "browser.headless", type: "boolean", default: true });
 
 export const cfgBrowserCmux = register({
 	id: "browser.cmux",
@@ -74,8 +65,7 @@ export const cfgBrowserCmux = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "cmux Browser",
-		description:
-			"Use cmux WKWebView surfaces for browser automation when a cmux socket is available. Set PI_BROWSER_CMUX=0 or PI_BROWSER_CMUX=1 to override.",
+		description: "Enable cmux backend selection for inspection. Managed opens always use visible global Chromium.",
 	},
 });
 
@@ -88,7 +78,7 @@ export const cfgBrowserTern = register({
 		group: "Grep & Browser",
 		label: "Tern Browser",
 		description:
-			"Inside a Tern pane, open browser tabs as picture-in-pictures over omp's pane (native web view) instead of headless Chromium; falls back to Chromium when no Tern window can host them. Explicit app options, the relay and Browser CDP URL take precedence; app.tern:false opts one open out. Set PI_BROWSER_TERN=0 or PI_BROWSER_TERN=1 to override.",
+			"Enable Tern target inspection inside a Tern pane. Managed opens always use visible global Chromium; they cannot adopt external targets.",
 	},
 });
 
@@ -101,7 +91,7 @@ export const cfgBrowserFreezeOnTurnEnd = register({
 		group: "Grep & Browser",
 		label: "Freeze Browser Tabs On Turn End",
 		description:
-			"Freeze OMP-owned headless browser tabs when a turn settles so animated pages stop burning CPU/GPU while idle. Tabs unfreeze automatically on next use; pass persist:true on open to opt a tab out.",
+			"Freeze nonpersistent SDK-owned headless tabs when a turn settles. Agent browser opens are always persistent and excluded.",
 	},
 });
 
@@ -114,7 +104,7 @@ export const cfgBrowserIdleCloseSec = register({
 		group: "Grep & Browser",
 		label: "Browser Idle Close Timeout",
 		description:
-			"Close OMP-owned headless browser tabs and Tern browser picture-in-pictures idle longer than this many seconds (0 = never; session dispose still reaps). Never touches relay/CDP/spawned browsers or other sessions' tabs.",
+			"Close nonpersistent SDK-owned tabs after this many idle seconds (0 = never). Agent browser opens are persistent and excluded.",
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "900", label: "15 minutes" },

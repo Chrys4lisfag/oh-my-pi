@@ -13,6 +13,7 @@ import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 import { chromiumAvailable } from "./chromium-probe";
+import { acquireExternalTab } from "./acquire-external-tab";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const TAB_ID = 1;
@@ -303,7 +304,14 @@ describe("relay tabs Chrome detaches omp from", () => {
 				"tools.maxTimeout": 0,
 			}),
 		};
-		await invoke({ action: "open", app: { relay: true, target: "case=" }, timeout: 20 });
+		await acquireExternalTab(
+			name,
+			{ kind: "relay", cdpUrl: `http://127.0.0.1:${port}` },
+			{
+				target: "case=",
+				timeoutMs: 20_000,
+			},
+		);
 		await invoke({ action: "run", code: "await page.evaluate(() => { window.mark = 'kept'; });", timeout: 10 });
 		return extension;
 	}
@@ -541,7 +549,15 @@ describe("relay tabs Chrome detaches omp from", () => {
 			ext.refuseAttach = false;
 			await page?.evaluate("location.hash = 'moved'");
 			ext.urlChanged(`${pageUrl}#moved`);
-			await invoke({ action: "open", app: { relay: true, target: "case=" }, timeout: 20 });
+			if (!relay) throw new Error("Expected relay fixture");
+			await acquireExternalTab(
+				name,
+				{ kind: "relay", cdpUrl: `http://127.0.0.1:${relay.port}` },
+				{
+					target: "case=",
+					timeoutMs: 20_000,
+				},
+			);
 			expect((await invoke(readMark)).value).toBe("kept");
 		},
 		60_000,

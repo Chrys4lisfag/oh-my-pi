@@ -54,6 +54,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	resetSettingsForTest();
 });
 
@@ -150,7 +151,9 @@ describe("EventController error banner", () => {
 		>);
 
 		expect(showPinnedError).toHaveBeenCalledTimes(1);
-		expect(showPinnedError).toHaveBeenCalledWith(errorMessage);
+		const banner = Bun.stripANSI(new ErrorBannerComponent(showPinnedError.mock.calls[0][0]).render(120).join("\n"));
+		expect(banner).toContain(`${message.provider}/${message.model}`);
+		expect(banner).toContain(errorMessage);
 		// The same error is mirrored in the banner, so the transcript's inline
 		// `Error: …` line is suppressed to avoid a duplicate render.
 		expect(setErrorPinned).toHaveBeenCalledWith(true);
@@ -209,7 +212,85 @@ describe("EventController error banner", () => {
 
 		expect(clearPinnedError).not.toHaveBeenCalled();
 		expect(showError).not.toHaveBeenCalled();
-		expect(showPinnedError).toHaveBeenCalledWith(finalError);
+		const banner = Bun.stripANSI(
+			new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(160).join("\n"),
+		);
+		expect(banner).toContain(`${message.provider}/${message.model}`);
+		expect(banner).toContain(finalError);
+	});
+
+	it("preserves distinct providers sharing a model across retry hops and annotations", async () => {
+		const { controller, ctx, showPinnedError } = createFixture();
+		const failures = ["provider-a", "provider-b", "provider-c"].map((provider, index) =>
+			makeAssistantMessage({
+				provider,
+				model: "shared-model",
+				content: [],
+				timestamp: 1000 + index,
+				stopReason: "error",
+				errorMessage: `${provider} rejected request`,
+			}),
+		);
+		const components: AssistantMessageComponent[] = [];
+		const assertVisible = (count: number) => {
+			const transcript = Bun.stripANSI(ctx.chatContainer.render(200).join("\n"));
+			for (const message of failures.slice(0, count)) {
+				expect(transcript).toContain(`${message.provider}/${message.model}`);
+				expect(transcript).toContain(message.errorMessage!);
+			}
+		};
+		await controller.handleEvent({ type: "agent_start" });
+		for (const [index, message] of failures.entries()) {
+			await controller.handleEvent({
+				type: "message_start",
+				message: { ...message, stopReason: "stop", errorMessage: undefined },
+			});
+			const component = ctx.streamingComponent;
+			if (!(component instanceof AssistantMessageComponent)) throw new Error("Expected assistant component");
+			components.push(component);
+			await controller.handleEvent({ type: "message_end", message });
+			const banner = Bun.stripANSI(
+				new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(200).join("\n"),
+			);
+			expect(banner).toContain(`${message.provider}/${message.model}`);
+			expect(banner).toContain(message.errorMessage!);
+			if (index < failures.length - 1) {
+				await controller.handleEvent({
+					type: "auto_retry_start",
+					attempt: index + 1,
+					maxAttempts: 2,
+					delayMs: 0,
+					errorMessage: message.errorMessage!,
+				});
+				await controller.handleEvent({ type: "agent_start" });
+				assertVisible(index + 1);
+			}
+		}
+		await controller.handleEvent({
+			type: "auto_retry_end",
+			success: false,
+			attempt: 2,
+			finalError: failures[2].errorMessage,
+			retryErrors: components.slice(0, 2).map((component, index) => ({
+				entryId: `retry-${index}`,
+				note: "switched provider; retried",
+				persistenceKey: component.messagePersistenceKey(),
+				retryRecovery: {
+					kind: "auto-retry",
+					status: index === 0 ? "recovered" : "superseded",
+					attempt: index + 1,
+					recoveredAt: "2026-10-22T00:00:00.000Z",
+					recovery: "model",
+					note: "switched provider; retried",
+				},
+			})),
+		});
+		assertVisible(2);
+		const banner = Bun.stripANSI(
+			new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(200).join("\n"),
+		);
+		expect(banner).toContain("provider-c/shared-model");
+		expect(banner).toContain(failures[2].errorMessage!);
 	});
 
 	it("keeps retry-attempt context when a terminal provider error is pinned", async () => {
@@ -235,7 +316,12 @@ describe("EventController error banner", () => {
 		} as Extract<AgentSessionEvent, { type: "auto_retry_end" }>);
 
 		expect(showError).not.toHaveBeenCalled();
-		expect(showPinnedError).toHaveBeenCalledWith("Retry failed after 3 attempts: Service unavailable");
+		const banner = Bun.stripANSI(
+			new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(120).join("\n"),
+		);
+		expect(banner).toContain(`${message.provider}/${message.model}`);
+		expect(banner).toContain(errorMessage);
+		expect(banner).toContain("3 attempts");
 	});
 
 	it("surfaces a local continuation failure instead of the stale pinned provider error", async () => {
@@ -275,7 +361,10 @@ describe("EventController error banner", () => {
 		expect(showPinnedError).not.toHaveBeenCalled();
 		expect(clearPinnedError).toHaveBeenCalledTimes(1);
 		expect(setErrorPinned).toHaveBeenCalledWith(false);
-		expect(showError).toHaveBeenCalledWith(`Retry failed after 1 attempts: ${finalError}`);
+		const failure = showError.mock.calls.at(-1)![0];
+		expect(failure).toContain(`${message.provider}/${message.model}`);
+		expect(failure).toContain(finalError);
+		expect(failure).toContain("1 attempts");
 	});
 
 	it("shows a failed retry banner when no terminal assistant error exists", async () => {
@@ -288,9 +377,9 @@ describe("EventController error banner", () => {
 			finalError: "Assistant returned empty stop after retry cap",
 		} as Extract<AgentSessionEvent, { type: "auto_retry_end" }>);
 
-		expect(showError).toHaveBeenCalledWith(
-			"Retry failed after 3 attempts: Assistant returned empty stop after retry cap",
-		);
+		const failure = showError.mock.calls.at(-1)![0];
+		expect(failure).toContain("3 attempts");
+		expect(failure).toContain("Assistant returned empty stop after retry cap");
 	});
 
 	it("restores the transcript inline error when the next turn starts", async () => {
@@ -570,12 +659,18 @@ describe("AssistantMessageComponent error pinning", () => {
 		});
 		const component = new AssistantMessageComponent(message);
 
-		expect(Bun.stripANSI(component.render(120).join("\n"))).toContain("Error: 400 invalid reasoning value");
+		const initial = Bun.stripANSI(component.render(120).join("\n"));
+		expect(initial).toContain(`${message.provider}/${message.model}`);
+		expect(initial).toContain(message.errorMessage!);
 
 		component.setErrorPinned(true);
-		expect(Bun.stripANSI(component.render(120).join("\n"))).not.toContain("Error: 400 invalid reasoning value");
+		const pinned = Bun.stripANSI(component.render(120).join("\n"));
+		expect(pinned).not.toContain(`${message.provider}/${message.model}`);
+		expect(pinned).not.toContain(message.errorMessage!);
 
 		component.setErrorPinned(false);
-		expect(Bun.stripANSI(component.render(120).join("\n"))).toContain("Error: 400 invalid reasoning value");
+		const restored = Bun.stripANSI(component.render(120).join("\n"));
+		expect(restored).toContain(`${message.provider}/${message.model}`);
+		expect(restored).toContain(message.errorMessage!);
 	});
 });

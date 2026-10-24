@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -11,6 +12,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { $which } from "@oh-my-pi/pi-utils/which";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const FFMPEG_AVAILABLE = Boolean($which("ffmpeg") && $which("ffprobe"));
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-recording-"));

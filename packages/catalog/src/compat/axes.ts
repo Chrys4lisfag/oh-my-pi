@@ -402,6 +402,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	},
 	"clamp-context-override": { key: "clampContextOverride", set: "catalog", shape: "scalar" },
 	"context-promotion-target": { key: "contextPromotionTarget", set: "catalog", shape: "scalar" },
+	/** Seeds the context window only when the row reports none. */
+	"context-window-fallback": { key: "contextWindowFallback", set: "catalog", shape: "scalar" },
 	"context-window-floor": { key: "contextWindowFloor", set: "catalog", shape: "scalar" },
 	"context-window-authoritative": {
 		key: "contextWindowAuthoritative",

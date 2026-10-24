@@ -61,7 +61,7 @@ function texts(node: TspNode | undefined): string {
 }
 
 describe("native transcript redesign", () => {
-	it("draws a failed request as one frame: status chip, the message once, actions that run omp's commands", async () => {
+	it("draws a failed request with its status chip, qualified original body and working actions", async () => {
 		const actions: TranscriptAction[] = [];
 		setTranscriptActionHandler(action => actions.push(action));
 		const component = new AssistantMessageComponent(
@@ -77,13 +77,15 @@ describe("native transcript redesign", () => {
 			text: "500",
 		});
 		const message = harness.find(node => node.p?.role === "omp.error.message");
-		expect(texts(message)).toBe("upstream overloaded (type=server_error)");
+		const qualifiedError =
+			"[anthropic/claude-sonnet-4-5]\n500 upstream overloaded\nupstream overloaded (type=server_error)";
+		expect(texts(message)).toBe(qualifiedError);
 
 		const retry = harness.find(node => node.p?.role === "omp.error.action" && texts(node).startsWith("Retry"));
 		harness.event({ ev: "action", sf: harness.terminal.surface!, id: retry!.id, act: "retry" });
 		const copy = harness.find(node => node.p?.role === "omp.error.action" && texts(node).startsWith("Copy"));
 		harness.event({ ev: "action", sf: harness.terminal.surface!, id: copy!.id, act: "copy-error" });
-		expect(actions).toEqual([{ act: "retry" }, { act: "copy", text: "upstream overloaded (type=server_error)" }]);
+		expect(actions).toEqual([{ act: "retry" }, { act: "copy", text: qualifiedError }]);
 		expect(harness.errors).toEqual([]);
 	});
 

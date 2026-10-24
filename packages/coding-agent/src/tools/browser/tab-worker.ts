@@ -1676,6 +1676,9 @@ export class WorkerCore {
 			case "close":
 				await this.#close();
 				return;
+			case "disconnect":
+				await this.#close(false);
+				return;
 		}
 	}
 
@@ -3451,28 +3454,41 @@ export class WorkerCore {
 		}
 	}
 
-	async #close(): Promise<void> {
+	/** Stop an inline worker's connection even if graceful cleanup is stuck. */
+	disconnect(): void {
+		this.#unsub();
+		this.#uninstallRejectionGuard();
+		this.#active?.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError()));
+		this.#dialogs?.dispose();
+		this.#emulation?.dispose();
+		if (this.#browser?.connected) this.#browser.disconnect();
+	}
+
+	async #close(closePage = true): Promise<void> {
 		this.#unsub();
 		this.#uninstallRejectionGuard();
 		this.#clearElementCache();
 		const page = this.#page;
-		await this.#recording.close().catch(error => {
-			this.#log("warn", "Failed to finalize active browser recording during tab close", {
-				error: error instanceof Error ? error.message : String(error),
+		try {
+			await this.#recording.close().catch(error => {
+				this.#log("warn", "Failed to finalize active browser recording during tab close", {
+					error: error instanceof Error ? error.message : String(error),
+				});
 			});
-		});
-		await this.#webmcp?.dispose().catch(() => undefined);
-		this.#webmcp = undefined;
-		this.#dialogs?.dispose();
-		await this.#network?.close();
-		await this.#downloads?.close();
-		await this.#tracing?.dispose();
-		await this.#consoleCapture.detach();
-		this.#emulation?.dispose();
-		if (this.#ownsPage && page && !page.isClosed()) await page.close().catch(() => undefined);
-		if (this.#browser?.connected) this.#browser.disconnect();
-		this.#transport.send({ type: "closed" });
-		this.#transport.close();
+			await this.#webmcp?.dispose().catch(() => undefined);
+			this.#webmcp = undefined;
+			this.#dialogs?.dispose();
+			await this.#network?.close();
+			await this.#downloads?.close();
+			await this.#tracing?.dispose();
+			await this.#consoleCapture.detach();
+			this.#emulation?.dispose();
+		} finally {
+			if (closePage && this.#ownsPage && page && !page.isClosed()) await page.close().catch(() => undefined);
+			this.disconnect();
+			this.#transport.send({ type: "closed" });
+			this.#transport.close();
+		}
 	}
 
 	#requirePage(): Page {

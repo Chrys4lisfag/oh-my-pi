@@ -80,16 +80,6 @@ export function isSharedBrowserDaemonName(name: string): boolean {
 	return name === sharedBrowserDaemonName(true) || name === sharedBrowserDaemonName(false);
 }
 
-/**
- * Stable profile under the broker's runtime dir: reused across launches, and
- * never contended by pre-daemon Chromiums that used throwaway temp profiles.
- */
-async function sharedBrowserProfileDir(projectDir: string, name: string): Promise<string> {
-	const globalDir = await canonicalProjectDir(getGlobalDaemonRuntimeDir(GLOBAL_BROWSER_SCOPE));
-	const runtimeDir = projectDir === globalDir ? projectDir : daemonRuntimeDir(projectDir);
-	return path.join(runtimeDir, `${name}.profile`);
-}
-
 function wsEndpointOf(snapshot: DaemonSnapshot | undefined): string | undefined {
 	return snapshot?.readyMatch?.match(/ws:\/\/\S+/)?.[0];
 }
@@ -133,6 +123,7 @@ export async function ensureSharedBrowser(opts: {
 	const launch = await resolveSharedBrowserLaunchSpec({
 		headless: opts.headless,
 		userDataDir,
+		restoreSession: opts.globalState === true,
 		viewport: opts.viewport,
 	});
 	if (!launch) return null;
@@ -154,6 +145,7 @@ export async function ensureSharedBrowser(opts: {
 				launch,
 				userDataDir,
 				runtimeDir,
+				opts.globalState === true,
 				claim !== null,
 				opts.signal,
 			);
@@ -184,28 +176,58 @@ async function claimProfile(userDataDir: string, signal?: AbortSignal): Promise<
 }
 
 /**
- * Restart a project-shared browser for `omp ps`. The broker's own restart
- * relaunches the persisted spec on the same profile, where Chromium would
- * reopen every page the stopped process had open. This holds the profile
- * claim throughout, so no other client starts Chrome in between, stops the
- * daemon, prepares the profile as for a cold start once the stop is
- * confirmed, and only then asks the broker to relaunch.
+ * Restart a shared browser for `omp ps` while holding its profile claim.
+ * Global scope retains session restore state; project scope discards it.
  */
 export async function restartSharedBrowser(
 	client: DaemonBrokerClient,
 	name: string,
 	signal?: AbortSignal,
 ): Promise<DaemonSnapshot> {
-	const userDataDir = await sharedBrowserProfileDir(client.projectDir, name);
+	const projectDir = await canonicalProjectDir(client.projectDir);
+	const globalState = projectDir === (await canonicalProjectDir(getGlobalDaemonRuntimeDir(GLOBAL_BROWSER_SCOPE)));
+	const userDataDir = path.join(globalState ? projectDir : daemonRuntimeDir(client.projectDir), `${name}.profile`);
 	const claim = await claimProfile(userDataDir, signal);
 	if (!claim) throw new Error(`${name} is being started by another omp process; try again shortly`);
 	try {
+		const launch = globalState
+			? await resolveSharedBrowserLaunchSpec({
+					headless: name === sharedBrowserDaemonName(true),
+					userDataDir,
+					restoreSession: true,
+				})
+			: undefined;
+		if (globalState && !launch) throw new Error(`Could not resolve Chromium to restart ${name}`);
 		const stopped = await client.request({ op: "stop", name, timeoutMs: RESTART_STOP_TIMEOUT_MS }, signal);
 		if (stopped.op !== "stop") throw new Error(`Unexpected broker response ${stopped.op}`);
 		if (stopped.daemon.state !== "exited" && stopped.daemon.state !== "failed") {
 			throw new Error(`${name} is still ${stopped.daemon.state} after the stop; it was not restarted`);
 		}
-		await seedOwnedProfilePreferences(userDataDir);
+		await seedOwnedProfilePreferences(userDataDir, globalState);
+		if (launch) {
+			const restarted = await client.request(
+				{
+					op: "start",
+					replace: true,
+					spec: {
+						name,
+						application: launch.executablePath,
+						args: launch.args,
+						env: {},
+						cwd: client.projectDir,
+						pty: false,
+						windowsHide: name === sharedBrowserDaemonName(true),
+						ready: { log: READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },
+						restart: "no",
+						persist: true,
+						detached: false,
+					},
+				},
+				signal,
+			);
+			if (restarted.op !== "start") throw new Error(`Unexpected broker response ${restarted.op}`);
+			return restarted.daemon;
+		}
 		await discardOwnedProfileSessions(userDataDir);
 		const restarted = await client.request({ op: "restart", name }, signal);
 		if (restarted.op !== "restart") throw new Error(`Unexpected broker response ${restarted.op}`);
@@ -218,9 +240,8 @@ export async function restartSharedBrowser(
 /**
  * One describe→adopt-or-start round. Starts Chrome only when this round holds
  * the profile claim and the broker established that no live daemon owns the
- * profile, after preparing it (seeding Preferences, discarding the previous
- * Chrome's session-restore state); adopting an existing browser never writes
- * the profile.
+ * profile, after preparing its preferences and retaining global sessions or
+ * discarding project sessions. Adopting a browser never writes the profile.
  * Resolves undefined when the caller should run another round.
  */
 async function adoptOrStart(
@@ -229,6 +250,7 @@ async function adoptOrStart(
 	launch: SharedBrowserLaunchSpec,
 	userDataDir: string,
 	runtimeDir: string,
+	globalState: boolean,
 	claimed: boolean,
 	signal?: AbortSignal,
 ): Promise<SharedBrowserEndpoint | undefined> {
@@ -243,6 +265,7 @@ async function adoptOrStart(
 			existing.readyAt !== undefined ? existing : await waitReady(client, name, "Shared browser", signal);
 		const wsEndpoint = wsEndpointOf(settled);
 		if (wsEndpoint && (await probeEndpoint(wsEndpoint))) {
+			if (globalState && !settled?.persist) await persistGlobalBrowser(client, name, signal);
 			return { wsEndpoint, daemonName: name, projectDir: client.projectDir, runtimeDir };
 		}
 		// Live record but unreachable Chrome (wedged, or readiness never
@@ -253,8 +276,8 @@ async function adoptOrStart(
 	// Without the claim the profile cannot be prepared, and an unprepared start
 	// restores the stale session; the claim holder starts Chrome instead.
 	if (!claimed) return undefined;
-	await seedOwnedProfilePreferences(userDataDir);
-	await discardOwnedProfileSessions(userDataDir);
+	await seedOwnedProfilePreferences(userDataDir, globalState);
+	if (!globalState) await discardOwnedProfileSessions(userDataDir);
 	try {
 		const started = await client.request(
 			{
@@ -266,9 +289,10 @@ async function adoptOrStart(
 					env: {},
 					cwd: client.projectDir,
 					pty: false,
+					windowsHide: name === sharedBrowserDaemonName(true),
 					ready: { log: READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },
 					restart: "no",
-					persist: false,
+					persist: globalState,
 					detached: false,
 				},
 			},
@@ -290,6 +314,18 @@ async function adoptOrStart(
 		});
 	}
 	return undefined;
+}
+
+async function persistGlobalBrowser(
+	client: DaemonBrokerClient,
+	name: string,
+	signal?: AbortSignal,
+): Promise<DaemonSnapshot> {
+	const result = await client.request({ op: "mode", name, mode: "persist" }, signal);
+	if (result.op !== "mode" || !result.daemon.persist) {
+		throw new Error(`Could not preserve the global browser daemon ${name}`);
+	}
+	return result.daemon;
 }
 
 /** Seams for {@link stopSharedBrowserIfUnreachable}; the defaults hit the real broker and CDP probe. */

@@ -1620,7 +1620,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 			writeModelCache(
-				"empty-proxy:openai-models-list-context-v4",
+				"empty-proxy:openai-models-list-context-v5",
 				Date.now(),
 				[
 					buildModel({
@@ -1690,7 +1690,7 @@ describe("ModelRegistry", () => {
 
 			writeConfig(discoveryA);
 			writeModelCache(
-				"split-proxy:openai-models-list-context-v4",
+				"split-proxy:openai-models-list-context-v5",
 				Date.now(),
 				[
 					buildModel({
@@ -1733,7 +1733,7 @@ describe("ModelRegistry", () => {
 			const db = new Database(path.join(tempDir, "models.db"), { readonly: true });
 			const cacheIds = db
 				.query<{ provider_id: string }, []>(
-					"SELECT provider_id FROM model_cache WHERE provider_id LIKE 'split-proxy:openai-models-list-context-v4:endpoint-%'",
+					"SELECT provider_id FROM model_cache WHERE provider_id LIKE 'split-proxy:openai-models-list-context-v5:endpoint-%'",
 				)
 				.all()
 				.map(row => row.provider_id);
@@ -2466,8 +2466,8 @@ describe("ModelRegistry", () => {
 			expect(gpt56?.cost.output).toBeGreaterThan(0);
 			expect(gpt56?.cost.longContext).toMatchObject({
 				inputThreshold: 272_000,
-				input: 10,
-				output: 45,
+				input: 8,
+				output: 30,
 			});
 		});
 
@@ -2896,7 +2896,11 @@ describe("ModelRegistry", () => {
 			await registry.refresh("online");
 
 			const disabledProbeUrls = requestedUrls.filter(
-				url => url.includes("127.0.0.1:11434") || url.includes("127.0.0.1:8080") || url.includes("127.0.0.1:1234"),
+				url =>
+					url.includes("127.0.0.1:11434") ||
+					url.includes("127.0.0.1:8080") ||
+					url.includes("127.0.0.1:9931") ||
+					url.includes("127.0.0.1:1234"),
 			);
 			expect(disabledProbeUrls).toEqual([]);
 		});
@@ -3175,7 +3179,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 			writeModelCache(
-				"future-sol-provider:openai-models-list-context-v4",
+				"future-sol-provider:openai-models-list-context-v5",
 				Date.now(),
 				[
 					["vendor/gpt-6.1-sol", 128_000],
@@ -3867,7 +3871,7 @@ describe("ModelRegistry", () => {
 				{
 					seedCache: dbPath =>
 						writeModelCache(
-							"cached-compact-proxy:openai-models-list-context-v4",
+							"cached-compact-proxy:openai-models-list-context-v5",
 							Date.now(),
 							[
 								buildModel({

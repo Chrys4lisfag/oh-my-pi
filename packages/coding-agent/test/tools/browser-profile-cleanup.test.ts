@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type DaemonBrokerClient, DaemonBrokerRejectedError } from "@oh-my-pi/pi-coding-agent/launch/client";
 import * as daemonClient from "@oh-my-pi/pi-coding-agent/launch/client";
-import { daemonRuntimeDir } from "@oh-my-pi/pi-coding-agent/launch/paths";
+import { canonicalProjectDir, daemonRuntimeDir } from "@oh-my-pi/pi-coding-agent/launch/paths";
 import type { DaemonOperation, DaemonRpcResult } from "@oh-my-pi/pi-coding-agent/launch/protocol";
 import * as browserAttach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import * as browserLaunch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -23,7 +23,7 @@ import {
 	restartSharedBrowser,
 	sharedBrowserDaemonName,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
-import type { DaemonSnapshot, DaemonState } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSnapshot, DaemonSpec, DaemonState } from "@oh-my-pi/pi-tui/tools/daemon";
 import * as piUtils from "@oh-my-pi/pi-utils";
 
 async function makeProfileDir(): Promise<string> {
@@ -51,10 +51,16 @@ function fakeSharedBroker(
 		onStop?: () => Promise<DaemonState | undefined>;
 		onStart?: () => Promise<void>;
 	} = {},
-): { client: DaemonBrokerClient; starts: number; restore(): void } {
+): {
+	client: DaemonBrokerClient;
+	starts: number;
+	specs: DaemonSpec[];
+	launchOptions: Parameters<typeof browserLaunch.resolveSharedBrowserLaunchSpec>[0][];
+	restore(): void;
+} {
 	let daemon: DaemonSnapshot | undefined;
 	const spies: Array<{ mockRestore(): void }> = [];
-	const launch = async (name: string): Promise<DaemonSnapshot> => {
+	const launch = async (name: string, persist = daemon?.persist ?? false): Promise<DaemonSnapshot> => {
 		broker.starts++;
 		const now = Date.now();
 		const launched: DaemonSnapshot = {
@@ -67,7 +73,7 @@ function fakeSharedBroker(
 			readyMatch: `DevTools listening on ${wsEndpoint}`,
 			restartCount: 0,
 			outputBytes: 0,
-			persist: false,
+			persist,
 			detached: false,
 		};
 		daemon = launched;
@@ -90,10 +96,15 @@ function fakeSharedBroker(
 				case "list":
 					return { op: "list", daemons: daemon ? [daemon] : [] };
 				case "start":
-					if (daemon) {
+					if (daemon && (!operation.replace || (daemon.state !== "exited" && daemon.state !== "failed"))) {
 						throw new DaemonBrokerRejectedError(`Daemon ${operation.spec.name} is already ${daemon.state}`);
 					}
-					return { op: "start", daemon: await launch(operation.spec.name), readyTimedOut: false };
+					broker.specs.push(operation.spec);
+					return {
+						op: "start",
+						daemon: await launch(operation.spec.name, operation.spec.persist),
+						readyTimedOut: false,
+					};
 				case "stop": {
 					if (!daemon) throw unknown(operation.name);
 					daemon = { ...daemon, state: (await hooks.onStop?.()) ?? "exited" };
@@ -102,6 +113,13 @@ function fakeSharedBroker(
 				case "restart":
 					if (!daemon) throw unknown(operation.name);
 					return { op: "restart", daemon: await launch(operation.name) };
+				case "mode":
+					if (!daemon) throw unknown(operation.name);
+					if (daemon.state === "exited" || daemon.state === "failed" || daemon.state === "stopping") {
+						throw new Error(`Daemon ${operation.name} is ${daemon.state}`);
+					}
+					daemon = { ...daemon, persist: operation.mode === "persist" };
+					return { op: "mode", daemon };
 				default:
 					throw new Error(`Unexpected broker op ${operation.op}`);
 			}
@@ -110,15 +128,21 @@ function fakeSharedBroker(
 	const broker = {
 		client,
 		starts: 0,
+		specs: [] as DaemonSpec[],
+		launchOptions: [] as Parameters<typeof browserLaunch.resolveSharedBrowserLaunchSpec>[0][],
 		restore() {
 			for (const spy of spies) spy.mockRestore();
 		},
 	};
 	spies.push(
 		spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client),
-		spyOn(browserLaunch, "resolveSharedBrowserLaunchSpec").mockResolvedValue({
-			executablePath: "/fake/chrome",
-			args: [],
+		spyOn(daemonClient, "daemonClientForGlobal").mockResolvedValue(client),
+		spyOn(browserLaunch, "resolveSharedBrowserLaunchSpec").mockImplementation(async opts => {
+			broker.launchOptions.push(opts);
+			return {
+				executablePath: "/fake/chrome",
+				args: opts.restoreSession ? ["--restore-last-session"] : ["about:blank"],
+			};
 		}),
 		spyOn(browserAttach, "probeCdpStatus").mockResolvedValue(200),
 	);
@@ -200,6 +224,61 @@ describe("owned Chromium profile preferences", () => {
 		}
 	});
 
+	it("enables session restore without replacing existing profile or session preferences", async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-global-profile-prefs-"));
+		const file = path.join(dir, "Default", "Preferences");
+		try {
+			await Bun.write(
+				file,
+				JSON.stringify({
+					intl: { accept_languages: "en-US" },
+					profile: { exit_type: "Normal", password_manager_leak_detection: false },
+					session: { restore_on_startup: 5, startup_urls: ["https://example.test/"] },
+				}),
+			);
+			await seedOwnedProfilePreferences(dir, true);
+			expect(await Bun.file(file).json()).toEqual({
+				intl: { accept_languages: "en-US" },
+				profile: { exit_type: "Normal", password_manager_leak_detection: false },
+				session: { restore_on_startup: 1, startup_urls: ["https://example.test/"] },
+			});
+			await seedOwnedProfilePreferences(dir, true);
+			expect((await Bun.file(file).json()).session.restore_on_startup).toBe(1);
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves invalid global preferences untouched and rejects preparation", async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-global-profile-invalid-"));
+		const file = path.join(dir, "Default", "Preferences");
+		try {
+			for (const content of ["{truncated", "[]"]) {
+				await Bun.write(file, content);
+				await expect(seedOwnedProfilePreferences(dir, true)).rejects.toThrow();
+				expect(await Bun.file(file).text()).toBe(content);
+			}
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects failed global preference writes without replacing the existing file", async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-global-profile-write-"));
+		const file = path.join(dir, "Default", "Preferences");
+		const original = JSON.stringify({ intl: { accept_languages: "en-US" } });
+		await Bun.write(file, original);
+		const rename = spyOn(fs.promises, "rename").mockRejectedValue(new Error("profile locked"));
+		try {
+			await expect(seedOwnedProfilePreferences(dir, true)).rejects.toThrow("profile locked");
+			expect(await Bun.file(file).text()).toBe(original);
+			expect(await fs.promises.readdir(path.join(dir, "Default"))).toEqual(["Preferences"]);
+		} finally {
+			rename.mockRestore();
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("warns instead of failing the launch and leaves no staged file when the write fails", async () => {
 		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-chrome-profile-test-"));
 		const renameSpy = spyOn(fs.promises, "rename").mockRejectedValue(
@@ -270,6 +349,107 @@ describe("owned Chromium profile preferences", () => {
 });
 
 describe("shared Chromium session-restore state", () => {
+	it.each([false, true])(
+		"retains global sessions and preferences across cold start, adoption, and restart (headless=%s)",
+		async headless => {
+			const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-global-profile-sessions-"));
+			const globalDir = await canonicalProjectDir(root);
+			const name = sharedBrowserDaemonName(headless);
+			const profileDir = path.join(globalDir, `${name}.profile`);
+			const sessionsDir = path.join(profileDir, "Default", "Sessions");
+			const prefsFile = path.join(profileDir, "Default", "Preferences");
+			const sessionFile = path.join(sessionsDir, "Session_13436291949708538");
+			const wsEndpoint = "ws://127.0.0.1:9222/devtools/browser/global";
+			const sessionsAtLaunch: string[][] = [];
+			const globalScope = spyOn(piUtils, "getGlobalDaemonRuntimeDir").mockReturnValue(root);
+			const broker = fakeSharedBroker(globalDir, wsEndpoint, {
+				async onStart() {
+					sessionsAtLaunch.push(await fs.promises.readdir(sessionsDir));
+				},
+			});
+			try {
+				await Bun.write(sessionFile, "retained session fixture");
+				await Bun.write(
+					prefsFile,
+					JSON.stringify({ intl: { accept_languages: "en-US" }, session: { pinned_tabs: [] } }),
+				);
+				const endpoint = await ensureSharedBrowser({
+					projectDir: path.join(root, "project-a"),
+					headless,
+					globalState: true,
+				});
+				expect(endpoint?.runtimeDir).toBe(globalDir);
+				expect(broker.specs[0]).toMatchObject({ persist: true, windowsHide: headless });
+				expect(sessionsAtLaunch).toEqual([[path.basename(sessionFile)]]);
+				expect(await Bun.file(prefsFile).json()).toMatchObject({
+					intl: { accept_languages: "en-US" },
+					session: { restore_on_startup: 1, pinned_tabs: [] },
+				});
+
+				const livePrefs = JSON.stringify({ live: true, session: { restore_on_startup: 5 } });
+				await Bun.write(prefsFile, livePrefs);
+				await broker.client.request({ op: "mode", name, mode: "session" });
+				await ensureSharedBrowser({ projectDir: path.join(root, "project-b"), headless, globalState: true });
+				const adopted = await broker.client.request({ op: "describe", name });
+				expect(adopted.op === "describe" && adopted.daemon.persist).toBe(true);
+				expect(broker.starts).toBe(1);
+				expect(await Bun.file(prefsFile).text()).toBe(livePrefs);
+
+				broker.specs[0]!.args = ["about:blank"];
+				await broker.client.request({ op: "mode", name, mode: "session" });
+				const restarted = await restartSharedBrowser(broker.client, name);
+				expect(restarted.persist).toBe(true);
+				expect(broker.starts).toBe(2);
+				expect(broker.specs).toHaveLength(2);
+				expect(broker.specs[1]).toMatchObject({
+					persist: true,
+					windowsHide: headless,
+					args: ["--restore-last-session"],
+				});
+				expect(broker.launchOptions.at(-1)).toEqual({ headless, userDataDir: profileDir, restoreSession: true });
+				expect(broker.launchOptions).toHaveLength(3);
+				expect(sessionsAtLaunch).toEqual([[path.basename(sessionFile)], [path.basename(sessionFile)]]);
+				expect(await Bun.file(sessionFile).text()).toBe("retained session fixture");
+				expect(await Bun.file(prefsFile).json()).toMatchObject({ live: true, session: { restore_on_startup: 1 } });
+			} finally {
+				broker.restore();
+				globalScope.mockRestore();
+				await fs.promises.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("leaves a live global daemon untouched when fresh Chromium resolution fails", async () => {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-global-restart-resolution-"));
+		const globalDir = await canonicalProjectDir(root);
+		const name = sharedBrowserDaemonName(false);
+		const globalScope = spyOn(piUtils, "getGlobalDaemonRuntimeDir").mockReturnValue(root);
+		let stops = 0;
+		const broker = fakeSharedBroker(globalDir, "ws://127.0.0.1:9222/devtools/browser/global", {
+			async onStop() {
+				stops++;
+				return "exited";
+			},
+		});
+		try {
+			await ensureSharedBrowser({ projectDir: root, headless: false, globalState: true });
+			const resolver = spyOn(browserLaunch, "resolveSharedBrowserLaunchSpec").mockResolvedValue(null);
+			try {
+				await expect(restartSharedBrowser(broker.client, name)).rejects.toThrow("Could not resolve Chromium");
+			} finally {
+				resolver.mockRestore();
+			}
+			expect(stops).toBe(0);
+			expect(broker.starts).toBe(1);
+			const running = await broker.client.request({ op: "describe", name });
+			expect(running.op === "describe" && running.daemon.state).toBe("ready");
+		} finally {
+			broker.restore();
+			globalScope.mockRestore();
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("discards the previous Chrome's sessions before a cold start and never touches a live Chrome's", async () => {
 		const projectDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-shared-profile-sessions-"));
 		const name = sharedBrowserDaemonName(true);
@@ -298,6 +478,7 @@ describe("shared Chromium session-restore state", () => {
 			failNextDescribe = new Error("broker socket closed");
 			expect((await ensureSharedBrowser({ projectDir, headless: true }))?.wsEndpoint).toBe(wsEndpoint);
 			expect(sessionsAtLaunch).toEqual([]);
+			expect(broker.specs[0]).toMatchObject({ persist: false, windowsHide: true });
 
 			// The running Chrome records its own session; attaching to it must leave that alone.
 			await Bun.write(path.join(sessionsDir, "Session_13436291949708538"), "live chrome");

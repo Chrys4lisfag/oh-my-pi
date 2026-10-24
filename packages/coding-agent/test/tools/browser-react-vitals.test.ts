@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import type { Server } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
@@ -8,6 +9,7 @@ import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supe
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const fixtureDir = path.join(import.meta.dir, "../fixtures");
 const reactFixture = Bun.file(path.join(fixtureDir, "react-18.3.1.production.min.js"));

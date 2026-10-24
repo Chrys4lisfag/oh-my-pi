@@ -22,6 +22,7 @@ import {
 	reapOrphanSharedTargets,
 	recordSharedTarget,
 	resetOrphanRegistryForTest,
+	retainSharedTarget,
 	type SharedTargetScope,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
 import type { Browser } from "puppeteer-core";
@@ -57,16 +58,24 @@ async function deadPid(): Promise<number> {
 
 /** Minimal puppeteer Browser stub recording closes and optionally failing selected targets. */
 function makeBrowser(closed: string[], failTargets: ReadonlySet<string> = new Set()): Browser {
+	const destroyedHandlers = new Set<(event: { targetId: string }) => void>();
 	const session = {
 		send: async (method: string, params?: { targetId: string }) => {
 			if (method === "Target.getTargets") {
 				return { targetInfos: [...failTargets].map(targetId => ({ targetId })) };
 			}
+			if (method === "Target.setDiscoverTargets") return {};
 			if (!params) throw new Error(`Missing params for ${method}`);
 			if (failTargets.has(params.targetId)) throw new Error("transient CDP failure");
 			closed.push(params.targetId);
+			const { targetId } = params;
+			queueMicrotask(() => {
+				for (const handler of destroyedHandlers) handler({ targetId });
+			});
 			return { success: true };
 		},
+		on: (_event: string, handler: (event: { targetId: string }) => void) => destroyedHandlers.add(handler),
+		off: (_event: string, handler: (event: { targetId: string }) => void) => destroyedHandlers.delete(handler),
 		detach: async () => undefined,
 	};
 	return {
@@ -170,6 +179,21 @@ describe("orphan-registry — ownership scan", () => {
 });
 
 describe("orphan-registry — reap", () => {
+	it("never reaps retained targets after the owning process dies", async () => {
+		const scope = trackedScope();
+		await recordSharedTarget(scope, "persistent");
+		await recordSharedTarget(scope, "transient");
+		await retainSharedTarget(scope, "persistent");
+		const record = await Bun.file(path.join(registryDir(scope), `${process.pid}.json`)).json();
+		expect(record.targets).toEqual(["transient"]);
+		const dead = await deadPid();
+		await writeOwnershipFile(scope, { ...record, pid: dead, updatedAt: 0 });
+		const closed: string[] = [];
+
+		expect(await reapOrphanSharedTargets(makeBrowser(closed), scope)).toBe(1);
+		expect(closed).toEqual(["transient"]);
+	});
+
 	it("closes a dead owner's targets via CDP and deletes its ownership file", async () => {
 		const scope = trackedScope();
 		const dead = await deadPid();

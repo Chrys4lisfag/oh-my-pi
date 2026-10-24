@@ -44,6 +44,15 @@ class "kimi" {
 			max "max"
 		}
 	}
+	// residue: K3 taxonomy also includes older and restricted-window SKUs.
+	// https://platform.kimi.ai/docs/pricing/chat.md
+	// https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart.md#important-limits
+	models "*kimi-k3.1-pro" "*kimi-k3.1-pro-highspeed" {
+		context-window-fallback 1048576
+		// Output maximum, not the API's 131072-token default.
+		max-tokens-fallback 1048576
+		reasoning-effort-capable #true
+	}
 	on "alibaba-coding-plan" "cursor" "kimi-code" "moonshot" "ollama-cloud" "openrouter" {
 		family "k2.5" {
 			thinking-efforts "minimal" "low" "medium" "high"

@@ -76,7 +76,7 @@ async function flush(dir: string): Promise<void> {
 	const owned = ownedByDir.get(dir);
 	const file = path.join(dir, `${process.pid}.json`);
 	if (!owned || owned.size === 0) {
-		await fs.rm(file, { force: true }).catch(() => undefined);
+		await fs.rm(file, { force: true });
 		return;
 	}
 	const record: OwnershipFile = { pid: process.pid, updatedAt: Date.now(), targets: [...owned] };
@@ -102,12 +102,18 @@ export async function recordSharedTarget(scope: SharedTargetScope, targetId: str
 	);
 }
 
-/** Drop `targetId` from this process's ownership file (closed the normal way). */
-export async function forgetSharedTarget(scope: SharedTargetScope, targetId: string): Promise<void> {
+/** Exclude a retained page from dead-owner reaping before its owner disconnects. */
+export async function retainSharedTarget(scope: SharedTargetScope, targetId: string): Promise<void> {
 	const dir = registryDir(scope);
 	const owned = ownedByDir.get(dir);
-	if (!owned?.delete(targetId)) return;
-	await chain(dir, () => flush(dir)).catch(err =>
+	if (!owned) return;
+	owned.delete(targetId);
+	await chain(dir, () => flush(dir));
+}
+
+/** Drop `targetId` from this process's ownership file (closed the normal way). */
+export async function forgetSharedTarget(scope: SharedTargetScope, targetId: string): Promise<void> {
+	await retainSharedTarget(scope, targetId).catch(err =>
 		logger.debug("Failed to update shared-browser target ownership", {
 			error: err instanceof Error ? err.message : String(err),
 		}),
@@ -215,21 +221,51 @@ export async function collectOrphanTargets(
 }
 
 /**
+ * How long {@link closeCdpTarget} waits by default for Chromium to destroy a target whose close it accepted.
+ * Past it the close counts as unconfirmed, as a failed one does.
+ */
+const CLOSE_CONFIRM_TIMEOUT_MS = 5_000;
+
+/**
  * Close a page target by id through a fresh CDP session. Returns true only
- * when CDP confirms the close or confirms the target no longer exists; a
+ * when CDP reports the target destroyed or confirms it no longer exists; a
  * dropped connection or transient protocol failure returns false so durable
  * ownership remains available for a later retry.
+ *
+ * `Target.closeTarget` answers `success` once Chromium has started closing the
+ * page, not once it is gone: the target stays listed until its renderer has
+ * unloaded it. Its `Target.targetDestroyed` confirms the close instead, as it
+ * does for Puppeteer's own `page.close()`.
+ *
+ * A caller that bounds the whole close MUST pass a `confirmTimeoutMs` well below
+ * its budget, so a missed `targetDestroyed` still leaves time for the
+ * `Target.getTargets` absence check to decide the result.
  */
-export async function closeCdpTarget(browser: Browser, targetId: string): Promise<boolean> {
+export async function closeCdpTarget(
+	browser: Browser,
+	targetId: string,
+	confirmTimeoutMs = CLOSE_CONFIRM_TIMEOUT_MS,
+): Promise<boolean> {
 	const session = await browser
 		.target()
 		.createCDPSession()
 		.catch(() => null);
 	if (!session) return false;
+	const destroyed = Promise.withResolvers<boolean>();
+	const onDestroyed = (event: { targetId: string }): void => {
+		if (event.targetId === targetId) destroyed.resolve(true);
+	};
+	session.on("Target.targetDestroyed", onDestroyed);
+	let timer: NodeJS.Timeout | undefined;
 	try {
 		try {
+			// Discovery is on before the close, so its `targetDestroyed` cannot be missed.
+			await session.send("Target.setDiscoverTargets", { discover: true });
 			const result = await session.send("Target.closeTarget", { targetId });
-			if (result.success) return true;
+			if (result.success) {
+				timer = setTimeout(() => destroyed.resolve(false), confirmTimeoutMs);
+				if (await destroyed.promise) return true;
+			}
 		} catch {
 			// A concurrent reaper or the page itself may already have closed the
 			// target. Confirm absence before treating the cleanup as complete.
@@ -241,6 +277,8 @@ export async function closeCdpTarget(browser: Browser, targetId: string): Promis
 			return false;
 		}
 	} finally {
+		clearTimeout(timer);
+		session.off("Target.targetDestroyed", onDestroyed);
 		await session.detach().catch(() => undefined);
 	}
 }

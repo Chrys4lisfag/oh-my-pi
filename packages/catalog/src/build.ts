@@ -335,6 +335,10 @@ export function applyCatalogCorrections(
 		const maxTokens = numberField(limitsPatch, "maxTokens");
 		if (maxTokens !== undefined) model.maxTokens = maxTokens;
 	}
+	const contextWindowFallback = catalog.contextWindowFallback;
+	if (typeof contextWindowFallback === "number" && model.contextWindow === null) {
+		model.contextWindow = contextWindowFallback;
+	}
 	const maxTokensFallback = catalog.maxTokensFallback;
 	if (typeof maxTokensFallback === "number" && model.maxTokens === null) {
 		model.maxTokens = maxTokensFallback;

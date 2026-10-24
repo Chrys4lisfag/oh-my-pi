@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,6 +17,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const session: ToolSession = {
 	cwd: process.cwd(),
@@ -310,6 +312,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 			await tab.workerRecovery;
 			return await createCDPSession();
 		};
+		tab.persist = false;
 		tab.frozen = true;
 
 		const failed = await messageOf(run(name, `await tab.evaluate(() => { document.body.dataset.ran = "yes"; });`));
@@ -373,6 +376,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 			await entered.promise;
 			return await createCDPSession();
 		};
+		tab.persist = false;
 		tab.frozen = true;
 
 		let settled = false;

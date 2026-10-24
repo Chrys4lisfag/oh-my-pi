@@ -4,15 +4,18 @@
  * transcript rows from persisted message entries; holding the row construction
  * here keeps the two byte-for-byte identical.
  */
+import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { type Component } from "../tui";
-import { formatBytes, formatDuration } from "@oh-my-pi/pi-utils";
+import { formatBytes, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JobSnapshot } from "../tools/wait";
 import type { DaemonSnapshot } from "../tools/daemon";
 import { type CustomMessage, type FileMentionMessage, resolveAbortLabel, shouldRenderAbortReason } from "./messages";
 import { createIrcMessageCard } from "../tools/wait";
 import { formatArtifactErrorNotice, type OutputMeta } from "../tools/output-meta";
-import { replaceTabs, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
+import { replaceTabs, shortenEmbeddedPaths, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
 import { canonicalizeMessage } from "./thinking-display";
 import { ToolActivityContainer } from "../chrome/tool-activity";
 import { type TranscriptBlock } from "../chrome/transcript-container";
@@ -270,16 +273,27 @@ function sanitizeRecoveredRetryNote(note: string): string {
 	return truncateToWidth(normalized || "retried", TRUNCATE_LENGTHS.CONTENT);
 }
 
+/** Qualify provider failures without clipping their sanitized multiline body. */
+export function formatAssistantProviderError(message: AssistantMessage): string {
+	const text = `[${message.provider}/${message.model}]\n${message.errorMessage || "Unknown error"}`;
+	return shortenEmbeddedPaths(replaceTabs(sanitizeText(text.replace(/\r\n?/g, "\n"))), os.homedir(), true);
+}
+
 /**
  * Resolve the turn-ending assistant error presentation, if any.
- * Silent and user-interrupt aborts yield no label. Recovered retry attempts
- * render a compact note; attempts superseded by an exhausted budget are hidden
- * while the final terminal error keeps its full presentation.
+ * Provider failures keep their qualified body even after retry recovery.
+ * Only automatic empty-response/thinking-loop noise retains compact recovery
+ * notes or supersession hiding. Silent and user-interrupt aborts stay quiet.
  */
 export function resolveAssistantErrorPresentation(
 	message: AssistantAgentMessage,
 	retryAttempt = 0,
 ): AssistantErrorPresentation {
+	const automaticNoise =
+		AIError.is(message.errorId, AIError.Flag.EmptyResponse) || AIError.is(message.errorId, AIError.Flag.ThinkingLoop);
+	if (message.stopReason === "error" && !automaticNoise) {
+		return { kind: "full", text: formatAssistantProviderError(message), isError: true };
+	}
 	if (message.retryRecovery?.status === "superseded") return { kind: "none" };
 	if (message.retryRecovery?.status === "recovered") {
 		return {
@@ -293,7 +307,7 @@ export function resolveAssistantErrorPresentation(
 		return { kind: "full", text: resolveAbortLabel(message, retryAttempt), isError: true };
 	}
 	if (message.stopReason === "error") {
-		return { kind: "full", text: message.errorMessage || "Error", isError: true };
+		return { kind: "full", text: formatAssistantProviderError(message), isError: true };
 	}
 	if (message.errorMessage && shouldRenderAbortReason(message)) {
 		return { kind: "full", text: message.errorMessage, isError: true };

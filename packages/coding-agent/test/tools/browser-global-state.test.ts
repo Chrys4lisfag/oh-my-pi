@@ -12,6 +12,7 @@ import {
 	resetOrphanRegistryForTest,
 } from "../../src/tools/browser/orphan-registry";
 import { acquireBrowser, browserKey, type BrowserHandle, releaseBrowser } from "../../src/tools/browser/registry";
+import * as registry from "../../src/tools/browser/registry";
 import * as shared from "../../src/tools/browser/shared-daemon";
 import * as supervisor from "../../src/tools/browser/tab-supervisor";
 import type { ToolSession } from "../../src/tools/index";
@@ -41,7 +42,7 @@ describe("global browser state", () => {
 		expect(browserKey({ kind: "headless", headless: true, globalState: false })).toBe(project);
 	});
 
-	it.each([undefined, false])("rejects automatic Tern reuse with globalState=%s", async globalState => {
+	it.each([undefined, false])("refuses existing hidden tabs despite open flags=%s", async globalState => {
 		const env = {
 			TERN_PANE_SOCKET: process.env.TERN_PANE_SOCKET,
 			TERN_PANE: process.env.TERN_PANE,
@@ -67,7 +68,11 @@ describe("global browser state", () => {
 			};
 			await expect(
 				createBrowserPrelude(session).invoke(
-					{ action: "open", name: "global-profile", ...(globalState === undefined ? {} : { globalState }) },
+					{
+						action: "open",
+						name: "global-profile",
+						...(globalState === undefined ? {} : { globalState, headed: globalState, persist: globalState }),
+					},
 					{ session, toolCallId: `browser-global-reuse-${crypto.randomUUID()}` },
 				),
 			).rejects.toThrow("is bound to a different browser");
@@ -81,6 +86,91 @@ describe("global browser state", () => {
 			}
 		}
 	});
+
+	it("does not reuse an existing project profile or launch a replacement", async () => {
+		const existing = spyOn(supervisor, "getTab").mockReturnValue({
+			kindTag: "headless",
+			browser: { kind: { kind: "headless", headless: false, globalState: false } },
+		} as unknown as supervisor.TabSession);
+		const executable = spyOn(launch, "ensureChromiumExecutable").mockRejectedValue(new Error("unexpected launch"));
+		try {
+			const session: ToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated({ "browser.enabled": true }),
+			};
+			await expect(
+				createBrowserPrelude(session).invoke(
+					{ action: "open", name: "project-profile", app: { relay: false } },
+					{ session, toolCallId: `browser-project-reuse-${crypto.randomUUID()}` },
+				),
+			).rejects.toThrow("is bound to a different browser");
+			expect(executable).not.toHaveBeenCalled();
+		} finally {
+			existing.mockRestore();
+			executable.mockRestore();
+		}
+	});
+
+	for (const reuse of [false, true]) {
+		it.each([undefined, false])(
+			`enforces the open policy on ${reuse ? "reused" : "new"} tabs with flags=%s`,
+			async flag => {
+				const kind = { kind: "headless", headless: false, globalState: true } as const;
+				const browser = { kind, key: browserKey(kind), refCount: 0, browser: {} } as unknown as BrowserHandle;
+				const tab = {
+					name: "policy",
+					backend: "worker",
+					kindTag: "headless",
+					browser,
+					ownerSessionId: "another-session",
+					persist: false,
+					info: { url: "about:blank", title: "Policy" },
+				} as unknown as supervisor.TabSession;
+				const existing = spyOn(supervisor, "getTab").mockReturnValue(reuse ? tab : undefined);
+				const executable = spyOn(launch, "ensureChromiumExecutable").mockResolvedValue("chromium");
+				const acquire = spyOn(registry, "acquireBrowser").mockResolvedValue(browser);
+				const release = spyOn(registry, "releaseBrowser").mockResolvedValue(undefined);
+				const open = spyOn(supervisor, "acquireTab").mockResolvedValue({ tab, created: !reuse });
+				const show = spyOn(supervisor, "showManagedTab").mockResolvedValue(undefined);
+				try {
+					const session: ToolSession = {
+						cwd: process.cwd(),
+						hasUI: false,
+						getSessionFile: () => null,
+						getSessionSpawns: () => "*",
+						settings: Settings.isolated({ "browser.enabled": true, "browser.headless": true }),
+					};
+					const result = await createBrowserPrelude(session).invoke(
+						{
+							action: "open",
+							name: "policy",
+							...(flag === undefined ? {} : { globalState: flag, headed: flag, persist: flag }),
+							app: { relay: false },
+						},
+						{ session, toolCallId: `browser-policy-${crypto.randomUUID()}` },
+					);
+					expect(acquire.mock.calls[0]?.[0]).toMatchObject(kind);
+					expect(open.mock.calls[0]?.[2]).toMatchObject({ persist: true });
+					expect(tab.persist).toBe(true);
+					expect(tab.ownerSessionId).toBe("another-session");
+					expect(show).toHaveBeenCalledWith(tab);
+					expect(result.content).toEqual([
+						{ type: "text", text: expect.stringContaining("Chromium (visible, global state)") },
+					]);
+				} finally {
+					existing.mockRestore();
+					executable.mockRestore();
+					acquire.mockRestore();
+					release.mockRestore();
+					open.mockRestore();
+					show.mockRestore();
+				}
+			},
+		);
+	}
 
 	it("fails instead of substituting a temporary profile when the global broker is unavailable", async () => {
 		spyOn(shared, "ensureSharedBrowser").mockResolvedValue(null);

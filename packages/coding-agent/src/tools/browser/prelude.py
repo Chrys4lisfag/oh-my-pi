@@ -612,7 +612,7 @@ def _make_browser():
             timeout=None,
             persist=None,
         ):
-            """Open a tab; globalState shares autosaved site data across projects, not tab lifetime."""
+            """Open visible global Chromium; headed, globalState and persist are forced true, even if false."""
             if name is not None:
                 _require_name(name, "browser.open()")
             details = await _invoke(

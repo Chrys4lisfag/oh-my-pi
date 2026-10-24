@@ -292,7 +292,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		expect(malformedRecords).toBe(1);
 	});
 
-	it("enforces the remaining byte budget when a sliced stream overruns its prefix", async () => {
+	it("enforces the remaining byte budget when a stream chunk overruns its prefix", async () => {
 		const header = Buffer.from(`${JSON.stringify(HEADER)}\n`);
 		const kept = `${JSON.stringify(msg("m1", "s1", "kept"))}\n`;
 		const remainder = Buffer.from(`${kept}${JSON.stringify(msg("m2", "m1", "outside snapshot"))}\n`);
@@ -301,7 +301,6 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		const realBunFile = Bun.file.bind(Bun);
 		const bunFileSpy = spyOn(Bun, "file").mockImplementation((arg: unknown, opts?: BlobPropertyBag) => {
 			const handle = realBunFile(arg as string, opts);
-			handle.slice = () => handle;
 			handle.stream = () =>
 				(async function* () {
 					yield header;
@@ -323,6 +322,23 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		} finally {
 			bunFileSpy.mockRestore();
 		}
+	});
+
+	it("ends at a byte limit well inside the file when no record completes before it", async () => {
+		// No line completes within the 1 MiB limit, and the file continues for ~700 KB past it.
+		const content = `{\n  "results": [\n${'    "row",\n'.repeat(160_000)}    "end"\n  ]\n}\n`;
+		const file = await writeTemp(content);
+		let bytesRead = 0;
+
+		await sessionLoader.visitEntriesFromFileStream(file, () => {}, {
+			maxBytes: 1024 * 1024,
+			onBytesConsumed: bytes => {
+				bytesRead += bytes;
+			},
+		});
+
+		expect(bytesRead).toBe(1024 * 1024);
+		expect(await sessionLoader.readSessionHeaderId(file)).toBeUndefined();
 	});
 
 	it("stops after the first chunk of a delimiter-free file when the record cap is zero", async () => {

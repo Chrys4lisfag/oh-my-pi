@@ -64,6 +64,7 @@ import {
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
+	formatAssistantProviderError,
 	splitAssistantMessageToolTimeline,
 } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
@@ -1874,7 +1875,7 @@ export class EventController {
 				this.#pinnedErrorComponent = this.#lastAssistantComponent;
 				this.#pinnedErrorMessage = event.message;
 				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
-				if (!recoverableEmptyOutput) this.ctx.showPinnedError(event.message.errorMessage);
+				if (!recoverableEmptyOutput) this.ctx.showPinnedError(formatAssistantProviderError(event.message));
 			}
 			this.ctx.statusLine.invalidate();
 			this.ctx.ui.requestRender();
@@ -2673,6 +2674,12 @@ export class EventController {
 			this.ctx.statusContainer.disposeChildren();
 		}
 		const pinnedError = this.#pinnedErrorMessage?.errorMessage;
+		const qualifiedFinalError = this.#pinnedErrorMessage
+			? formatAssistantProviderError({
+					...this.#pinnedErrorMessage,
+					errorMessage: event.finalError || pinnedError || "Unknown error",
+				})
+			: event.finalError || "Unknown error";
 		const terminalFailurePinned =
 			!event.success &&
 			this.#pinnedErrorComponent !== undefined &&
@@ -2710,12 +2717,12 @@ export class EventController {
 		if (!event.success) {
 			if (terminalFailurePinned) {
 				const terminalError = this.#restorePinnedErrorInline
-					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
-					: (pinnedError ?? event.finalError);
+					? `Retry failed after ${event.attempt} attempts:\n${qualifiedFinalError}`
+					: qualifiedFinalError;
 				if (terminalError) this.ctx.showPinnedError(terminalError);
 				this.#restorePinnedErrorInline = true;
 			} else {
-				this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
+				this.ctx.showError(`Retry failed after ${event.attempt} attempts:\n${qualifiedFinalError}`);
 			}
 		}
 		this.#ensureWorkingLoaderWhileStreaming();

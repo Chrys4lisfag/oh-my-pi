@@ -7,7 +7,8 @@ import {
 	type TabSnapshot,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
-import { releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { acquireBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { acquireTab, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
@@ -104,10 +105,14 @@ async function invoke(tool: ToolSession, parameters: Record<string, unknown>) {
 
 describe("browser targets in Tern", () => {
 	it("lists the window's browser blocks and names the omp tab holding an adopted one", async () => {
-		await startWindow(BLOCKS);
+		const fake = await startWindow(BLOCKS);
 		const tool = session();
 		opened.push("docs");
-		await invoke(tool, { action: "open", name: "docs", timeout: 5, app: { target: "Docs C" } });
+		const browser = await acquireBrowser(
+			{ kind: "tern", socketPath: fake.socketPath, pane: PANE },
+			{ cwd: tool.cwd },
+		);
+		await acquireTab("docs", browser, { target: "Docs C", timeoutMs: 5_000 });
 		const { text, value } = await invoke(tool, { action: "targets", timeout: 5 });
 		expect(value).toEqual([
 			{ target: "5", title: "Docs A", url: "https://docs.example/a", shown: false, docked: true, driven: false },

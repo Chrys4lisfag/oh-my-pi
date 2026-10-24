@@ -90,6 +90,7 @@ import {
 	getImplicitOllamaBaseUrl,
 	getOllamaContextLengthOverride,
 	isDiscoveryAuthRejection,
+	LLAMA_CPP_DEFAULT_BASE_URLS,
 	normalizeBareDiscoveryBaseUrl,
 	normalizeLiteLLMDiscoveryBaseUrl,
 	normalizeLlamaCppBaseUrl,
@@ -1724,9 +1725,10 @@ export class ModelRegistry {
 			this.#discoverableProviders.push({
 				provider: "llama.cpp",
 				api: "openai-responses",
-				baseUrl: Bun.env.LLAMA_CPP_BASE_URL || "http://127.0.0.1:8080",
+				baseUrl: Bun.env.LLAMA_CPP_BASE_URL || LLAMA_CPP_DEFAULT_BASE_URLS[0],
 				discovery: { type: "llama.cpp" },
 				optional: !Bun.env.LLAMA_CPP_BASE_URL,
+				fallbackBaseUrls: Bun.env.LLAMA_CPP_BASE_URL ? undefined : LLAMA_CPP_DEFAULT_BASE_URLS.slice(1),
 			});
 			// Only mark as keyless if no API key is configured
 			if (this.authStorage.keys.source("llama.cpp") === undefined) {
@@ -2114,9 +2116,10 @@ export class ModelRegistry {
 			// model set and must never satisfy a bare provider's cache read.
 			// bare-context-v5 keys the actual non-injected URL; prior keys could
 			// alias `/root` and `/root/v1` despite distinct discovery endpoints.
+			// v5 / bare-v6 discard generic limits cached before catalog fallbacks.
 			return providerConfig.discovery.injectV1 === false
-				? `${providerConfig.provider}:openai-models-list-bare-context-v5${endpointSuffix}${authSuffix}`
-				: `${providerConfig.provider}:openai-models-list-context-v4${endpointSuffix}${authSuffix}`;
+				? `${providerConfig.provider}:openai-models-list-bare-context-v6${endpointSuffix}${authSuffix}`
+				: `${providerConfig.provider}:openai-models-list-context-v5${endpointSuffix}${authSuffix}`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
 			// rich-v5 invalidates rows written before discovery filtered known
@@ -2136,8 +2139,8 @@ export class ModelRegistry {
 		}
 		if (providerConfig.discovery.type === "openai-models-list") {
 			return providerConfig.discovery.injectV1 === false
-				? `${providerConfig.provider}:openai-models-list-bare-context-v4`
-				: `${providerConfig.provider}:openai-models-list-context-v4`;
+				? `${providerConfig.provider}:openai-models-list-bare-context-v6`
+				: `${providerConfig.provider}:openai-models-list-context-v5`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
 			return `${providerConfig.provider}:litellm-rich-v5`;

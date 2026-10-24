@@ -68,16 +68,33 @@ describe("browser launch stealth defaults", () => {
 });
 
 describe("shared browser launch", () => {
-	it("suppresses the broker-owned blank startup window", async () => {
+	it.each([true, false])("suppresses startup windows only for headless=%s", async headless => {
 		const previousExecutable = process.env.PUPPETEER_EXECUTABLE_PATH;
 		process.env.PUPPETEER_EXECUTABLE_PATH = "/test/chrome";
 		try {
 			const launch = await resolveSharedBrowserLaunchSpec({
-				headless: true,
+				headless,
 				userDataDir: "/test/profile",
 			});
 
-			expect(launch?.args).toContain("--no-startup-window");
+			expect(launch?.args.includes("--no-startup-window")).toBe(headless);
+		} finally {
+			if (previousExecutable === undefined) delete process.env.PUPPETEER_EXECUTABLE_PATH;
+			else process.env.PUPPETEER_EXECUTABLE_PATH = previousExecutable;
+		}
+	});
+
+	it.each([false, true])("requests session restoration only for global profiles=%s", async restoreSession => {
+		const previousExecutable = process.env.PUPPETEER_EXECUTABLE_PATH;
+		process.env.PUPPETEER_EXECUTABLE_PATH = "/test/chrome";
+		try {
+			const launch = await resolveSharedBrowserLaunchSpec({
+				headless: false,
+				userDataDir: "/test/profile",
+				restoreSession,
+			});
+			expect(launch?.args.includes("--restore-last-session")).toBe(restoreSession);
+			expect(launch?.args.includes("about:blank")).toBe(!restoreSession);
 		} finally {
 			if (previousExecutable === undefined) delete process.env.PUPPETEER_EXECUTABLE_PATH;
 			else process.env.PUPPETEER_EXECUTABLE_PATH = previousExecutable;

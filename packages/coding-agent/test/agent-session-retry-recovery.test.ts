@@ -8,6 +8,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
+import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -130,6 +132,7 @@ describe("AgentSession retry recovery", () => {
 	let managers: SessionManager[];
 
 	beforeAll(async () => {
+		await initTheme(false);
 		fixtureDir = TempDir.createSync("@pi-retry-recovery-fixture-");
 		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "testauth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
@@ -469,7 +472,7 @@ describe("AgentSession retry recovery", () => {
 		});
 	});
 
-	it("collapses exhausted retries into one terminal error naming the spent budget", async () => {
+	it("retains exhausted retry errors alongside the terminal error naming the spent budget", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) {
 			throw new Error("Expected bundled Anthropic test model to exist");
@@ -529,7 +532,10 @@ describe("AgentSession retry recovery", () => {
 		const errors = assistantEntries(sessionManager).filter(candidate => candidate.message.stopReason === "error");
 		expect(errors).toHaveLength(2);
 		expect(errors[0].message.retryRecovery).toMatchObject({ status: "superseded", attempt: 1 });
-		expect(resolveAssistantErrorPresentation(errors[0].message)).toEqual({ kind: "none" });
+		const previous = errors[0].message;
+		const previousRendered = Bun.stripANSI(new AssistantMessageComponent(previous).render(200).join("\n"));
+		expect(previousRendered).toContain(`${previous.provider}/${previous.model}`);
+		expect(previousRendered).toContain(previous.errorMessage!);
 
 		const terminalError = errors[1].message;
 		const terminalErrorText = terminalError.errorMessage;
@@ -538,16 +544,9 @@ describe("AgentSession retry recovery", () => {
 		}
 		expect(terminalError.retryRecovery).toBeUndefined();
 		expect(terminalErrorText).toBe(`Retry budget exhausted after 1 retry: ${RETRIABLE_SERVER_ERROR}`);
-		expect(resolveAssistantErrorPresentation(terminalError)).toEqual({
-			kind: "full",
-			text: terminalErrorText,
-			isError: true,
-		});
-
-		const visibleErrors = errors
-			.map(candidate => resolveAssistantErrorPresentation(candidate.message))
-			.filter(presentation => presentation.kind !== "none");
-		expect(visibleErrors).toHaveLength(1);
+		const terminalRendered = Bun.stripANSI(new AssistantMessageComponent(terminalError).render(200).join("\n"));
+		expect(terminalRendered).toContain(`${terminalError.provider}/${terminalError.model}`);
+		expect(terminalRendered).toContain(terminalErrorText);
 		expect(sessionManager.buildSessionContext().messages.map(message => message.role)).toEqual(["user"]);
 	});
 	/**
@@ -731,22 +730,31 @@ describe("AgentSession retry recovery", () => {
 		];
 
 		for (const testCase of recoveredCases) {
-			expect(
-				resolveAssistantErrorPresentation(
-					assistantMessage({
-						stopReason: "error",
-						errorMessage: `${testCase.name} retry was superseded`,
-						retryRecovery: retryRecovery(testCase.recovery, testCase.note),
-					}),
-				),
-			).toEqual({ kind: "compact-recovered", text: testCase.note, isError: false });
+			for (const status of ["recovered", "superseded"] as const) {
+				const message = assistantMessage({
+					stopReason: "error",
+					errorMessage: `${testCase.name} provider failure`,
+					retryRecovery:
+						status === "recovered"
+							? retryRecovery(testCase.recovery, testCase.note)
+							: {
+									kind: "auto-retry",
+									status: "superseded",
+									attempt: 1,
+									recovery: testCase.recovery,
+									note: testCase.note,
+								},
+				});
+				const rendered = Bun.stripANSI(new AssistantMessageComponent(message).render(160).join("\n"));
+				expect(rendered).toContain(`${message.provider}/${message.model}`);
+				expect(rendered).toContain(message.errorMessage!);
+			}
 		}
 
-		expect(
-			resolveAssistantErrorPresentation(
-				assistantMessage({ stopReason: "error", errorMessage: "503 service unavailable" }),
-			),
-		).toEqual({ kind: "full", text: "503 service unavailable", isError: true });
+		const message = assistantMessage({ stopReason: "error", errorMessage: "503 service unavailable" });
+		const rendered = Bun.stripANSI(new AssistantMessageComponent(message).render(160).join("\n"));
+		expect(rendered).toContain(`${message.provider}/${message.model}`);
+		expect(rendered).toContain("503 service unavailable");
 		expect(
 			resolveAssistantErrorPresentation(
 				assistantMessage({ stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER }),

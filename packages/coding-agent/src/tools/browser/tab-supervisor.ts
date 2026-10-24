@@ -27,6 +27,7 @@ import {
 	forgetSharedTarget,
 	forgetSharedTargets,
 	recordSharedTarget,
+	retainSharedTarget,
 	type SharedTargetScope,
 } from "./orphan-registry";
 import { stopSharedBrowserIfUnreachable } from "./shared-daemon";
@@ -110,9 +111,8 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 */
 	ownerSessionId?: string;
 	/**
-	 * Opt out of settle-freeze and idle-close reaping. Recorded on the tab
-	 * when created (never on reuse), mirroring `ownerSessionId`: keeping a
-	 * tab live across turns is the creator's explicit decision.
+	 * Opt out of settle-freeze and idle-close reaping. Owned global pages also
+	 * survive session teardown and process exit; their workers and connections do not.
 	 */
 	persist?: boolean;
 	/** Wall-clock (`Date.now()`) last use: create, reuse, or run start. Drives idle-close. */
@@ -195,9 +195,9 @@ export interface AcquireTabOptions {
 	 */
 	ownerSessionId?: string;
 	/**
-	 * Keep the tab live across turn settle and idle close. Recorded on the
-	 * tab when created (never on reuse) so a later caller cannot silently
-	 * extend another session's tab lifetime.
+	 * Keep the tab live across turn settle and idle close. Owned global pages
+	 * also survive session teardown and process exit. Only the owner may change
+	 * this on reuse; the managed-open policy uses `retainManagedTab` explicitly.
 	 */
 	persist?: boolean;
 }
@@ -463,7 +463,12 @@ async function acquireTabImpl(
 				// leaves it). Reuse by any other session never changes it.
 				// Applied after the resume above for the reason stated there.
 				if (opts.persist !== undefined && existing.ownerSessionId === opts.ownerSessionId) {
-					existing.persist = opts.persist;
+					if (opts.persist) await retainManagedTab(existing);
+					else {
+						existing.persist = false;
+						const scope = sharedScopeOf(existing.browser);
+						if (scope) await recordSharedTarget(scope, existing.targetId);
+					}
 				}
 				const reuseSteps: string[] = [];
 				if (opts.viewport && browser.kind.kind !== "cmux" && browser.kind.kind !== "tern") {
@@ -628,7 +633,7 @@ async function acquireTabImpl(
 	// Durably record ownership so another live omp process can reap this page if
 	// this process dies abnormally before its own teardown closes the tab.
 	const scope = sharedScopeOf(browser);
-	if (scope) void recordSharedTarget(scope, info.targetId);
+	if (scope && !isPersistentGlobalTab(tab)) void recordSharedTarget(scope, info.targetId);
 	if (opts.url) await navigateOpenedTab(name, opts.url, opts, startedAt, tab);
 	return { tab, created: true };
 }
@@ -1094,8 +1099,7 @@ async function runInTabWithSnapshot(
 					error.when === "during" ? "; input this call sent before the detach may already have landed" : "";
 				// Host tool calls the detached run started would otherwise keep running, and reply to the new worker.
 				for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
-				// Both paths below kill an inline worker's tab, and its `terminate()` is a no-op: without the close
-				// handshake its core keeps its relay connection and could claim the tab again once it is re-announced.
+				// Give inline cores a graceful cleanup before force-kill disconnects their connection.
 				if (tab.worker.mode === "inline" && tabs.get(name) === tab && tab.state === "alive") {
 					const closed = waitForClosed(tab).catch(() => undefined);
 					safeSend(tab, { type: "close" });
@@ -1196,6 +1200,10 @@ async function recoverWorkerTab(
 	}
 }
 
+interface TabTeardownOptions extends ReleaseTabOptions {
+	disconnect?: boolean;
+}
+
 /**
  * In-flight releases by tab object. A second `releaseTab` for a tab already
  * being torn down joins the first instead of redoubling teardown: without
@@ -1204,9 +1212,13 @@ async function recoverWorkerTab(
  * (and the shared browser hold would release twice). Joiners share the
  * first release's outcome.
  */
-const releaseInflight = new WeakMap<TabSession, { promise: Promise<boolean>; opts: ReleaseTabOptions }>();
+const releaseInflight = new WeakMap<TabSession, { promise: Promise<boolean>; opts: TabTeardownOptions }>();
 
 export async function releaseTab(name: string, opts: ReleaseTabOptions = {}): Promise<boolean> {
+	return releaseTabSession(name, opts);
+}
+
+async function releaseTabSession(name: string, opts: TabTeardownOptions): Promise<boolean> {
 	const tab = tabs.get(name);
 	if (!tab) {
 		logger.debug("releaseTab: unknown tab", { name });
@@ -1214,18 +1226,32 @@ export async function releaseTab(name: string, opts: ReleaseTabOptions = {}): Pr
 	}
 	const ongoing = releaseInflight.get(tab);
 	if (ongoing) {
+		const closeRetained = ongoing.opts.disconnect && !opts.disconnect && tab.backend === "worker";
+		if (closeRetained) holdBrowser(tab.browser);
 		// Coalesce cleanup strength: a joining disposal must not lose its
 		// kill request to an earlier non-killing close — `releaseBrowser`
 		// reads `opts.kill` at teardown time, so the upgrade lands as long
 		// as the first release has not finished. (Not directly testable
 		// in-process: observing it needs a real spawned application.)
 		ongoing.opts.kill = ongoing.opts.kill || opts.kill;
-		const joined = await ongoing.promise;
-		// The upgrade above lands too late when the first release already
-		// passed `releaseBrowser`: verify a still-running spawned app is
-		// terminated rather than trusting the joined outcome.
-		if (opts.kill) await ensureSpawnedKilled(tab.browser);
-		return joined;
+		try {
+			const joined = await ongoing.promise;
+			if (closeRetained && tab.backend === "worker") {
+				const closed = await waitForTabCleanup(
+					tab,
+					opts.timeoutMs ?? DEFAULT_TAB_CLOSE_TIMEOUT_MS,
+					`retained CDP target ${JSON.stringify(tab.targetId)} (Page.close)`,
+					closeOrphanTarget(tab, opts.timeoutMs ?? DEFAULT_TAB_CLOSE_TIMEOUT_MS),
+				);
+				if (!closed) throw new ToolError(`Could not close retained browser tab ${JSON.stringify(name)}`);
+				await removeUploadStaging(tab.uploadDir);
+			}
+			// A kill upgrade can land after the first release already passed releaseBrowser.
+			if (opts.kill) await ensureSpawnedKilled(tab.browser);
+			return joined;
+		} finally {
+			if (closeRetained) await releaseBrowser(tab.browser, { kill: false });
+		}
 	}
 	const entry = { promise: releaseTabInner(tab, name, opts), opts };
 	releaseInflight.set(tab, entry);
@@ -1253,7 +1279,7 @@ export function ensureSpawnedKilledForTest(browser: BrowserHandle): Promise<void
 	return ensureSpawnedKilled(browser);
 }
 
-async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOptions): Promise<boolean> {
+async function releaseTabInner(tab: TabSession, name: string, opts: TabTeardownOptions): Promise<boolean> {
 	const wasAlive = tab.state === "alive";
 	tab.state = "dead";
 	const closeError = postmortem.markExpectedCleanupError(new ToolError(`Tab ${JSON.stringify(name)} was closed`));
@@ -1342,22 +1368,30 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	}
 	let cleanupError: unknown;
 	let targetCloseFailed = false;
+	const disconnect = opts.disconnect && isPersistentGlobalTab(tab);
+	if (disconnect) {
+		try {
+			await retainManagedTab(tab);
+		} catch (error) {
+			cleanupError = error;
+		}
+	}
 	if (wasAlive) {
 		try {
-			tab.worker.send({ type: "close" });
+			tab.worker.send({ type: disconnect ? "disconnect" : "close" });
 			await waitForClosed(tab);
 		} catch {
-			// The close by id below confirms an owned page is gone either way.
+			// Termination drops the connection; explicit closes also confirm the page by id below.
 		}
 	}
 	await tab.worker.terminate().catch(() => undefined);
 	// omp closes the pages it owns, and with them goes the last reader of their staged uploads.
-	if (tab.ownsPage) await removeUploadStaging(tab.uploadDir);
+	if (tab.ownsPage && !disconnect) await removeUploadStaging(tab.uploadDir);
 	// Close a live tab's owned page by id as well, which confirms it is gone: a worker's own
 	// close can fail and still report `closed` (its CDP socket broke), and the relay retracts a
 	// target whose debugger the user dismissed, so the worker cannot close it at all. A dead
 	// tab's page was closed by the teardown that killed it.
-	if (tab.ownsPage && wasAlive) {
+	if (tab.ownsPage && wasAlive && !disconnect) {
 		try {
 			// `false` is "not confirmed closed" (the CDP session could not be
 			// created, or `Target.getTargets` failed) — the same unconfirmed
@@ -1366,7 +1400,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 				tab,
 				timeoutMs,
 				`orphan CDP target ${JSON.stringify(tab.targetId)} (Page.close)`,
-				closeOrphanTarget(tab),
+				closeOrphanTarget(tab, timeoutMs),
 			));
 		} catch (error) {
 			targetCloseFailed = true;
@@ -1375,7 +1409,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	}
 	try {
 		await releaseBrowser(tab.browser, {
-			kill: opts.kill ?? false,
+			kill: disconnect ? false : (opts.kill ?? false),
 			timeoutMs,
 			resource: `tab ${JSON.stringify(name)}`,
 		});
@@ -1384,7 +1418,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	} finally {
 		tabs.delete(name);
 		const scope = sharedScopeOf(tab.browser);
-		if (scope) {
+		if (scope && !disconnect) {
 			if (targetCloseFailed) {
 				// The target outlived its close, so it is still open in the
 				// shared Chromium. Keep its durable ownership record — the only
@@ -1418,17 +1452,14 @@ export async function releaseAllTabs(opts: ReleaseTabOptions = {}): Promise<numb
 	return count;
 }
 
-export async function dropHeadlessTabs(): Promise<void> {
-	const names = [...tabs.values()].filter(tab => tab.kindTag === "headless").map(tab => tab.name);
-	for (const name of names) await releaseTab(name);
-}
-
 /**
  * Release every tab created by the given session id. Invoked from
  * `AgentSession.dispose()` so headless/spawned Chromium and workers the
  * session opened do not leak into the long-lived process — the module-global
  * `tabs`/`browsers` maps that back this tool are not otherwise walked by
  * session teardown. (Issue #3963.)
+ * Persistent global pages are disconnected, not closed; the broker keeps them
+ * alive after the session's worker and connection are released.
  *
  * Ownership is recorded ONLY on tab creation (`acquireTab` with
  * `ownerSessionId`), never on reuse: a subagent re-driving a tab another
@@ -1438,12 +1469,32 @@ export async function dropHeadlessTabs(): Promise<void> {
  */
 export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptions = {}): Promise<number> {
 	if (!ownerId) return 0;
-	const names = [...tabs.values()].filter(tab => tab.ownerSessionId === ownerId).map(tab => tab.name);
+	const owned = [...tabs.values()].filter(tab => tab.ownerSessionId === ownerId);
 	let count = 0;
-	for (const name of names) {
-		if (await releaseTab(name, opts)) count++;
+	for (const tab of owned) {
+		if (tabs.get(tab.name) !== tab) continue;
+		if (await releaseTabSession(tab.name, { ...opts, disconnect: isPersistentGlobalTab(tab) })) count++;
 	}
 	return count;
+}
+
+function isPersistentGlobalTab(tab: TabSession): boolean {
+	return (
+		tab.backend === "worker" &&
+		tab.ownsPage &&
+		tab.persist === true &&
+		tab.browser.kind.kind === "headless" &&
+		tab.browser.kind.globalState === true &&
+		tab.browser.sharedDaemon !== undefined
+	);
+}
+
+/** Retain the page itself, not its worker or this process's browser connection. */
+export async function retainManagedTab(tab: TabSession): Promise<void> {
+	tab.persist = true;
+	if (!isPersistentGlobalTab(tab)) return;
+	const scope = sharedScopeOf(tab.browser);
+	if (scope) await retainSharedTarget(scope, tab.targetId);
 }
 
 /**
@@ -1479,6 +1530,23 @@ async function findTargetForTab(tab: WorkerTabSession): Promise<Target | undefin
 		return target;
 	}
 	return undefined;
+}
+
+/** Make an owned headed tab visible on every open, including reuse of minimized windows. */
+export async function showManagedTab(tab: TabSession): Promise<void> {
+	if (tab.backend !== "worker" || tab.browser.kind.kind !== "headless" || tab.browser.kind.headless) {
+		throw new ToolError("Visible browser open requires managed headed Chromium");
+	}
+	const session = await tab.browser.browser.target().createCDPSession();
+	try {
+		const { windowId, bounds } = await session.send("Browser.getWindowForTarget", { targetId: tab.targetId });
+		if (bounds.windowState === "minimized") {
+			await session.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
+		}
+		await session.send("Target.activateTarget", { targetId: tab.targetId });
+	} finally {
+		await session.detach().catch(() => undefined);
+	}
 }
 
 /**
@@ -1806,7 +1874,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 			uploadDir,
 			// Visible launches still need an OMP-owned page, stealth setup, and
 			// independent lifecycle; only their fixed device emulation is disabled.
-			emulateViewport: browser.kind.headless,
+			emulateViewport: browser.kind.headless || opts.viewport !== undefined,
 			viewport: opts.viewport,
 			dialogs: opts.dialogs,
 			allowedDomains: opts.allowedDomains,
@@ -2034,6 +2102,7 @@ async function recycleTimedOutWorkerTab(
 	const startedAt = performance.now();
 	const oldWorker = tab.worker;
 	await oldWorker.terminate().catch(() => undefined);
+	if (tab.state !== "alive" || tabs.get(tab.name) !== tab) return false;
 	const browserWSEndpoint = tab.browser.browser.wsEndpoint();
 	if (!browserWSEndpoint) throw new ToolError("Browser websocket endpoint is unavailable");
 	const payload: WorkerInitPayload = {
@@ -2067,6 +2136,7 @@ async function recycleTimedOutWorkerTab(
 		return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt));
 	} catch (error) {
 		await worker.terminate().catch(() => undefined);
+		if (tab.state !== "alive" || tabs.get(tab.name) !== tab) return false;
 		// The page crashed again as this attach brought it back; a second attach would only revive it once more.
 		if (error instanceof RendererCrashedError) throw error;
 		// The recycle's budget is exhausted: the run caller already timed out, so a
@@ -2147,7 +2217,7 @@ async function forceKillTabTeardown(tab: WorkerTabSession): Promise<void> {
 			tab,
 			DEFAULT_TAB_CLOSE_TIMEOUT_MS,
 			`orphan CDP target ${JSON.stringify(tab.targetId)} (Page.close)`,
-			closeOrphanTarget(tab),
+			closeOrphanTarget(tab, DEFAULT_TAB_CLOSE_TIMEOUT_MS),
 		).catch(() => false);
 	}
 	await releaseBrowser(tab.browser, { kill: false });
@@ -2165,9 +2235,13 @@ async function forceKillTabTeardown(tab: WorkerTabSession): Promise<void> {
  * wedged during initialization can make Puppeteer's page close wait for the
  * protocol timeout, retaining the cleanup hold for tens of seconds.
  */
-async function closeTargetById(browser: PuppeteerBrowserHandle, targetId: string): Promise<boolean> {
+async function closeTargetById(
+	browser: PuppeteerBrowserHandle,
+	targetId: string,
+	confirmTimeoutMs?: number,
+): Promise<boolean> {
 	if (browser.kind.kind === "relay") return await closeRelayTarget(browserConnection(browser.browser), targetId);
-	return await closeCdpTarget(browser.browser, targetId);
+	return await closeCdpTarget(browser.browser, targetId, confirmTimeoutMs);
 }
 
 /**
@@ -2207,9 +2281,12 @@ function recheckSharedBrowser(scope: SharedTargetScope): void {
  * reported as created. A run caller is never a browser ref holder, so the
  * browser is still in the registry; the tab's browser is the only place that
  * page can be, so no targetId guesswork across multiple sessions.
+ *
+ * `budgetMs` is the caller's bound on the whole close. The `targetDestroyed`
+ * wait gets half of it, leaving the rest for the `Target.getTargets` fallback.
  */
-async function closeOrphanTarget(tab: WorkerTabSession): Promise<boolean> {
-	return await closeTargetById(tab.browser, tab.targetId);
+async function closeOrphanTarget(tab: WorkerTabSession, budgetMs: number): Promise<boolean> {
+	return await closeTargetById(tab.browser, tab.targetId, budgetMs / 2);
 }
 
 /**
@@ -2399,7 +2476,7 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
 		close: () => {},
 	};
 	const { WorkerCore } = await import("./tab-worker");
-	new WorkerCore(workerTransport, false);
+	const core = new WorkerCore(workerTransport, false);
 	return {
 		mode: "inline",
 		send: msg =>
@@ -2412,7 +2489,11 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
 		},
 		onError: () => () => {},
 		onExit: () => () => {},
-		async terminate() {},
+		async terminate() {
+			core.disconnect();
+			hostListeners.clear();
+			workerListeners.clear();
+		},
 	};
 }
 

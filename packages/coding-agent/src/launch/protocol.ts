@@ -231,6 +231,7 @@ export function parseDaemonSpec(value: unknown): DaemonSpec {
 		restart: restartPolicy(source.restart),
 		persist: booleanValue(source.persist, "spec.persist") || detached,
 		detached,
+		windowsHide: source.windowsHide === undefined ? undefined : booleanValue(source.windowsHide, "spec.windowsHide"),
 	};
 }
 

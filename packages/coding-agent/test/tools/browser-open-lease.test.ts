@@ -5,25 +5,29 @@
  * acquisition so a refCount:0 browser is never orphaned by an abort/timeout
  * nor disposed out from under a concurrent open of a different tab name.
  *
- * The host resolves the cmux backend (`CMUX_SOCKET_PATH` + settings), so
- * `CmuxSocketClient.prototype` is spied and no real socket / Chromium is used.
+ * The managed shared-Chromium/CDP and worker transports are simulated; the host,
+ * registry, tab acquisition, lease accounting, and rollback paths remain real.
  */
 
 import * as os from "node:os";
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import * as attach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/socket-client";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import * as orphanRegistry from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
+import * as shared from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
+import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
+import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { getTabsMapForTest, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { Browser } from "puppeteer-core";
-import { TimeoutError } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
+import { acquireExternalTab } from "./acquire-external-tab";
 
 function makeSession(): ToolSession {
 	return {
@@ -33,9 +37,9 @@ function makeSession(): ToolSession {
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
 			"browser.enabled": true,
-			"browser.cmux": true,
-			// Tern resolves before cmux; keep an ambient Tern pane from capturing the open.
+			"browser.cmux": false,
 			"browser.tern": false,
+			"browser.relay": false,
 			"tools.maxTimeout": 0,
 		}),
 		getSessionId: () => "session-open-lease",
@@ -60,178 +64,337 @@ async function drainAllTabs(): Promise<void> {
 	}
 }
 
-let prevSocketPath: string | undefined;
+const fixtureCleanup: Array<() => Promise<void>> = [];
 
-beforeEach(() => {
-	prevSocketPath = process.env.CMUX_SOCKET_PATH;
-	// Unique per test so the module-global browsers map (keyed by socket path)
-	// never carries a handle across tests.
-	process.env.CMUX_SOCKET_PATH = `/tmp/omp-open-lease-${process.pid}-${Math.random().toString(36).slice(2)}.sock`;
-});
+class ManagedWorker extends EventTarget {
+	readonly entered = Promise.withResolvers<void>();
+	readonly ready = Promise.withResolvers<void>();
+	readonly sent: WorkerInbound[] = [];
+	readonly terminate = vi.fn(() => undefined);
+
+	constructor(
+		readonly targetId: string,
+		readonly pages: Set<string>,
+	) {
+		super();
+	}
+
+	postMessage(message: WorkerInbound): void {
+		this.sent.push(message);
+		if (message.type === "init") {
+			this.pages.add(this.targetId);
+			this.#emit({ type: "setup" });
+			this.#emit({ type: "page-created", targetId: this.targetId });
+			this.entered.resolve();
+			void this.ready.promise.then(() => {
+				if (this.terminate.mock.calls.length) return;
+				this.#emit({
+					type: "ready",
+					info: { targetId: this.targetId, url: "about:blank", title: "", viewport: launch.DEFAULT_VIEWPORT },
+				});
+			});
+		} else if (message.type === "close" || message.type === "disconnect") {
+			if (message.type === "close") this.pages.delete(this.targetId);
+			queueMicrotask(() => this.#emit({ type: "closed" }));
+		}
+	}
+
+	#emit(message: WorkerOutbound): void {
+		this.dispatchEvent(new MessageEvent("message", { data: message }));
+	}
+}
+
+function managedChromium(deferTargetClose = false) {
+	// Bun's native AbortSignal timeout can stall when worker-init timers coexist in bun test.
+	spyOn(AbortSignal, "timeout").mockImplementation(milliseconds => {
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), milliseconds).unref();
+		return controller.signal;
+	});
+	const pages = new Set<string>();
+	const closed: string[] = [];
+	const activated: string[] = [];
+	const connections: Array<{ browser: Browser; disconnect: () => void; close: () => Promise<never> }> = [];
+	const workers: ManagedWorker[] = [];
+	const starts: Array<PromiseWithResolvers<ManagedWorker>> = [];
+	const acquisitions: Promise<supervisor.AcquireTabResult>[] = [];
+	const targetClose = Promise.withResolvers<void>();
+	const targetCloseStarted = Promise.withResolvers<void>();
+	if (!deferTargetClose) targetClose.resolve();
+	fixtureCleanup.push(async () => {
+		targetClose.resolve();
+		for (const worker of workers) worker.ready.resolve();
+		await Promise.allSettled(acquisitions);
+		await flushAcquisitionCleanup();
+	});
+	const acquireTab = supervisor.acquireTab;
+	spyOn(supervisor, "acquireTab").mockImplementation((...args) => {
+		const acquisition = acquireTab(...args);
+		void acquisition.catch(() => undefined);
+		acquisitions.push(acquisition);
+		return acquisition;
+	});
+	function connection() {
+		let connected = true;
+		const disconnect = vi.fn(() => {
+			connected = false;
+		});
+		const close = vi.fn(async () => {
+			throw new Error("Shared Chromium must not be closed");
+		});
+		const browser = {
+			get connected() {
+				return connected;
+			},
+			disconnect,
+			close,
+			wsEndpoint: () => "ws://127.0.0.1/managed-lease-fixture",
+			target: () => ({
+				createCDPSession: async () => {
+					const destroyedHandlers = new Set<(event: { targetId: string }) => void>();
+					let discover = false;
+					return {
+						send: async (method: string, params?: { targetId?: string; discover?: boolean }) => {
+							if (!connected) throw new Error("CDP connection already released");
+							if (method === "Target.setDiscoverTargets") {
+								discover = params?.discover ?? false;
+								return {};
+							}
+							if (method === "Target.closeTarget") {
+								const id = params?.targetId;
+								if (!id) throw new Error("Missing close target");
+								targetCloseStarted.resolve();
+								await targetClose.promise;
+								if (!connected) throw new Error("CDP connection released before target cleanup");
+								closed.push(id);
+								const removed = pages.delete(id);
+								if (removed && discover) {
+									for (const handler of destroyedHandlers) handler({ targetId: id });
+								}
+								return { success: removed };
+							}
+							if (method === "Target.getTargets") {
+								return { targetInfos: [...pages].map(targetId => ({ targetId })) };
+							}
+							if (method === "Browser.getWindowForTarget")
+								return { windowId: 1, bounds: { windowState: "normal" } };
+							if (method === "Target.activateTarget" && params?.targetId) {
+								activated.push(params.targetId);
+								return {};
+							}
+							throw new Error(`Unexpected CDP command: ${method}`);
+						},
+						on: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
+							destroyedHandlers.add(handler),
+						off: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
+							destroyedHandlers.delete(handler),
+						detach: async () => {
+							discover = false;
+							destroyedHandlers.clear();
+						},
+					};
+				},
+			}),
+		} as unknown as Browser;
+		return { browser, disconnect, close };
+	}
+	spyOn(launch, "ensureChromiumExecutable").mockResolvedValue("test-only-chromium");
+	spyOn(shared, "ensureSharedBrowser").mockResolvedValue({
+		wsEndpoint: "ws://127.0.0.1/managed-lease-fixture",
+		daemonName: "omp.browser.headed",
+		projectDir: "/test-only-browser-lease",
+		runtimeDir: "/test-only-browser-lease",
+	});
+	spyOn(orphanRegistry, "reapOrphanSharedTargets").mockResolvedValue(0);
+	spyOn(orphanRegistry, "recordSharedTarget").mockResolvedValue(undefined);
+	spyOn(orphanRegistry, "retainSharedTarget").mockResolvedValue(undefined);
+	spyOn(orphanRegistry, "forgetSharedTarget").mockResolvedValue(undefined);
+	const connect = spyOn(launch, "connectPuppeteer").mockImplementation(async () => {
+		const handle = connection();
+		connections.push(handle);
+		return handle.browser;
+	});
+	spyOn(globalThis, "Worker").mockImplementation(function () {
+		const index = workers.length;
+		const worker = new ManagedWorker(`managed-page-${index + 1}`, pages);
+		workers.push(worker);
+		void worker.entered.promise.then(() => starts[index]?.resolve(worker));
+		return worker;
+	} as never);
+	return {
+		pages,
+		closed,
+		activated,
+		connections,
+		workers,
+		acquisitions,
+		connect,
+		connection,
+		targetClose,
+		targetCloseStarted,
+		nextWorker() {
+			const started = Promise.withResolvers<ManagedWorker>();
+			starts.push(started);
+			return started.promise;
+		},
+	};
+}
+
+async function flushAcquisitionCleanup(): Promise<void> {
+	for (let i = 0; i < 40; i++) await Promise.resolve();
+}
 
 afterEach(async () => {
 	vi.useRealTimers();
-	await drainAllTabs().catch(() => undefined);
-	vi.restoreAllMocks();
-	if (prevSocketPath === undefined) delete process.env.CMUX_SOCKET_PATH;
-	else process.env.CMUX_SOCKET_PATH = prevSocketPath;
+	try {
+		for (const cleanup of fixtureCleanup.splice(0)) await cleanup();
+		await drainAllTabs();
+	} finally {
+		vi.restoreAllMocks();
+	}
 });
 
 describe("browser open — requested timeout bounds the whole acquisition (#6365)", () => {
 	it("rejects with a timeout ToolError when browser acquisition stays pending past the deadline", async () => {
-		vi.useFakeTimers();
+		const managed = managedChromium();
 		const connectGate = Promise.withResolvers<void>();
-		spyOn(CmuxSocketClient.prototype, "connect").mockImplementation(async () => {
+		const entered = Promise.withResolvers<void>();
+		const connection = managed.connection();
+		managed.connect.mockImplementation(async () => {
+			entered.resolve();
 			await connectGate.promise;
+			return connection.browser;
 		});
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-
-		const invokeBrowser = createBrowserHost();
-		const open = invokeBrowser({ action: "open", name: "late", timeout: 1 });
-		const settled = open.then(
-			() => ({ ok: true as const }),
-			(err: unknown) => ({ ok: false as const, err }),
-		);
-
-		// The requested 1s deadline elapses while `acquireBrowser` is still
-		// blocked on the (never-resolving) socket connect. Bun's fake timers fire
-		// `AbortSignal.timeout` synchronously on advance; awaiting `settled` below
-		// flushes the rejection.
+		vi.useFakeTimers();
+		const open = rejectionOf(createBrowserHost()({ action: "open", name: "late", timeout: 1 }));
+		await entered.promise;
+		await flushAcquisitionCleanup();
 		vi.advanceTimersByTime(1000);
-
-		const outcome = await settled;
-		expect(outcome.ok).toBe(false);
-		if (outcome.ok) throw new Error("unreachable");
-		// The requested action timeout surfaces as a timeout ToolError — never a
-		// ToolAbortError (that is reserved for caller cancellation).
-		expect(outcome.err).toBeInstanceOf(ToolError);
-		expect(outcome.err).not.toBeInstanceOf(ToolAbortError);
-		if (!(outcome.err instanceof Error)) throw new Error("Expected an error");
-		expect(outcome.err.message).toMatch(/timed out/i);
-
-		// Let the orphan launch resolve; the aborted deadline must dispose it so
-		// no refCount:0 browser survives in the registry.
+		const error = await open;
+		expect(error).toBeInstanceOf(ToolError);
+		expect(error).not.toBeInstanceOf(ToolAbortError);
+		if (!(error instanceof Error)) throw new Error("Expected an error");
+		expect(error.message).toContain("timed out after 1000ms while launching or connecting to the browser");
 		connectGate.resolve();
-		for (let i = 0; i < 20; i++) await Promise.resolve();
-		expect(closeSpy).toHaveBeenCalledTimes(1);
+		await flushAcquisitionCleanup();
+		expect(connection.disconnect).toHaveBeenCalledTimes(1);
+		expect(connection.close).not.toHaveBeenCalled();
 		expect(registry.getBrowsersMapForTest().size).toBe(0);
-		expect(outcome.err.message).toContain("while launching or connecting to the browser (cmux:split)");
+		expect(managed.workers).toHaveLength(0);
 	});
 
-	it("names the tab step when tab acquisition stays pending past the deadline", async () => {
+	it("names the tab step and retains its cleanup lease until timed-out initialization unwinds", async () => {
+		const managed = managedChromium(true);
+		const started = managed.nextWorker();
 		vi.useFakeTimers();
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		const openSplitGate = Promise.withResolvers<void>();
-		const openSplitEntered = Promise.withResolvers<void>();
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string): Promise<Record<string, unknown>> => {
-				if (method === "browser.open_split") {
-					openSplitEntered.resolve();
-					await openSplitGate.promise;
-				}
-				return {};
-			},
-		);
-
-		const invokeBrowser = createBrowserHost();
-		const open = rejectionOf(invokeBrowser({ action: "open", name: "slow-tab", timeout: 1 }));
-		await openSplitEntered.promise;
+		const open = rejectionOf(createBrowserHost()({ action: "open", name: "slow-tab", timeout: 1 }));
+		const worker = await started;
+		const browser = [...registry.getBrowsersMapForTest().values()][0]!;
+		expect(browser.refCount).toBe(2);
+		await flushAcquisitionCleanup();
 		vi.advanceTimersByTime(1000);
-
 		const error = await open;
-		openSplitGate.resolve();
 		expect(error).toBeInstanceOf(ToolError);
 		if (!(error instanceof Error)) throw new Error("Expected an error");
 		expect(error.message).toContain('timed out after 1000ms while opening tab "slow-tab"');
+		worker.ready.resolve();
+		await managed.targetCloseStarted.promise;
+		expect(browser.refCount).toBe(1);
+		expect(managed.connections[0]!.disconnect).not.toHaveBeenCalled();
+		managed.targetClose.resolve();
+		await Promise.allSettled(managed.acquisitions);
+		await flushAcquisitionCleanup();
+		expect(worker.terminate).toHaveBeenCalledTimes(1);
+		expect(managed.closed).toEqual([worker.targetId]);
+		expect(managed.pages.size).toBe(0);
+		expect(browser.refCount).toBe(0);
+		expect(registry.getBrowsersMapForTest().size).toBe(0);
+		expect(getTabsMapForTest().has("slow-tab")).toBe(false);
+		expect(managed.connections[0]!.disconnect).toHaveBeenCalledTimes(1);
 	});
 });
 
 describe("browser open — caller cancellation rolls back the fresh browser (#6365)", () => {
-	it("aborting before tab publication rejects with ToolAbortError and leaves both maps empty", async () => {
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		const openSplitGate = Promise.withResolvers<void>();
-		const surfaceClosed: string[] = [];
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> => {
-				if (method === "browser.open_split") {
-					await openSplitGate.promise;
-					return { surface_id: "surface-abort", url: "about:blank" };
-				}
-				if (method === "surface.close") {
-					surfaceClosed.push(String(params.surface_id));
-					return {};
-				}
-				return {};
-			},
-		);
-
-		const invokeBrowser = createBrowserHost();
+	it("aborting before tab publication rejects with ToolAbortError and cleans only its created page", async () => {
+		const managed = managedChromium(true);
+		const started = managed.nextWorker();
 		const controller = new AbortController();
-		const open = invokeBrowser({ action: "open", name: "fresh", timeout: 30 }, controller.signal);
-		const settled = open.then(
-			() => ({ ok: true as const }),
-			(err: unknown) => ({ ok: false as const, err }),
-		);
-
-		// Browser acquisition has resolved; tab acquisition is parked in
-		// `open_split`. Cancel here — before any tab is published.
-		await Promise.resolve();
+		const open = rejectionOf(createBrowserHost()({ action: "open", name: "fresh", timeout: 30 }, controller.signal));
+		const worker = await started;
+		const browser = [...registry.getBrowsersMapForTest().values()][0]!;
+		expect(browser.refCount).toBe(2);
 		controller.abort();
-
-		const outcome = await settled;
-		expect(outcome.ok).toBe(false);
-		if (outcome.ok) throw new Error("unreachable");
-		expect(outcome.err).toBeInstanceOf(ToolAbortError);
-
-		// The open-acquisition lease rollback disposes the fresh browser exactly
-		// once and leaves nothing owned solely by the failed open.
+		expect(await open).toBeInstanceOf(ToolAbortError);
 		expect(getTabsMapForTest().has("fresh")).toBe(false);
+		worker.ready.resolve();
+		await managed.targetCloseStarted.promise;
+		expect(browser.refCount).toBe(1);
+		expect(managed.connections[0]!.disconnect).not.toHaveBeenCalled();
+		managed.targetClose.resolve();
+		await Promise.allSettled(managed.acquisitions);
+		await flushAcquisitionCleanup();
+		expect(worker.terminate).toHaveBeenCalledTimes(1);
+		expect(managed.closed).toEqual([worker.targetId]);
+		expect(managed.pages.size).toBe(0);
+		expect(browser.refCount).toBe(0);
 		expect(registry.getBrowsersMapForTest().size).toBe(0);
-		expect(closeSpy).toHaveBeenCalledTimes(1);
-
-		// Let the orphaned acquisition unwind so it does not leak past the test.
-		openSplitGate.resolve();
-		await Promise.resolve();
+		expect(managed.connections[0]!.disconnect).toHaveBeenCalledTimes(1);
+		expect(managed.connections[0]!.close).not.toHaveBeenCalled();
 	});
 });
 
 describe("browser open — an abandoned browser acquisition does not hold up the next one", () => {
-	it("starts a fresh connect for the next open instead of waiting out a timed-out one", async () => {
+	it("starts a fresh connection without letting a late timed-out connection dispose its replacement", async () => {
+		const managed = managedChromium();
+		const abandoned = managed.connection();
+		const replacement = managed.connection();
 		const stalledConnect = Promise.withResolvers<void>();
-		let connects = 0;
-		spyOn(CmuxSocketClient.prototype, "connect").mockImplementation(async () => {
-			if (++connects === 1) await stalledConnect.promise;
-		});
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string): Promise<Record<string, unknown>> =>
-				method === "browser.open_split" ? { surface_id: "surface-retry", url: "about:blank" } : {},
-		);
+		const entered = Promise.withResolvers<void>();
+		managed.connect
+			.mockImplementationOnce(async () => {
+				entered.resolve();
+				await stalledConnect.promise;
+				return abandoned.browser;
+			})
+			.mockResolvedValue(replacement.browser);
 		const invokeBrowser = createBrowserHost();
-
 		vi.useFakeTimers();
 		const first = rejectionOf(invokeBrowser({ action: "open", name: "retry", timeout: 1 }));
+		await entered.promise;
+		await flushAcquisitionCleanup();
 		vi.advanceTimersByTime(1000);
 		expect(await first).toBeInstanceOf(ToolError);
 		vi.useRealTimers();
-
-		// The connect the timed-out open started never returns; the retry must
-		// not queue behind it.
-		const second = await invokeBrowser({ action: "open", name: "retry", timeout: 2 });
-		expect(second.content.some(part => part.type === "text" && /Opened tab "retry"/.test(part.text ?? ""))).toBe(
-			true,
-		);
-		expect(connects).toBe(2);
-
-		// When the abandoned connect finally returns, it disposes only its own
-		// client and leaves the retry's browser and tab in place.
+		const started = managed.nextWorker();
+		const second = invokeBrowser({
+			action: "open",
+			name: "retry",
+			timeout: 2,
+			headed: false,
+			globalState: false,
+			persist: false,
+		});
+		const worker = await started;
+		worker.ready.resolve();
+		await second;
+		expect(managed.connect).toHaveBeenCalledTimes(2);
 		stalledConnect.resolve();
-		for (let i = 0; i < 20; i++) await Promise.resolve();
-		expect(closeSpy).toHaveBeenCalledTimes(1);
+		await flushAcquisitionCleanup();
+		expect(abandoned.disconnect).toHaveBeenCalledTimes(1);
+		expect(replacement.disconnect).not.toHaveBeenCalled();
 		expect(registry.getBrowsersMapForTest().size).toBe(1);
-		expect(getTabsMapForTest().has("retry")).toBe(true);
+		const tab = getTabsMapForTest().get("retry")!;
+		expect(tab.browser.refCount).toBe(1);
+		expect(tab.persist).toBe(true);
+		expect(tab.browser.kind).toMatchObject({ kind: "headless", headless: false, globalState: true });
+		expect(managed.pages).toEqual(new Set([worker.targetId]));
+		expect(managed.activated).toEqual([worker.targetId]);
+		await invokeBrowser({ action: "close", name: "retry" });
+		expect(managed.pages.size).toBe(0);
+		expect(registry.getBrowsersMapForTest().size).toBe(0);
+		expect(getTabsMapForTest().has("retry")).toBe(false);
+		expect(replacement.disconnect).toHaveBeenCalledTimes(1);
+		expect(replacement.close).not.toHaveBeenCalled();
 	});
 
 	it("keeps the replacement acquisition shared when the abandoned one settles while it is still connecting", async () => {
@@ -312,21 +475,22 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 	});
 });
 
-describe("browser open — failed spawned-app acquisition reaps its owned process (#9537)", () => {
+describe("spawned-app acquisition reaps its owned process (#9537)", () => {
 	it("kills the OMP-spawned process when no page target can be published", async () => {
-		const disconnectSpy = vi.fn();
+		const disconnect = vi.fn();
+		const kind = { kind: "spawned" as const, path: "/tmp/chrome-headless-shell" };
 		const browser = {
-			key: "spawned:/tmp/chrome-headless-shell",
-			kind: { kind: "spawned", path: "/tmp/chrome-headless-shell" },
+			key: registry.browserKey(kind),
+			kind,
 			refCount: 0,
 			browser: {
 				connected: true,
-				disconnect: disconnectSpy,
+				disconnect,
 				wsEndpoint: () => "ws://127.0.0.1/devtools/browser/test",
 				targets: () => [],
 				pages: async () => [],
 				waitForTarget: async () => {
-					throw new TimeoutError("No page target appeared");
+					throw new ToolError("No page targets available on the attached browser");
 				},
 			},
 			pid: 4242,
@@ -334,21 +498,41 @@ describe("browser open — failed spawned-app acquisition reaps its owned proces
 			stealth: { browserSession: null, override: null },
 		} as unknown as registry.BrowserHandle;
 		spyOn(registry, "acquireBrowser").mockResolvedValue(browser);
-		const killSpy = spyOn(attach, "gracefulKillTreeOnce").mockResolvedValue(undefined);
+		const kill = spyOn(attach, "gracefulKillTreeOnce").mockResolvedValue(undefined);
+		await expect(acquireExternalTab("failed-spawned-open", kind, { timeoutMs: 1_000 })).rejects.toBeInstanceOf(
+			ToolError,
+		);
+		expect(disconnect).toHaveBeenCalledTimes(1);
+		expect(kill).toHaveBeenCalledTimes(1);
+		expect(kill.mock.calls[0]?.[0]).toBe(4242);
+		expect(browser.refCount).toBe(0);
+		expect(registry.getBrowsersMapForTest().size).toBe(0);
+		expect(getTabsMapForTest().has("failed-spawned-open")).toBe(false);
+	});
+});
 
-		const invokeBrowser = createBrowserHost();
-		await expect(
-			invokeBrowser({
-				action: "open",
-				name: "failed-open",
-				app: { path: "/tmp/chrome-headless-shell" },
-				timeout: 1,
+describe("browser open — failed managed initialization releases its browser lease", () => {
+	it("disconnects after a reported init failure without closing shared Chromium", async () => {
+		const managed = managedChromium();
+		const started = managed.nextWorker();
+		const opening = rejectionOf(createBrowserHost()({ action: "open", name: "failed-open", timeout: 5 }));
+		const worker = await started;
+		worker.dispatchEvent(
+			new MessageEvent("message", {
+				data: {
+					type: "init-failed",
+					error: { name: "ToolError", message: "Page initialization failed", isToolError: true, isAbort: false },
+				},
 			}),
-		).rejects.toBeInstanceOf(ToolError);
-
-		expect(disconnectSpy).toHaveBeenCalledTimes(1);
-		expect(killSpy).toHaveBeenCalledTimes(1);
-		expect(killSpy.mock.calls[0]?.[0]).toBe(4242);
+		);
+		expect(await opening).toBeInstanceOf(ToolError);
+		await flushAcquisitionCleanup();
+		expect(worker.terminate).toHaveBeenCalledTimes(1);
+		expect(managed.workers).toHaveLength(1);
+		expect(managed.closed).toEqual([worker.targetId]);
+		expect(managed.pages.size).toBe(0);
+		expect(managed.connections[0]!.disconnect).toHaveBeenCalledTimes(1);
+		expect(managed.connections[0]!.close).not.toHaveBeenCalled();
 		expect(registry.getBrowsersMapForTest().size).toBe(0);
 		expect(getTabsMapForTest().has("failed-open")).toBe(false);
 	});
@@ -356,69 +540,40 @@ describe("browser open — failed spawned-app acquisition reaps its owned proces
 
 describe("browser open — concurrent different-name acquisitions each own a lease (#6365)", () => {
 	it("aborting one open releases only its lease; the survivor keeps the browser and one tab", async () => {
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		const openGate = Promise.withResolvers<void>();
-		let splitCount = 0;
-		const aEntered = Promise.withResolvers<void>();
-		const bEntered = Promise.withResolvers<void>();
-		const surfaceClosed: string[] = [];
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> => {
-				if (method === "browser.open_split") {
-					const id = `surface-${++splitCount}`;
-					(splitCount === 1 ? aEntered : bEntered).resolve();
-					await openGate.promise;
-					return { surface_id: id, url: "about:blank" };
-				}
-				if (method === "surface.close") {
-					surfaceClosed.push(String(params.surface_id));
-					return {};
-				}
-				return {};
-			},
-		);
-
+		const managed = managedChromium();
 		const invokeBrowser = createBrowserHost();
-
-		// Open A first and wait until it is parked inside `open_split` — proof it
-		// acquired the shared browser and took its open-acquisition lease.
+		const startedA = managed.nextWorker();
 		const controllerA = new AbortController();
-		const openA = invokeBrowser({ action: "open", name: "tab-a", timeout: 30 }, controllerA.signal);
-		const settledA = openA.then(
-			() => ({ ok: true as const }),
-			(err: unknown) => ({ ok: false as const, err }),
-		);
-		await aEntered.promise;
-		expect(registry.getBrowsersMapForTest().size).toBe(1);
-
-		// Open B against the SAME browser (different tab name). It reuses the
-		// registry handle and takes its own lease; both are now parked.
+		const openA = rejectionOf(invokeBrowser({ action: "open", name: "tab-a", timeout: 30 }, controllerA.signal));
+		const workerA = await startedA;
+		const browser = [...registry.getBrowsersMapForTest().values()][0]!;
+		expect(browser.refCount).toBe(2);
+		const startedB = managed.nextWorker();
 		const openB = invokeBrowser({ action: "open", name: "tab-b", timeout: 30 });
-		await bEntered.promise;
-
-		// Abort A while both are queued; releasing A's lease must not dispose the
-		// browser B still needs.
+		const workerB = await startedB;
+		expect(browser.refCount).toBe(4);
 		controllerA.abort();
-		const outcomeA = await settledA;
-		expect(outcomeA.ok).toBe(false);
-		if (outcomeA.ok) throw new Error("unreachable");
-		expect(outcomeA.err).toBeInstanceOf(ToolAbortError);
-
-		// Release the gate so B publishes its tab.
-		openGate.resolve();
-		const resultB = await openB;
-		expect(resultB.content.some(part => part.type === "text" && /Opened tab "tab-b"/.test(part.text ?? ""))).toBe(
-			true,
-		);
-
-		// B's browser survived A's rollback: still present, never closed, exactly
-		// one published tab. A's rollback closed only its own orphan surface.
+		expect(await openA).toBeInstanceOf(ToolAbortError);
+		workerA.ready.resolve();
+		await Promise.allSettled([managed.acquisitions[0]!]);
+		await flushAcquisitionCleanup();
+		expect(browser.refCount).toBe(2);
+		expect(managed.connections[0]!.disconnect).not.toHaveBeenCalled();
+		workerB.ready.resolve();
+		await openB;
+		await Promise.allSettled(managed.acquisitions);
+		await flushAcquisitionCleanup();
 		expect(registry.getBrowsersMapForTest().size).toBe(1);
-		expect(closeSpy).not.toHaveBeenCalled();
-		expect(getTabsMapForTest().has("tab-b")).toBe(true);
+		expect(browser.refCount).toBe(1);
+		expect(managed.connect).toHaveBeenCalledTimes(1);
+		expect(managed.connections[0]!.disconnect).not.toHaveBeenCalled();
+		expect(managed.connections[0]!.close).not.toHaveBeenCalled();
+		expect(getTabsMapForTest().get("tab-b")?.browser).toBe(browser);
+		expect(getTabsMapForTest().get("tab-b")?.persist).toBe(true);
 		expect(getTabsMapForTest().has("tab-a")).toBe(false);
 		expect(getTabsMapForTest().size).toBe(1);
-		expect(surfaceClosed).toEqual(["surface-1"]);
+		expect(managed.closed).toEqual([workerA.targetId]);
+		expect(managed.pages).toEqual(new Set([workerB.targetId]));
+		expect(managed.activated).toEqual([workerB.targetId]);
 	});
 });

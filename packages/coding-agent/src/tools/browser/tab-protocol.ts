@@ -115,7 +115,8 @@ export type WorkerInbound =
 	| { type: "run"; id: string; name: string; code: string; timeoutMs: number; session: SessionSnapshot }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
-	| { type: "close" };
+	| { type: "close" }
+	| { type: "disconnect" };
 
 export interface ReadyInfo {
 	url: string;

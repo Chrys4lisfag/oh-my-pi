@@ -33,49 +33,48 @@ describe("resolveTernKind", () => {
 describe("resolveBrowserKind with Tern", () => {
 	const cmuxEnv = { ...TERN_ENV, CMUX_SOCKET_PATH: "/tmp/cmux.sock" };
 
-	it("prefers a Tern PiP over cmux and Chromium inside a Tern pane", () => {
-		expect(resolveBrowserKind({ action: "open" }, session(), cmuxEnv)).toEqual(TERN);
+	it("prefers Tern targets over cmux inside a Tern pane", () => {
+		expect(resolveBrowserKind({ action: "targets" }, session(), cmuxEnv)).toEqual(TERN);
 	});
 
 	it("keeps explicit app options, the relay and browser.cdpUrl ahead of Tern", () => {
 		expect(
-			resolveBrowserKind({ action: "open", app: { cdp_url: "http://127.0.0.1:9222" } }, session(), TERN_ENV),
+			resolveBrowserKind({ action: "targets", app: { cdp_url: "http://127.0.0.1:9222" } }, session(), TERN_ENV),
 		).toEqual({
 			kind: "connected",
 			cdpUrl: "http://127.0.0.1:9222",
 		});
-		expect(resolveBrowserKind({ action: "open" }, session({ "browser.relay": true }), TERN_ENV).kind).toBe("relay");
+		expect(resolveBrowserKind({ action: "targets" }, session({ "browser.relay": true }), TERN_ENV).kind).toBe(
+			"relay",
+		);
 		expect(
-			resolveBrowserKind({ action: "open" }, session({ "browser.cdpUrl": "http://127.0.0.1:9333" }), TERN_ENV).kind,
+			resolveBrowserKind({ action: "targets" }, session({ "browser.cdpUrl": "http://127.0.0.1:9333" }), TERN_ENV)
+				.kind,
 		).toBe("connected");
 	});
 
-	it("keeps the Tern PiP for headed:false", () => {
-		expect(resolveBrowserKind({ action: "open", headed: false }, session(), cmuxEnv)).toEqual(TERN);
-	});
-
 	it("skips Tern for app.tern:false and the setting, falling through to cmux", () => {
-		expect(resolveBrowserKind({ action: "open", app: { tern: false } }, session(), cmuxEnv).kind).toBe("cmux");
-		expect(resolveBrowserKind({ action: "open" }, session({ "browser.tern": false }), cmuxEnv).kind).toBe("cmux");
+		expect(resolveBrowserKind({ action: "targets", app: { tern: false } }, session(), cmuxEnv).kind).toBe("cmux");
+		expect(resolveBrowserKind({ action: "targets" }, session({ "browser.tern": false }), cmuxEnv).kind).toBe("cmux");
 	});
 
-	it("app.target adopts in Tern even with the browser.tern setting off, unless app.tern:false", () => {
+	it("inspects Tern target matches even with the setting off, unless app.tern:false", () => {
 		const settings = session({ "browser.tern": false });
-		expect(resolveBrowserKind({ action: "open", app: { target: "github" } }, settings, cmuxEnv)).toEqual(TERN);
+		expect(resolveBrowserKind({ action: "targets", app: { target: "github" } }, settings, cmuxEnv)).toEqual(TERN);
 		expect(
-			resolveBrowserKind({ action: "open", app: { target: "github", tern: false } }, settings, cmuxEnv).kind,
+			resolveBrowserKind({ action: "targets", app: { target: "github", tern: false } }, settings, cmuxEnv).kind,
 		).toBe("cmux");
 	});
 
 	it("app.tern:true forces Tern over settings and errors outside Tern", () => {
 		expect(
 			resolveBrowserKind(
-				{ action: "open", app: { tern: true } },
+				{ action: "targets", app: { tern: true } },
 				session({ "browser.tern": false, "browser.cdpUrl": "http://127.0.0.1:9333" }),
 				TERN_ENV,
 			),
 		).toEqual(TERN);
-		expect(() => resolveBrowserKind({ action: "open", app: { tern: true } }, session(), {})).toThrow(
+		expect(() => resolveBrowserKind({ action: "targets", app: { tern: true } }, session(), {})).toThrow(
 			/requires running inside a Tern pane/,
 		);
 	});

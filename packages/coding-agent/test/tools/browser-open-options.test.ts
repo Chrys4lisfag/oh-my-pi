@@ -1,3 +1,4 @@
+import { isolateBrowserOpens } from "./isolated-browser";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -17,6 +18,7 @@ import type { Browser, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
+isolateBrowserOpens();
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const tempDirs: string[] = [];
 
@@ -316,26 +318,60 @@ describe("browser global state options", () => {
 		{ target: "Account" },
 		{ args: ["--user-data-dir=personal"] },
 	];
-	it.each(incompatibleApps)("rejects app options rather than ignoring global state: %j", app => {
-		expect(() => resolveBrowserKind({ action: "open", globalState: true, app }, session(), {})).toThrow(
-			/globalState:true requires managed Chromium/,
+	for (const globalState of [undefined, false, true]) {
+		it.each(incompatibleApps)(`rejects incompatible app options with globalState=${globalState}: %j`, app => {
+			expect(() => resolveBrowserKind({ action: "open", globalState, app }, session(), {})).toThrow(
+				/app options other than relay:false or tern:false are incompatible/,
+			);
+		});
+	}
+
+	it.each([{ "browser.cdpUrl": "http://127.0.0.1:9222" }, { "browser.relay": true }])(
+		"rejects configured external browsers without a scope fallback: %j",
+		settings => {
+			for (const globalState of [undefined, false, true]) {
+				expect(() => resolveBrowserKind({ action: "open", globalState }, session(settings), {})).toThrow(
+					/always uses headed, persistent global Chromium/,
+				);
+			}
+		},
+	);
+
+	it.each([{}, { CMUX_SOCKET_PATH: "/tmp/cmux.sock" }, { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" }])(
+		"ignores automatic native backends and forces headed global Chromium: %j",
+		env => {
+			for (const flags of [{}, { headed: false, globalState: false, persist: false }]) {
+				expect(
+					resolveBrowserKind({ action: "open", ...flags }, session({ "browser.headless": true }), env),
+				).toMatchObject({
+					kind: "headless",
+					headless: false,
+					globalState: true,
+				});
+			}
+		},
+	);
+
+	it("rejects an environment-enabled relay and process-only file access", () => {
+		expect(() => resolveBrowserKind({ action: "open" }, session(), { PI_BROWSER_RELAY: "1" })).toThrow(
+			/the configured relay is incompatible/,
+		);
+		expect(() => resolveBrowserKind({ action: "open", allow_file_access: true }, session(), {})).toThrow(
+			/allow_file_access:true is incompatible/,
 		);
 	});
 
-	it.each([
-		{ settings: { "browser.cdpUrl": "http://127.0.0.1:9222" }, env: {}, backend: "connected" },
-		{ settings: { "browser.relay": true }, env: {}, backend: "relay" },
-		{ settings: {}, env: { CMUX_SOCKET_PATH: "/tmp/cmux.sock" }, backend: "cmux" },
-		{ settings: {}, env: { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" }, backend: "tern" },
-	])("rejects selected $backend backend without changing its normal selection", ({ settings, env, backend }) => {
-		const host = session(settings);
-		expect(resolveBrowserKind({ action: "open", globalState: false }, host, env).kind).toBe(backend);
-		expect(() => resolveBrowserKind({ action: "open", globalState: true }, host, env)).toThrow(
-			`globalState:true requires managed Chromium, but ${backend} is selected`,
-		);
+	it("keeps target inspection independent of the managed-open policy", () => {
+		expect(resolveBrowserKind({ action: "targets", app: { relay: true } }, session(), {}).kind).toBe("relay");
+		expect(
+			resolveBrowserKind({ action: "targets", app: { target: "" } }, session({ "browser.tern": false }), {
+				TERN_PANE_SOCKET: "/tmp/tern.sock",
+				TERN_PANE: "42",
+			}).kind,
+		).toBe("tern");
 	});
 
-	it("allows relay and Tern opt-outs while retaining global storage and display selection", () => {
+	it("allows relay and Tern opt-outs while retaining the enforced global headed profile", () => {
 		const kind = resolveBrowserKind(
 			{ action: "open", globalState: true, headed: true, app: { relay: false, tern: false } },
 			session({ "browser.relay": true }),

@@ -33,6 +33,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { acquireTab, getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import {
 	type Browser,
 	type ConnectionTransport,
@@ -43,6 +44,7 @@ import {
 } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
+import { acquireExternalTab } from "./acquire-external-tab";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 let sharedHeadless: BrowserHandle | undefined;
@@ -86,6 +88,7 @@ function makeTarget(id: string, page: Page | null = null, pageDelayMs = 0) {
 		type: () => "page",
 		page: pageSpy,
 	} as unknown as Target & { _targetId: string };
+	if (page) Object.assign(page, { target: () => target });
 	return { target, pageSpy };
 }
 
@@ -121,6 +124,7 @@ const RELAY_ENTRIES = [
 interface FakePageOptions {
 	url: string;
 	title: string;
+	id?: string;
 	visible?: boolean;
 }
 
@@ -128,6 +132,7 @@ function fakePage(options: FakePageOptions): Page {
 	return {
 		url: () => options.url,
 		title: async () => options.title,
+		target: () => ({ _targetId: options.id ?? "" }),
 		evaluate: async () => options.visible === true,
 	} as unknown as Page;
 }
@@ -253,21 +258,18 @@ describe("pickElectronTarget", () => {
 					return waitForTarget(predicate, options);
 				});
 				restoreWait = () => waitSpy.mockRestore();
-				const opening = prelude
-					.invoke(
-						{
-							action: "open",
-							name,
-							url: "data:text/html,<title>First attached page</title>",
-							timeout: 15,
-							app: { cdp_url: cdpUrl },
-						},
-						{ ...context, signal: controller.signal },
-					)
-					.then(
-						result => ({ result }),
-						(error: unknown) => ({ error }),
-					);
+				const opening = acquireExternalTab(
+					name,
+					{ kind: "connected", cdpUrl },
+					{
+						url: "data:text/html,<title>First attached page</title>",
+						timeoutMs: 15_000,
+						signal: controller.signal,
+					},
+				).then(
+					result => ({ result }),
+					(error: unknown) => ({ error }),
+				);
 				await Promise.race([
 					waiting.promise,
 					opening.then(outcome => {
@@ -288,23 +290,43 @@ describe("pickElectronTarget", () => {
 				restoreWait?.();
 				await prelude.invoke({ action: "close", name }, context).catch(() => {});
 				if (attached) await releaseBrowser(attached, { kill: false });
-				child.kill();
+				if (child.exitCode === null)
+					await Process.fromPid(child.pid)?.terminate({ group: true, gracefulMs: 2_000, timeoutMs: 5_000 });
 				await child.exited;
-				await fs.rm(root, { recursive: true, force: true });
+				await removeWithRetries(root);
 			}
 		},
 		30_000,
 	);
 
-	test("reports available pages when the matcher misses", async () => {
-		const page = fakePage({ url: "https://example.com/", title: "Example" });
+	test("adopts a fresh blank CDP page by its exact id when URLs and titles repeat", async () => {
+		const first = fakePage({ id: "PAGE_FIRST", url: "about:blank", title: "" });
+		const fresh = fakePage({ id: "PAGE_FRESH", url: "about:blank", title: "" });
 		const browser = {
-			targets: () => [fakeTarget("page", page)],
-			pages: async () => [],
+			targets: () => [fakeTarget("page", first), fakeTarget("page", fresh)],
 		} as unknown as Browser;
 
-		await expect(pickElectronTarget(browser, { matcher: "missing" })).rejects.toThrow(
-			'No page target matched "missing". Available pages:\n- Example  https://example.com/',
+		await expect(pickElectronTarget(browser, { matcher: "PAGE_FRESH" })).resolves.toBe(fresh);
+	});
+
+	test("prioritizes an exact CDP id over a URL substring on another page", async () => {
+		const first = fakePage({ id: "PAGE_FIRST", url: "https://example.com/PAGE_SECOND", title: "First" });
+		const second = fakePage({ id: "PAGE_SECOND", url: "about:blank", title: "" });
+		const browser = {
+			targets: () => [fakeTarget("page", first), fakeTarget("page", second)],
+		} as unknown as Browser;
+
+		await expect(pickElectronTarget(browser, { matcher: "PAGE_SECOND" })).resolves.toBe(second);
+	});
+
+	test("reports page ids with their URLs when a target id is missing", async () => {
+		const page = fakePage({ id: "PAGE_AVAILABLE", url: "https://example.com/", title: "Example" });
+		const browser = {
+			targets: () => [fakeTarget("page", page)],
+		} as unknown as Browser;
+
+		await expect(pickElectronTarget(browser, { matcher: "PAGE_MISSING" })).rejects.toThrow(
+			'No page target matched "PAGE_MISSING". Available pages:\n- PAGE_AVAILABLE  Example  https://example.com/',
 		);
 	});
 
@@ -503,18 +525,24 @@ describe("pickElectronTarget", () => {
 			const ownedName = `owned-${crypto.randomUUID()}`;
 			try {
 				await waitForCdp(`http://127.0.0.1:${port}`, 15_000);
-				await invoke({
-					action: "open",
-					name: borrowedName,
-					url: "data:text/html,<title>Borrowed</title>",
-					app: { path: exe, args: [...flags, "--user-data-dir", borrowedProfile] },
-				});
-				await invoke({
-					action: "open",
-					name: ownedName,
-					url: "data:text/html,<title>Owned</title>",
-					app: { path: exe, args: [...flags, "--user-data-dir", path.join(root, "owned")] },
-				});
+				await acquireExternalTab(
+					borrowedName,
+					{
+						kind: "spawned",
+						path: exe,
+						args: [...flags, "--user-data-dir", borrowedProfile],
+					},
+					{ url: "data:text/html,<title>Borrowed</title>", timeoutMs: 30_000 },
+				);
+				await acquireExternalTab(
+					ownedName,
+					{
+						kind: "spawned",
+						path: exe,
+						args: [...flags, "--user-data-dir", path.join(root, "owned")],
+					},
+					{ url: "data:text/html,<title>Owned</title>", timeoutMs: 30_000 },
+				);
 				const borrowedTab = getTab(borrowedName);
 				const ownedTab = getTab(ownedName);
 				if (borrowedTab?.backend !== "worker" || ownedTab?.backend !== "worker")
@@ -530,11 +558,20 @@ describe("pickElectronTarget", () => {
 				await invoke({ action: "close", name: borrowedName, kill: true });
 				expect(await probeCdpStatus(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 1500 })).toBe(200);
 			} finally {
+				const owned = getTab(ownedName);
+				if (owned?.backend === "worker" && owned.browser.subprocess?.exitCode === null) {
+					await Process.fromPid(owned.browser.subprocess.pid)?.terminate({
+						group: true,
+						gracefulMs: 2_000,
+						timeoutMs: 5_000,
+					});
+				}
 				await invoke({ action: "close", name: ownedName, kill: true }).catch(() => {});
 				await invoke({ action: "close", name: borrowedName, kill: true }).catch(() => {});
-				child.kill();
+				if (child.exitCode === null)
+					await Process.fromPid(child.pid)?.terminate({ group: true, gracefulMs: 2_000, timeoutMs: 5_000 });
 				await child.exited;
-				await fs.rm(root, { recursive: true, force: true });
+				await removeWithRetries(root);
 			}
 		},
 		30_000,
@@ -568,12 +605,14 @@ describe("pickElectronTarget", () => {
 			const name = `connected-viewport-${crypto.randomUUID()}`;
 			try {
 				await waitForCdp(`http://127.0.0.1:${port}`, 15_000);
-				const opened = await invoke({
-					action: "open",
+				const opened = await acquireExternalTab(
 					name,
-					url: "data:text/html,<title>Viewport</title>",
-					app: { cdp_url: `http://127.0.0.1:${port}` },
-				});
+					{ kind: "connected", cdpUrl: `http://127.0.0.1:${port}` },
+					{
+						url: "data:text/html,<title>Viewport</title>",
+						timeoutMs: 30_000,
+					},
+				);
 				const result = await invoke({
 					action: "run",
 					name,
@@ -586,17 +625,21 @@ describe("pickElectronTarget", () => {
 				if (!details || typeof details !== "object" || !("value" in details))
 					throw new Error("run returned no value");
 				// `run` details carry the cell's return value untyped.
-				const { observed, window } = details.value as { observed: unknown; window: unknown };
+				const { observed, window } = details.value as {
+					observed: unknown;
+					window: { width: number; height: number; deviceScaleFactor: number };
+				};
 				// The window's chrome eats into --window-size differently per OS, so pin only the forced
 				// pixel ratio; it differs from DEFAULT_VIEWPORT's 1.25, which main reported here.
 				expect(window).toMatchObject({ deviceScaleFactor: 2 });
 				expect(observed).toEqual(window);
-				expect(opened.details).toMatchObject({ viewport: window });
+				expect(opened.tab.info.viewport).toEqual(window);
 			} finally {
 				await invoke({ action: "close", name }).catch(() => {});
-				child.kill();
+				if (child.exitCode === null)
+					await Process.fromPid(child.pid)?.terminate({ group: true, gracefulMs: 2_000, timeoutMs: 5_000 });
 				await child.exited;
-				await fs.rm(root, { recursive: true, force: true });
+				await removeWithRetries(root);
 			}
 		},
 		30_000,
@@ -620,12 +663,14 @@ describe("pickElectronTarget", () => {
 			if (!targetPage) throw new Error("Expected the launched browser to expose a page target");
 
 			try {
-				await invokeBrowser({
-					action: "open",
-					name: tabName,
-					url: requested,
-					app: { cdp_url: `http://${endpoint.host}` },
-				});
+				await acquireExternalTab(
+					tabName,
+					{ kind: "connected", cdpUrl: `http://${endpoint.host}` },
+					{
+						url: requested,
+						timeoutMs: 30_000,
+					},
+				);
 				opened = true;
 
 				const closeResult = await invokeBrowser({ action: "close", name: tabName });
@@ -715,17 +760,12 @@ describe("pickElectronTarget", () => {
 					? Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:${server.port}/devtools/browser/gone` })
 					: new Response("gone", { status: 404 }),
 		});
-		const session = makeSession();
-		const prelude = createBrowserPrelude(session);
 		try {
 			const error = await rejectionOf(
-				prelude.invoke(
-					{
-						action: "open",
-						name: `refused-${crypto.randomUUID()}`,
-						app: { cdp_url: `http://127.0.0.1:${cdp.port}` },
-					},
-					{ session, toolCallId: "refused-websocket" },
+				acquireExternalTab(
+					`refused-${crypto.randomUUID()}`,
+					{ kind: "connected", cdpUrl: `http://127.0.0.1:${cdp.port}` },
+					{ timeoutMs: 5_000 },
 				),
 			);
 			expect(error).toBeInstanceOf(Error);
@@ -857,6 +897,60 @@ describe("pickElectronTarget relay path", () => {
 		expect(second.pageSpy).not.toHaveBeenCalled();
 	});
 
+	it("adopts an exact relay id before a URL substring on another tab", async () => {
+		relayEntries = [
+			{
+				id: "PAGE_FIRST",
+				type: "page",
+				title: "First",
+				url: "https://example.com/PAGE_SECOND",
+				active: "false",
+				discarded: "false",
+			},
+			{ id: "PAGE_SECOND", type: "page", title: "Second", url: "about:blank", active: "false", discarded: "false" },
+		];
+		const first = makeTarget("PAGE_FIRST", makePage([() => {}], relayEntries[0]!.url).page);
+		const blank = makePage([() => {}], "about:blank").page;
+		const second = makeTarget("PAGE_SECOND", blank);
+
+		expect(
+			await pickElectronTarget(makeBrowser([first.target, second.target]), {
+				relayJson,
+				matcher: "PAGE_SECOND",
+			}),
+		).toBe(blank);
+		expect(first.pageSpy).not.toHaveBeenCalled();
+	});
+
+	it("does not adopt another relay tab when an exact id names a discarded tab", async () => {
+		relayEntries = [
+			{
+				id: "PAGE_FIRST",
+				type: "page",
+				title: "First",
+				url: "https://example.com/PAGE_DISCARDED",
+				active: "false",
+				discarded: "false",
+			},
+			{
+				id: "PAGE_DISCARDED",
+				type: "page",
+				title: "Second",
+				url: "about:blank",
+				active: "false",
+				discarded: "true",
+			},
+		];
+		const browser = makeBrowser([
+			makeTarget("PAGE_FIRST", makePage([() => {}]).page).target,
+			makeTarget("PAGE_DISCARDED", makePage([() => {}]).page).target,
+		]);
+
+		await expect(pickElectronTarget(browser, { relayJson, matcher: "PAGE_DISCARDED" })).rejects.toThrow(
+			"was discarded by Chrome",
+		);
+	});
+
 	it("waits for a just-opened tab to reach /json before failing the matcher", async () => {
 		const opened = {
 			id: "PAGE_NEW",
@@ -877,14 +971,14 @@ describe("pickElectronTarget relay path", () => {
 		expect(served).toBe(2);
 	});
 
-	it("names the missing tab and what to pass when no tab ever matches", async () => {
-		const error = await rejectionOf(pickElectronTarget(makeBrowser([]), { relayJson, matcher: "omp-probe=none" }));
+	it("lists relay page ids with their URLs when a target id is missing", async () => {
+		const error = await rejectionOf(pickElectronTarget(makeBrowser([]), { relayJson, matcher: "PAGE_MISSING" }));
 
 		expect(error).toBeInstanceOf(Error);
 		const message = (error as Error).message;
-		expect(message).toContain('No page target matched "omp-probe=none" after waiting 2s for a newly opened tab');
-		expect(message).toContain("omit it to use the active tab");
-		expect(message).toContain("- Docs  https://docs.example.com");
+		expect(message).toContain('No page target matched "PAGE_MISSING"');
+		expect(message).toContain("PAGE10  Docs  https://docs.example.com");
+		expect(message).toContain("PAGE11  Whole Foods Market Shopping Cart  https://www.amazon.com/cart/localmarket");
 	});
 
 	it("waits for Puppeteer to see a tab that /json already lists", async () => {

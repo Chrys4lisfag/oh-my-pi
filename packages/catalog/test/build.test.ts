@@ -66,6 +66,41 @@ function openrouterSpec(overrides: Partial<ModelSpec<"openrouter">> = {}): Model
 }
 
 describe("buildModel", () => {
+	describe("Kimi K3.1 Pro metadata fallbacks", () => {
+		it.each(["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "moonshotai/kimi-k3.1-pro"])(
+			"fills missing limits and reasoning for %s",
+			id => {
+				const model = buildModel(completionsSpec({ id, contextWindow: null, maxTokens: null }));
+				expect(model.contextWindow).toBe(1_048_576);
+				expect(model.maxTokens).toBe(1_048_576);
+				expect(model.reasoning).toBe(true);
+				expect(model.thinking).toMatchObject({
+					mode: "effort",
+					efforts: [Effort.Low, Effort.High, Effort.Max],
+					defaultLevel: Effort.Max,
+					requiresEffort: true,
+				});
+				expect(model.compat.supportsReasoningEffort).toBe(true);
+				expect(model.compat.omitReasoningEffort).toBe(false);
+			},
+		);
+
+		it("keeps smaller host limits", () => {
+			const model = buildModel(completionsSpec({ id: "kimi-k3.1-pro", contextWindow: 262_144, maxTokens: 32_768 }));
+			expect(model.contextWindow).toBe(262_144);
+			expect(model.maxTokens).toBe(32_768);
+		});
+
+		it.each(["kimi-k3", "kimi-k3.1-pro-256k", "kimi-k3.1-pro-private", "unknown-model"])(
+			"does not assign full-window limits to %s",
+			id => {
+				const model = buildModel(completionsSpec({ id, contextWindow: null, maxTokens: null }));
+				expect(model.contextWindow).toBeNull();
+				expect(model.maxTokens).toBeNull();
+			},
+		);
+	});
+
 	describe("discovery backend policy", () => {
 		it("routes built-in and aliased llama discovery through the same persisted Qwen policy", () => {
 			const raw = responsesSpec({
@@ -1858,7 +1893,7 @@ describe("model cache materialized round trip", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	});
-	it("retries an empty discovery result after the short interval and caches recovery", async () => {
+	it("recovers an empty dynamic-only catalog immediately and caches the recovered models", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-empty-discovery-"));
 		const dbPath = path.join(tempDir, "models.db");
 		const recoveredModel = completionsSpec({ id: "recovered-model", provider: "empty-discovery-test" });
@@ -1893,13 +1928,6 @@ describe("model cache materialized round trip", () => {
 			expect(row?.authoritative).toBe(0);
 
 			discoveredModels = [recoveredModel];
-			currentTime += 5 * 60 * 1_000 - 1;
-			const beforeRetry = await resolveProviderModels(options, "online-if-uncached");
-			expect(beforeRetry.models).toEqual([]);
-			expect(beforeRetry.fetched).toBe(false);
-			expect(fetches).toBe(1);
-
-			currentTime++;
 			const recovered = await resolveProviderModels(options, "online-if-uncached");
 			expect(recovered.models.map(model => model.id)).toEqual([recoveredModel.id]);
 			expect(recovered.stale).toBe(false);
@@ -1917,7 +1945,7 @@ describe("model cache materialized round trip", () => {
 		}
 	});
 
-	it("refreshes an existing empty cache row when discovery fails to preserve retry backoff", async () => {
+	it("retries after an empty catalog refresh fails instead of hiding all models behind backoff", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-empty-failure-backoff-"));
 		const dbPath = path.join(tempDir, "models.db");
 		const recoveredModel = completionsSpec({ id: "recovered-model", provider: "empty-failure-backoff-test" });
@@ -1946,16 +1974,11 @@ describe("model cache materialized round trip", () => {
 			expect(failedRefresh.models).toEqual([]);
 			expect(fetches).toBe(2);
 
-			// The failed refresh advances the existing empty row's timestamp, so
-			// another launch waits for the normal backoff instead of retrying now.
+			// With no static models, an empty cache cannot serve a selectable model.
 			discoveredModels = [recoveredModel];
-			const backedOff = await resolveProviderModels(options, "online-if-uncached");
-			expect(backedOff.models).toEqual([]);
-			expect(fetches).toBe(2);
-
-			currentTime += 5 * 60 * 1_000;
 			const recovered = await resolveProviderModels(options, "online-if-uncached");
 			expect(recovered.models.map(model => model.id)).toEqual([recoveredModel.id]);
+			expect(recovered.fetched).toBe(true);
 			expect(fetches).toBe(3);
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });

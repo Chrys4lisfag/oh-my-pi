@@ -1,8 +1,22 @@
 # Live fork delta manifest
 
-This manifest classifies fork content through `5546fc43d7`, reconciled against
-upstream parent `596f2da710` (v18.1.8). Refresh it after every upstream merge;
-never assume commit count alone proves behavior survived.
+Latest integration: fork base `cb5f540a4d`, upstream `0b5c27ab24` (v18.12.6),
+258 incoming commits. Older sections retain historical checkpoints; current code
+and behavioral verification take precedence over their patch shapes.
+
+### Merge-sensitive seams (v18.12.6)
+
+- Preserve `inferenceBaseUrl` while adopting advertised reasoning ladders in custom discovery.
+- Keep startup fallback's original selector durable; record deferred-pattern roles only
+  without a competing startup restoration state.
+- Named subagent roles never inherit the default chain. Empty role/model chains stay
+  authoritative even when a named role shares the default model.
+- Header streaming uses upstream's manual remaining-byte cap plus the fork's
+  delimiter-free exhausted-record guard.
+- Browser target close now confirms target destruction within the caller's budget;
+  preserve global persistent disconnect semantics and adapt CDP test fixtures.
+- Retain visible global browser policy and provider-qualified fallback error history.
+
 
 ### Contracts upstream has absorbed (do not reapply)
 
