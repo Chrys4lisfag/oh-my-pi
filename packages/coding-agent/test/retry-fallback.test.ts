@@ -6,6 +6,7 @@ import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	type RetryFallbackResolutionContext,
+	parseRetryFallbackSelector,
 	resolveRetryFallbackChainKey,
 	validateRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
@@ -156,12 +157,32 @@ describe("retry fallback selector resolution", () => {
 		expect(candidates[1]?.thinkingLevel).toBeUndefined();
 	});
 
+	it("keeps the auto sentinel on parsed selectors instead of collapsing it to no suffix", () => {
+		const context = createContext({ default: ["openai/gpt-4o-mini:auto", "google/gemini-3.5-flash"] });
+		expect(parseRetryFallbackSelector("openai/gpt-4o-mini:auto", context.modelLookup)?.thinkingLevel).toBe("auto");
+		expect(parseRetryFallbackSelector("openai/gpt-4o-mini", context.modelLookup)?.thinkingLevel).toBeUndefined();
+		expect(parseRetryFallbackSelector("openai/gpt-4o-mini:low", context.modelLookup)?.thinkingLevel).toBe(
+			ThinkingLevel.Low,
+		);
+		const candidates = findRetryFallbackCandidates(context, "default", "xai-oauth/grok-4.7:high");
+		expect(candidates.map(candidate => candidate.thinkingLevel)).toEqual(["auto", undefined]);
+	});
+
+	it("matches an auto-keyed primary at any effort without demoting it behind a fixed effort", () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
+		const auto = "anthropic/claude-sonnet-4-5:auto";
+		const low = "anthropic/claude-sonnet-4-5:low";
+		const context = createContext({
+			[auto]: ["openai/gpt-4o-mini"],
+			[low]: ["google/gemini-3.5-flash"],
+		});
+		expect(resolveRetryFallbackChainKey(context, auto, model)).toBe(auto);
+		expect(resolveRetryFallbackChainKey(context, low, model)).toBe(low);
+		expect(resolveRetryFallbackChainKey(context, "anthropic/claude-sonnet-4-5:high", model)).toBe(auto);
+	});
+
 	it("never inherits the default chain onto other roles", () => {
-		// Chains are strict: a role gets a chain only when configured by name.
-		// Inheritance meant any model that happened to be a role's primary
-		// silently gained the `default` chain's target — an unconfigured
-		// `antigravity-native/gemini-3.8-flash` was answered with the default
-		// chain's `azure1-bitfrost/openai/gpt-6-astra`.
 		const defaultChain = ["openai/gpt-4o-mini"];
 		const expanded = expandDefaultRetryFallbackChains(
 			{ default: defaultChain, slow: ["google/gemini-3.5-flash"], judge: [] },

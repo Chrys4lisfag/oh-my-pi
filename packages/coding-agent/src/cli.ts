@@ -31,6 +31,7 @@ import { declareWorkerHostEntry, installWorkerInbox, isWorkerHostSelector } from
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import {
 	BLOB_BROKER_WORKER_ARG,
+	BROWSER_COOKIE_FLUSH_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	DAEMON_BROKER_WORKER_ARG,
 	IDA_HOST_WORKER_ARG,
@@ -43,6 +44,7 @@ import {
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
+import type * as CookieFlush from "./tools/browser/cookie-flush";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
@@ -52,9 +54,13 @@ if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.exit(1);
 }
 
-try {
-	process.title = APP_NAME;
-} catch {}
+// On Windows `process.title` is the shared console title, not a process name
+// (see `setProcessName`): every omp child would retitle the pane's tab.
+if (process.platform !== "win32") {
+	try {
+		process.title = APP_NAME;
+	} catch {}
+}
 
 // `Bun.build`-API compiled Windows executables report `import.meta.main ===
 // false`: the standalone loader keys the entry module with native backslashes
@@ -84,6 +90,7 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 	"--no-extensions": true,
 	"--no-skills": true,
 	"--no-rules": true,
+	"--no-context-files": true,
 	"--no-tools": true,
 	"--no-lsp": true,
 	"--no-title": true,
@@ -293,6 +300,14 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./subprocess/parent-watchdog-worker");
+		return true;
+	}
+	if (arg === BROWSER_COOKIE_FLUSH_WORKER_ARG) {
+		// Keep the browser runtime out of ordinary CLI startup, as with getWorkerParentPort.
+		const { runCookieFlushWorker }: typeof CookieFlush = require("./tools/browser/cookie-flush");
+		const endpoint = process.env.OMP_BROWSER_COOKIE_FLUSH_ENDPOINT;
+		if (!endpoint) throw new Error("Browser cookie flush worker requires its browser endpoint");
+		await runCookieFlushWorker(endpoint);
 		return true;
 	}
 	if (arg === DAEMON_BROKER_WORKER_ARG) {

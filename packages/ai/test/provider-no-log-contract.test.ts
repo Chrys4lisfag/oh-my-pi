@@ -138,7 +138,7 @@ describe("provider no-log request-body contract", () => {
 		await guardedFetch(request);
 		expect(baseFetch).toHaveBeenCalledTimes(4);
 		expect(request.bodyUsed).toBe(false);
-		expect(new Uint8Array(await request.clone().arrayBuffer())).toEqual(body);
+		expect(new Uint8Array(await request.clone().arrayBuffer())).toEqual(new Uint8Array(body));
 	});
 
 	it.each(["gzip", "zstd"])("blocks %s bodies whose decoded JSON weakens no-log", async encoding => {
@@ -168,9 +168,9 @@ describe("provider no-log request-body contract", () => {
 		await guardedFetch(request, { body: '{"no-log":true}', headers: {} });
 		expect(baseFetch).toHaveBeenCalledTimes(1);
 		expect(request.bodyUsed).toBe(false);
-		await expect(
-			guardedFetch(request, { body: Bun.gzipSync('{"no-log":false}') }),
-		).rejects.toThrow('required body field "no-log": true');
+		await expect(guardedFetch(request, { body: Bun.gzipSync('{"no-log":false}') })).rejects.toThrow(
+			'required body field "no-log": true',
+		);
 		expect(baseFetch).toHaveBeenCalledTimes(1);
 	});
 

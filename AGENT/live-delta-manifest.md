@@ -1,8 +1,20 @@
 # Live fork delta manifest
 
-Latest integration: fork base `cb5f540a4d`, upstream `0b5c27ab24` (v18.12.6),
-258 incoming commits. Older sections retain historical checkpoints; current code
-and behavioral verification take precedence over their patch shapes.
+Latest integration: fork base `48bee84752`, upstream `62f4f7cccf` (v18.14.2),
+2,010 incoming commits. Older sections retain historical checkpoints; current
+code and behavioral verification take precedence over their patch shapes.
+
+### Merge-sensitive seams (v18.14.2)
+
+- Keep upstream shared OAuth usage policy and paid-overage rotation alongside
+  explicit priority, disabled routing, account identity and reclaim semantics.
+- Preserve no-log checks after request hooks alongside replay metadata stripping.
+- Discovery cache namespaces advance with upstream reasoning aliases while
+  retaining custom endpoint/auth/TLS identity and missing-only Kimi limits.
+- Restore the explicit external-editor history handoff after merging TUI changes;
+  apply it to upstream's new `/local` and Alt+G file-editor path too.
+- Mandatory runtime/build floor is Bun 1.4.4. Generate export-viewer metadata
+  with that toolchain; its bytes differ from the former Bun 1.3 build.
 
 ### Merge-sensitive seams (v18.12.6)
 
@@ -16,6 +28,11 @@ and behavioral verification take precedence over their patch shapes.
 - Browser target close now confirms target destruction within the caller's budget;
   preserve global persistent disconnect semantics and adapt CDP test fixtures.
 - Retain visible global browser policy and provider-qualified fallback error history.
+- Kimi K3.1 Pro/Highspeed metadata-poor discovery uses missing-only 1048576-token
+  context/output fallbacks and `reasoning-effort-capable` to materialize mandatory
+  low/high/max thinking. Keep explicit smaller host limits; never widen older K3
+  or K3-256K through this rule. Current and legacy cache namespaces advance
+  together (currently context-v6 / bare-context-v7), preventing stale metadata.
 
 
 ### Contracts upstream has absorbed (do not reapply)

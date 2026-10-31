@@ -192,6 +192,17 @@ confirms target destruction. Never reap legacy global headed targets as orphans.
 Verify global policy, persistence, orphan-registry and lease suites plus a disposable
 headed-browser restart smoke; never use personal/global authentication profiles in tests.
 
+### External editor terminal handoff
+
+Keep paired `stop({ preserveHistory: true })` / `start({ preserveHistory: true })`
+for prompt, hook, todo, plan and annotation editors. Stop clears only mutable
+chrome and parks its anchor; resume preserves retired history through delayed
+host resizes through the first completed resize after real user input. Never
+clear protection on a typing-only paint: host restoration can arrive afterward.
+Do not replace this with a global `preserve` setting or full-ledger Ctrl+G redraw.
+Verify `history-frame-plan` and native backend handoff tests plus real ConPTY
+output capture; assert all committed rows survive and normal later resizes work.
+
 ### `packages/coding-agent/src/session/session-maintenance.ts`
 
 Take upstream's full ordered maintenance dispatcher, including retries,
@@ -322,6 +333,15 @@ Never reorder those arms ahead of the `NativeCompactionError` branch.
 Both sides' tests are additive: keep every `it` block and merge the import lists.
 A pick-a-side resolution here silently deletes contract coverage.
 
+### Catalog capability promotion and Kimi K3.1 Pro
+
+Keep `reasoning-effort-capable` and its `applyCapabilityCorrections` consumer;
+metadata-poor gateway rows otherwise lose their effort controls. Kimi K3.1 Pro
+and Highspeed use narrowly scoped missing-only `context-window-fallback` and
+`max-tokens-fallback`, consumed before generic discovery defaults. Preserve
+explicit smaller host limits and do not broaden the rule to all K3 models.
+Current and legacy discovery cache namespaces must advance together.
+
 ### Generated-file delete/modify conflicts
 
 Accept upstream deletion when the source subsystem is gone. Regenerate from live
@@ -334,6 +354,9 @@ git grep -n "appendGeminiToolCallNudge"
 git grep -n "buildNamedToolChoice" packages/coding-agent/src/utils/tool-choice.ts
 git grep -n "venice" packages/catalog/src/hosts.ts packages/catalog/src/compat/openai.ts
 git grep -n "supportsFunctionCalling" packages/catalog/src/provider-models/openai-compat.ts
+git grep -n "reasoning-effort-capable" packages/catalog/src/compat/rules/classes
+git grep -n "reasoningEffortCapable\|contextWindowFallback" packages/catalog/src/build.ts packages/catalog/src/compat/axes.ts
+git grep -n "kimi-k3.1-pro" packages/catalog/src/compat/rules/classes/kimi.kdl
 git grep -n "CODEX_CONTENT_FLAG_MESSAGE"
 git grep -n "annotateAssistantErrorWithAccount"
 git grep -n "k12: true" packages/ai/src/auth-storage.ts
@@ -437,6 +460,8 @@ expand a file argument into a large test bucket.
 (cd packages/catalog && bun test \
   test/venice-qwen-thinking.test.ts \
   test/venice-tool-support.test.ts \
+  test/context-window.test.ts \
+  test/build.test.ts \
   test/zero-model-cache.test.ts)
 
 (cd packages/ai && bun test \

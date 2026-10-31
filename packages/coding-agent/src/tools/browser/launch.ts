@@ -41,6 +41,7 @@ import stealthCodecsScript from "../puppeteer/12_stealth_codecs.txt" with { type
 import stealthWorkerScript from "../puppeteer/13_stealth_worker.txt" with { type: "text" };
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { withDownload } from "../../downloads/activity";
+import { probeCdpResponse } from "./attach";
 
 export const DEFAULT_VIEWPORT = { width: 1365, height: 768, deviceScaleFactor: 1.25 };
 
@@ -227,10 +228,35 @@ export async function connectPuppeteer(puppeteer: typeof Puppeteer, options: Con
 	} catch (error) {
 		// The WebSocket transports can reject with ErrorEvent rather than Error.
 		// Its message includes the actual debugger endpoint and handshake failure.
-		if (!(error instanceof Error) && isRecord(error) && typeof error.message === "string") {
-			throw new Error(error.message, { cause: error });
+		const failure =
+			!(error instanceof Error) && isRecord(error) && typeof error.message === "string"
+				? new Error(error.message, { cause: error })
+				: toError(error);
+		// Bun's `ws` shim (1.4.4+) rejects a refused upgrade with only "Unexpected server response: <status>";
+		// name the debugger endpoint the way Bun's native WebSocket error does.
+		if (failure.message.startsWith("Unexpected server response: ")) {
+			const endpoint =
+				options.browserWSEndpoint ??
+				(options.browserURL && (await debuggerEndpointOf(options.browserURL))) ??
+				options.browserURL;
+			if (endpoint)
+				throw new Error(`WebSocket connection to '${endpoint}' failed: ${failure.message}`, { cause: failure });
 		}
-		throw toError(error);
+		throw failure;
+	}
+}
+
+/** The `webSocketDebuggerUrl` a CDP HTTP endpoint advertises, or undefined when it does not answer with one. */
+async function debuggerEndpointOf(browserURL: string): Promise<string | undefined> {
+	const response = await probeCdpResponse(`${browserURL.replace(/\/+$/, "")}/json/version`, { timeoutMs: 1500 });
+	if (response?.status !== 200) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(response.body);
+		return isRecord(parsed) && typeof parsed.webSocketDebuggerUrl === "string"
+			? parsed.webSocketDebuggerUrl
+			: undefined;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -734,11 +760,11 @@ export interface SharedBrowserLaunchSpec {
 
 /**
  * Resolve the executable and complete argv for a shared Chromium the daemon
- * broker spawns directly (no puppeteer inside the broker). Mirrors
- * `launchHeadlessBrowser` flag assembly — puppeteer's default args minus the
- * stealth-suppressed set — suppresses the startup window only in headless mode, and
- * exposes CDP on an ephemeral port. Returns null when no executable resolves;
- * callers surface the failure rather than substituting a temporary profile.
+ * broker spawns directly (no puppeteer inside the broker). Headed persistent
+ * profiles use ordinary browser defaults: automation mode suppresses password
+ * save/update prompts, and Puppeteer's password-store/mock-keychain switches
+ * bypass the native OS credential store. Headless launches retain their existing
+ * automation defaults. Both expose CDP on an ephemeral port.
  */
 export async function resolveSharedBrowserLaunchSpec(opts: {
 	headless: boolean;
@@ -746,10 +772,38 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 	restoreSession?: boolean;
 	viewport?: { width: number; height: number };
 }): Promise<SharedBrowserLaunchSpec | null> {
-	const executablePath = await ensureChromiumExecutable();
-	if (!executablePath) return null;
-	const puppeteer = await loadPuppeteer();
+	const executablePath = opts.headless
+		? await ensureChromiumExecutable()
+		: (process.env.PUPPETEER_EXECUTABLE_PATH ?? (await resolveSystemChromium()));
+	if (!executablePath) {
+		if (opts.headless) return null;
+		throw new ToolError(
+			"Native headed browsing requires an installed browser. Install Chrome, Edge, or Chromium, " +
+				"or set PUPPETEER_EXECUTABLE_PATH to an installed browser executable.",
+		);
+	}
 	const vp = opts.viewport ?? DEFAULT_VIEWPORT;
+	if (!opts.headless) {
+		// Do not obtain headed argv from Puppeteer: its defaults are intended for
+		// disposable automation profiles, not a native encrypted password manager.
+		const args = buildHeadlessLaunchArgs(vp).filter(
+			arg => arg !== "--no-sandbox" && arg !== "--disable-setuid-sandbox" && arg !== "--hide-scrollbars",
+		);
+		return {
+			executablePath,
+			args: [
+				...args,
+				"--no-first-run",
+				"--no-default-browser-check",
+				// Avoid a Windows launcher re-exec that exits the broker-owned PID.
+				...(process.platform === "win32" ? ["--do-not-de-elevate"] : []),
+				`--user-data-dir=${opts.userDataDir}`,
+				...(opts.restoreSession ? ["--restore-last-session"] : ["about:blank"]),
+				"--remote-debugging-port=0",
+			],
+		};
+	}
+	const puppeteer = await loadPuppeteer();
 	const ignored = new Set(stealthIgnoreDefaultArgs(executablePath));
 	const defaults = await puppeteer.defaultArgs({
 		headless: opts.headless,

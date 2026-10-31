@@ -417,7 +417,7 @@ export class TodoCommandController {
 		const initialMarkdown =
 			current.length > 0 ? phasesToMarkdown(current) : "# Todos\n- [ ] (replace this with your tasks)\n";
 
-		this.ctx.ui.stop();
+		this.ctx.ui.stop({ preserveHistory: true });
 		try {
 			const result = await openInEditor(editorCmd, initialMarkdown, { extension: ".todo.md" });
 			if (result === null) {
@@ -437,7 +437,7 @@ export class TodoCommandController {
 				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		} finally {
-			this.ctx.ui.start();
+			this.ctx.ui.start({ preserveHistory: true });
 			this.ctx.ui.requestRender();
 		}
 	}

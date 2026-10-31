@@ -21,6 +21,7 @@ import * as orphanRegistry from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-
 import * as shared from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
 import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import * as probe from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { getTabsMapForTest, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -575,5 +576,31 @@ describe("browser open — concurrent different-name acquisitions each own a lea
 		expect(managed.closed).toEqual([workerA.targetId]);
 		expect(managed.pages).toEqual(new Set([workerB.targetId]));
 		expect(managed.activated).toEqual([workerB.targetId]);
+	});
+});
+
+describe("browser open — external relay opens cannot bypass the managed profile", () => {
+	it.each([undefined, false, true])("rejects before probing or acquisition with globalState=%s", async globalState => {
+		const notice = spyOn(probe, "relayExtensionNotice").mockResolvedValue(null);
+		const acquire = spyOn(registry, "acquireBrowser").mockImplementation(async () => {
+			throw new Error("Rejected relay open must not acquire a browser");
+		});
+		const failure = await rejectionOf(
+			createBrowserHost()({
+				action: "open",
+				name: "rejected-relay",
+				app: { relay: true },
+				headed: false,
+				...(globalState === undefined ? {} : { globalState }),
+				persist: false,
+			}),
+		);
+		expect(failure).toBeInstanceOf(ToolError);
+		expect(failure).toMatchObject({
+			message: expect.stringContaining("app options other than relay:false or tern:false are incompatible"),
+		});
+		expect(notice).not.toHaveBeenCalled();
+		expect(acquire).not.toHaveBeenCalled();
+		expect(getTabsMapForTest().has("rejected-relay")).toBe(false);
 	});
 });

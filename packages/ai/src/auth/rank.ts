@@ -113,9 +113,9 @@ function compareUsageRankedCandidatePriority(
 	const leftHot = left.primaryUsed >= PRIMARY_WINDOW_HOT_FRACTION;
 	const rightHot = right.primaryUsed >= PRIMARY_WINDOW_HOT_FRACTION;
 	if (leftHot !== rightHot) return leftHot ? 1 : -1;
-	// Usage-backed candidates outrank unmeasured ones: required-drain
-	// scores are only comparable between measured windows, and the
-	// clockless headroom fallback (0..1) must not let an account whose
+	// Within a priority, usage-backed candidates outrank unmeasured ones:
+	// required-drain scores are only comparable between measured windows, and
+	// the clockless headroom fallback (0..1) must not let an account whose
 	// usage fetch failed shadow a measured sibling.
 	const leftMeasured = left.usageMeasured;
 	const rightMeasured = right.usageMeasured;

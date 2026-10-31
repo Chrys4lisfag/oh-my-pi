@@ -15,6 +15,7 @@ import * as daemonClient from "@oh-my-pi/pi-coding-agent/launch/client";
 import { canonicalProjectDir, daemonRuntimeDir } from "@oh-my-pi/pi-coding-agent/launch/paths";
 import type { DaemonOperation, DaemonRpcResult } from "@oh-my-pi/pi-coding-agent/launch/protocol";
 import * as browserAttach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { COOKIE_FLUSH_READY } from "@oh-my-pi/pi-coding-agent/tools/browser/cookie-flush";
 import * as browserLaunch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { removeUserDataDir, seedOwnedProfilePreferences } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { type BrowserHandle, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
@@ -55,13 +56,18 @@ function fakeSharedBroker(
 	client: DaemonBrokerClient;
 	starts: number;
 	specs: DaemonSpec[];
+	cookieSpecs: DaemonSpec[];
 	launchOptions: Parameters<typeof browserLaunch.resolveSharedBrowserLaunchSpec>[0][];
 	restore(): void;
 } {
-	let daemon: DaemonSnapshot | undefined;
+	const daemons = new Map<string, DaemonSnapshot>();
 	const spies: Array<{ mockRestore(): void }> = [];
-	const launch = async (name: string, persist = daemon?.persist ?? false): Promise<DaemonSnapshot> => {
-		broker.starts++;
+	const launch = async (
+		name: string,
+		persist = daemons.get(name)?.persist ?? false,
+		cookieEndpoint?: string,
+	): Promise<DaemonSnapshot> => {
+		if (cookieEndpoint === undefined) broker.starts++;
 		const now = Date.now();
 		const launched: DaemonSnapshot = {
 			name,
@@ -70,14 +76,17 @@ function fakeSharedBroker(
 			createdAt: now,
 			startedAt: now,
 			readyAt: now,
-			readyMatch: `DevTools listening on ${wsEndpoint}`,
+			readyMatch:
+				cookieEndpoint === undefined
+					? `DevTools listening on ${wsEndpoint}`
+					: `${COOKIE_FLUSH_READY} ${cookieEndpoint}`,
 			restartCount: 0,
 			outputBytes: 0,
 			persist,
 			detached: false,
 		};
-		daemon = launched;
-		await hooks.onStart?.();
+		daemons.set(name, launched);
+		if (cookieEndpoint === undefined) await hooks.onStart?.();
 		return launched;
 	};
 	const unknown = (name: string) => new DaemonBrokerRejectedError(`Unknown daemon ${name}`);
@@ -88,38 +97,49 @@ function fakeSharedBroker(
 		async request(operation: DaemonOperation): Promise<DaemonRpcResult> {
 			switch (operation.op) {
 				case "describe": {
-					const snapshot = daemon;
-					await hooks.onDescribe?.();
+					const snapshot = daemons.get(operation.name);
+					if (!operation.name.endsWith(".cookies")) await hooks.onDescribe?.();
 					if (!snapshot) throw unknown(operation.name);
 					return { op: "describe", daemon: snapshot } as DaemonRpcResult;
 				}
 				case "list":
-					return { op: "list", daemons: daemon ? [daemon] : [] };
-				case "start":
+					return { op: "list", daemons: [...daemons.values()] };
+				case "start": {
+					const daemon = daemons.get(operation.spec.name);
 					if (daemon && (!operation.replace || (daemon.state !== "exited" && daemon.state !== "failed"))) {
 						throw new DaemonBrokerRejectedError(`Daemon ${operation.spec.name} is already ${daemon.state}`);
 					}
-					broker.specs.push(operation.spec);
+					const cookieEndpoint = operation.spec.env?.OMP_BROWSER_COOKIE_FLUSH_ENDPOINT;
+					(cookieEndpoint === undefined ? broker.specs : broker.cookieSpecs).push(operation.spec);
 					return {
 						op: "start",
-						daemon: await launch(operation.spec.name, operation.spec.persist),
+						daemon: await launch(operation.spec.name, operation.spec.persist, cookieEndpoint),
 						readyTimedOut: false,
 					};
+				}
 				case "stop": {
+					const daemon = daemons.get(operation.name);
 					if (!daemon) throw unknown(operation.name);
-					daemon = { ...daemon, state: (await hooks.onStop?.()) ?? "exited" };
-					return { op: "stop", daemon };
+					const stopped = {
+						...daemon,
+						state: (operation.name.endsWith(".cookies") ? undefined : await hooks.onStop?.()) ?? "exited",
+					} satisfies DaemonSnapshot;
+					daemons.set(operation.name, stopped);
+					return { op: "stop", daemon: stopped };
 				}
 				case "restart":
-					if (!daemon) throw unknown(operation.name);
+					if (!daemons.has(operation.name)) throw unknown(operation.name);
 					return { op: "restart", daemon: await launch(operation.name) };
-				case "mode":
+				case "mode": {
+					const daemon = daemons.get(operation.name);
 					if (!daemon) throw unknown(operation.name);
 					if (daemon.state === "exited" || daemon.state === "failed" || daemon.state === "stopping") {
 						throw new Error(`Daemon ${operation.name} is ${daemon.state}`);
 					}
-					daemon = { ...daemon, persist: operation.mode === "persist" };
-					return { op: "mode", daemon };
+					const changed = { ...daemon, persist: operation.mode === "persist" };
+					daemons.set(operation.name, changed);
+					return { op: "mode", daemon: changed };
+				}
 				default:
 					throw new Error(`Unexpected broker op ${operation.op}`);
 			}
@@ -129,6 +149,7 @@ function fakeSharedBroker(
 		client,
 		starts: 0,
 		specs: [] as DaemonSpec[],
+		cookieSpecs: [] as DaemonSpec[],
 		launchOptions: [] as Parameters<typeof browserLaunch.resolveSharedBrowserLaunchSpec>[0][],
 		restore() {
 			for (const spy of spies) spy.mockRestore();
@@ -380,6 +401,17 @@ describe("shared Chromium session-restore state", () => {
 				});
 				expect(endpoint?.runtimeDir).toBe(globalDir);
 				expect(broker.specs[0]).toMatchObject({ persist: true, windowsHide: headless });
+				expect(broker.cookieSpecs).toHaveLength(1);
+				expect(broker.cookieSpecs[0]).toMatchObject({
+					name: `${name}.cookies`,
+					persist: true,
+					windowsHide: true,
+					env: { OMP_BROWSER_COOKIE_FLUSH_ENDPOINT: wsEndpoint },
+				});
+				const companion = await broker.client.request({ op: "describe", name: `${name}.cookies` });
+				expect(companion.op === "describe" && companion.daemon.readyMatch).toBe(
+					`${COOKIE_FLUSH_READY} ${wsEndpoint}`,
+				);
 				expect(sessionsAtLaunch).toEqual([[path.basename(sessionFile)]]);
 				expect(await Bun.file(prefsFile).json()).toMatchObject({
 					intl: { accept_languages: "en-US" },
@@ -393,6 +425,7 @@ describe("shared Chromium session-restore state", () => {
 				const adopted = await broker.client.request({ op: "describe", name });
 				expect(adopted.op === "describe" && adopted.daemon.persist).toBe(true);
 				expect(broker.starts).toBe(1);
+				expect(broker.cookieSpecs).toHaveLength(1);
 				expect(await Bun.file(prefsFile).text()).toBe(livePrefs);
 
 				broker.specs[0]!.args = ["about:blank"];
@@ -411,6 +444,10 @@ describe("shared Chromium session-restore state", () => {
 				expect(sessionsAtLaunch).toEqual([[path.basename(sessionFile)], [path.basename(sessionFile)]]);
 				expect(await Bun.file(sessionFile).text()).toBe("retained session fixture");
 				expect(await Bun.file(prefsFile).json()).toMatchObject({ live: true, session: { restore_on_startup: 1 } });
+				await broker.client.request({ op: "stop", name: `${name}.cookies` });
+				await ensureSharedBrowser({ projectDir: root, headless, globalState: true });
+				expect(broker.starts).toBe(2);
+				expect(broker.cookieSpecs).toHaveLength(2);
 			} finally {
 				broker.restore();
 				globalScope.mockRestore();

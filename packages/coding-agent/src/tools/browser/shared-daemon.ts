@@ -18,6 +18,8 @@ import { type DaemonBrokerClient, daemonClientForGlobal, daemonClientForProject 
 import { describeDaemon, describeQuietly, stopQuietly, waitReady } from "../../launch/ensure";
 import { canonicalProjectDir, daemonRuntimeDir } from "../../launch/paths";
 import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import { BROWSER_COOKIE_FLUSH_WORKER_ARG } from "../../cli/worker-selectors";
+import { resolveWorkerSpawnCmd } from "../../subprocess/worker-client";
 import { throwIfAborted } from "../tool-errors";
 import { probeCdpStatus } from "./attach";
 import {
@@ -27,6 +29,7 @@ import {
 	seedOwnedProfilePreferences,
 } from "./launch";
 import type { SharedTargetScope } from "./orphan-registry";
+import { COOKIE_FLUSH_READY } from "./cookie-flush";
 
 /** Chrome prints this on stderr once the CDP listener is up; the broker's ready probe captures the line. */
 const READY_LOG_PATTERN = String.raw`DevTools listening on ws://\S+`;
@@ -149,7 +152,10 @@ export async function ensureSharedBrowser(opts: {
 				claim !== null,
 				opts.signal,
 			);
-			if (endpoint) return endpoint;
+			if (endpoint) {
+				if (opts.globalState) await ensureCookieFlushDaemon(client, name, endpoint.wsEndpoint, opts.signal);
+				return endpoint;
+			}
 		} finally {
 			claim?.release();
 		}
@@ -226,6 +232,9 @@ export async function restartSharedBrowser(
 				signal,
 			);
 			if (restarted.op !== "start") throw new Error(`Unexpected broker response ${restarted.op}`);
+			const endpoint = wsEndpointOf(restarted.daemon);
+			if (!endpoint || restarted.readyTimedOut) throw new Error(`${name} did not become ready after restart`);
+			await ensureCookieFlushDaemon(client, name, endpoint, signal);
 			return restarted.daemon;
 		}
 		await discardOwnedProfileSessions(userDataDir);
@@ -326,6 +335,50 @@ async function persistGlobalBrowser(
 		throw new Error(`Could not preserve the global browser daemon ${name}`);
 	}
 	return result.daemon;
+}
+
+/** Keep native encrypted cookie commits running even without any agent clients. */
+async function ensureCookieFlushDaemon(
+	client: DaemonBrokerClient,
+	browserName: string,
+	wsEndpoint: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const name = `${browserName}.cookies`;
+	const existing = await describeQuietly(client, name, "Cookie flush", signal);
+	if (existing && existing.state !== "exited" && existing.state !== "failed") {
+		const ready = existing.readyAt === undefined ? await waitReady(client, name, "Cookie flush", signal) : existing;
+		if (ready?.readyMatch === `${COOKIE_FLUSH_READY} ${wsEndpoint}`) return;
+		await stopQuietly(client, name, "Cookie flush", signal);
+	}
+	const spawn = resolveWorkerSpawnCmd(BROWSER_COOKIE_FLUSH_WORKER_ARG);
+	const started = await client.request(
+		{
+			op: "start",
+			replace: true,
+			spec: {
+				name,
+				application: spawn.cmd[0]!,
+				args: spawn.cmd.slice(1),
+				env: { OMP_BROWSER_COOKIE_FLUSH_ENDPOINT: wsEndpoint },
+				cwd: spawn.cwd ?? client.projectDir,
+				pty: false,
+				windowsHide: true,
+				ready: { log: `${COOKIE_FLUSH_READY} ws://\\S+`, timeoutMs: READY_TIMEOUT_MS },
+				restart: "no",
+				persist: true,
+				detached: false,
+			},
+		},
+		signal,
+	);
+	if (
+		started.op !== "start" ||
+		started.readyTimedOut ||
+		started.daemon.readyMatch !== `${COOKIE_FLUSH_READY} ${wsEndpoint}`
+	) {
+		throw new Error(`Native cookie persistence companion for ${browserName} did not become ready`);
+	}
 }
 
 /** Seams for {@link stopSharedBrowserIfUnreachable}; the defaults hit the real broker and CDP probe. */

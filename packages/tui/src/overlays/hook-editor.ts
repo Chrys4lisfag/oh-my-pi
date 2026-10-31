@@ -482,13 +482,13 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 
 		const currentText = this.#editor.getExpandedText();
 		try {
-			this.#tui.stop();
+			this.#tui.stop({ preserveHistory: true });
 			const result = await externalEditor(currentText);
 			if (!this.#disposed && result !== null) {
 				this.#editor.setText(result);
 			}
 		} finally {
-			this.#tui.start();
+			this.#tui.start({ preserveHistory: true });
 			this.#tui.requestRender(true);
 		}
 	}

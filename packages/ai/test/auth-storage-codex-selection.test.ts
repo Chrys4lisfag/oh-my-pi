@@ -1105,6 +1105,32 @@ describe("AuthStorage codex oauth ranking", () => {
 		expect(await authStorage.keys.get("openai-codex", "unknown-priority")).toBe("api-acct-unknown");
 	});
 
+	test("prefers a measured account over a failed usage fetch at equal Auto priority", async () => {
+		if (!store) throw new Error("test setup failed");
+		authStorage = new AuthStorage(store, {
+			usageProviderResolver: provider => (provider === "openai-codex" ? usageProvider : undefined),
+			accountPolicies: [
+				{ provider: "openai-codex", account: { email: "unknown@example.com" }, priority: 0 },
+				{ provider: "openai-codex", account: { email: "measured@example.com" }, priority: 0 },
+			],
+		});
+		await authStorage.credentials.set("openai-codex", [
+			{ type: "oauth", ...createCredential("acct-unknown", "unknown@example.com") },
+			{ type: "oauth", ...createCredential("acct-measured", "measured@example.com") },
+		]);
+		usageByAccount.set(
+			"acct-measured",
+			createCodexUsageReport({
+				accountId: "acct-measured",
+				primary: { usedFraction: 0.2, resetInMs: HOUR_MS },
+				secondary: { usedFraction: 0.5, resetInMs: WEEK_MS },
+			}),
+		);
+
+		const counts = await countApiKeySelections(authStorage, "openai-codex", "policy-equal-priority");
+		expectExclusivePreference(counts, "api-acct-measured", "api-acct-unknown");
+	});
+
 	test("applies deterministic priority without a usage ranking strategy", async () => {
 		if (!store) throw new Error("test setup failed");
 		authStorage = new AuthStorage(store, {

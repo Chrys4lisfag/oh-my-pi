@@ -24,19 +24,19 @@ All browser host operations request exec-tier approval, including inspection hel
 
 ```js
 const tab = await browser.open({
-  name: "main",
-  url: "https://example.com",
-  wait_until: "load",
+	name: "main",
+	url: "https://example.com",
+	wait_until: "load",
 });
 
 const observation = await tab.observe();
 await tab.id(observation.elements[0].id).click();
 const title = await tab.title();
 
-const length = await tab.run(
-  async ({ tab }, suffix) => (await tab.title() + suffix).length,
-  { args: ["!"], timeout: 30 },
-);
+const length = await tab.run(async ({ tab }, suffix) => ((await tab.title()) + suffix).length, {
+	args: ["!"],
+	timeout: 30,
+});
 
 await tab.close();
 ```
@@ -91,7 +91,7 @@ Direct helpers cross the host bridge and return real structured values.
 - Recording: `recordStart`, `recordStop`, `recordRestart`, `recording`.
 - Web Vitals/React: `vitals`, `reactEnable`, `reactTree`, `reactInspect`, `reactRenders`, `reactSuspense`; call `reactEnable` before other `react*` helpers (it installs the hook and reloads).
 - Network: `route`, `unroute`, `routes`, `requests`, `request`, `clearRequests`, `harStart`, `harStop`, `allowedDomains`.
-- Experimental page tools: `webmcpList`, `webmcpInvoke`, `webmcpEvents`. Page-provided tool metadata and results are untrusted; discovery never authorizes invocation.
+- Experimental page tools: `webmcpList`, `webmcpInvoke`, `webmcpEvents`, on Chromium tabs only. They read the tools a page registers with Chrome's native WebMCP through the DevTools `WebMCP` domain, including cross-origin iframes; omp injects no page script for them. Nothing runs until the first call. When Chrome offers the page no WebMCP (Chrome before 147, an insecure context, or a page without the WebMCP origin trial in a Chrome started without `--enable-features=WebMCP`), `webmcpList` returns `status: "unavailable"` with a `reason` naming what enables it, and `webmcpInvoke` throws it; invoking needs Chrome 149 or newer. Page-provided tool metadata and results are untrusted; discovery never authorizes invocation.
 - Page execution: `evaluate(fnOrSource, ...args)`. A source string is a page-global expression, not a function body; top-level `return` is invalid. Use a function or an invoked IIFE string when needed.
 
 Direct `waitFor` and `waitForSelector` return booleans for the resolved handle, but timeouts can throw. `tab.id(number)` and `tab.ref("e5")` return `BrowserElement` proxies. They support `click`, `dblclick`, `check`, `uncheck`, `highlight`, `type`, `fill`, `press`, `hover`, `focus`, `select`, `uploadFile`, `scrollIntoView`, `boundingBox`, `isVisible`, `isHidden`, `text`, `html`, `value`, `attr`, `styles`, `isEnabled`, `isChecked`, and `evaluate`. `click({ button, count })` presses another mouse button or clicks more than once; cmux tabs press the left button once and refuse other buttons and counts (use `dblclick()`). A string passed to `BrowserElement.evaluate` is a function expression invoked with the element as its first argument.
@@ -100,19 +100,18 @@ Selectors accept CSS and Puppeteer `aria/…`, `text/…`, `xpath/…`, `pierce/
 
 `observe()` lists interactive elements and assigns numeric ids consumed by `tab.id`; `includeAll: true` adds non-interactive accessibility nodes, and `viewportOnly: true` keeps only elements intersecting the viewport (ignored on cmux). `ariaSnapshot()` assigns `[ref=eN]` ids consumed by `tab.ref`; `diff: true` returns a revisioned full, unchanged, or delta object. Navigation and re-rendering invalidate handles; re-observe and act in the same Eval cell.
 
+On Chromium-backed tabs, a page read, a selector action, `evaluate`, or a wait for page content (`waitFor`, `waitForSelector`, `waitForText`, `waitForUrl`) issued while a navigation the page asked for is on its way (a link or submit button just clicked, a script setting `location`) first waits for the new document to commit and finish parsing, so a click and the read of, or the next step on, the page it loads can share one cell. Raw pointer input (`clickAt`, `wheel`, `mouse*`) and waits for events (`waitForNavigation`, `waitForResponse`, `waitForDownload`) run at once. A request that never starts loading holds a call at most 5 s. A built-in read that loses its document to a navigation mid-call runs once more on the new one; `evaluate` never runs your code twice.
+
 ### `tab.run(fnOrCode, options?)`
 
 A run accepts either a serialized function or a JavaScript function-body string, plus `{ args?, timeout? }`:
 
 ```js
 const hrefs = await tab.run(async ({ page }) => {
-  return await page.$$eval("a", links => links.map(link => link.href));
+	return await page.$$eval("a", links => links.map(link => link.href));
 });
 
-const title = await tab.run(
-  "return await tab.title();",
-  { timeout: 10 },
-);
+const title = await tab.run("return await tab.title();", { timeout: 10 });
 ```
 
 Functions receive `{ tab, page, browser, wait, assert }` as their first argument. Additional `args` follow it. `args` that is neither an array nor `null`, or a non-empty `args` with a code string, throws before the run starts; `null` passes no arguments. Plain data, functions, and `RegExp` values are serialized; the function cannot capture Eval-cell closures. Code strings use the same names as globals and allow top-level `await`.
@@ -145,6 +144,8 @@ Explicit `app.path`, `app.args`, `app.cdp_url`, `app.target`, `app.relay: true`,
 
 `browser.targets({ app?, timeout? })` retains external inspection: `app: { relay: true }` lists Chrome pages exposed by the relay; inside Tern, it lists the window's browser blocks, including when automatic Tern selection is disabled. It returns `{ target, title, url, shown?, docked?, driven?, tab? }` entries without adopting or navigating them. Listing targets does not make external `open` options compatible.
 
+The native-webview backends retained for existing handles do not provide full Puppeteer/CDP capabilities. Tern provides fetch/XHR and navigation-response logging, not complete CDP subresource coverage; routing accepts only fetch/XHR resource types. CPU/network throttling, timezone/headers/reduced-motion emulation, CSS-transformed frame input, and tracing/profiling are unsupported; `metrics` returns navigation timing and DOM counts rather than full CDP metrics. Tern PDF accepts only `path`; storage loading restores only the current origin; `webmcp*` helpers throw (WKWebView has no WebMCP). Inspect backend-specific errors rather than assuming Chromium behavior.
+
 Reusing one tab name across browser kinds or profile scopes is rejected until the existing tab is explicitly closed. Closing an OMP-owned tab does not clear the shared profile. Existing external handles retain their backend's close semantics: attached pages and borrowed relay/Tern pages are released without closing the user's page.
 
 ### Shared, autosaved browser state
@@ -160,6 +161,10 @@ tab = await browser.open(name="account", url="https://example.com")
 ```
 
 Chromium automatically saves persistent cookies, localStorage, IndexedDB, service-worker data, and other persistent site data. No `saveState`/`loadState` snapshot is required. The global browser daemon remains running after its last client disconnects. Global cold starts and explicit restarts retain Chromium's session files and use `--restore-last-session` with normal “Continue where you left off” restoration, including restorable session cookies and pages. This does not override website expiry/revocation or make closed-tab sessionStorage permanent. Existing preferences are retained; global preparation fails rather than replacing an unreadable preference file. Project-scoped session cleanup is unchanged.
+
+Headed profiles launch the installed Chrome/Edge/Chromium browser without Puppeteer's automation mode, basic password store, or mock keychain. The browser's native password manager can offer save/update prompts and autofill saved logins; credentials remain in its OS-backed store. First-run and default-browser prompts are suppressed. An installed browser (or explicit `PUPPETEER_EXECUTABLE_PATH`) is required; the headed path does not silently substitute Chrome for Testing.
+
+A broker-owned companion requests native cookie-store commits during browser operation, including after the agent disconnects. It flushes after cookie-bearing responses and on a one-second timer for manual or script changes. The commit stays inside Chromium's encrypted cookie database; OMP does not export or replay login cookies. Session cookies and partition keys retain Chromium semantics, and deleted cookies are not restored from snapshots. This removes reliance on graceful shutdown, but is not a zero-loss guarantee for writes racing a crash or a stalled browser.
 
 Existing project-scoped and headless profiles remain separate and untouched; their cookies are not copied into the headed global profile. All agent-managed opens share the same headed global profile, so clearing cookies/storage or logging out affects other projects using it.
 

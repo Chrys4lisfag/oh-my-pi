@@ -35,6 +35,23 @@ afterEach(() => {
 const opsOf = (h: TspHarness, from: number): TspOp[] => h.frames.slice(from).flatMap(frame => frame.ops);
 
 describe("native backend", () => {
+	it("keeps external handoffs on the native surface without painting a row viewport", async () => {
+		const probe = new Probe(md("before editor"));
+		harness = await TspHarness.start(tui => tui.addChild(probe), { expected: true });
+		const h = harness;
+		h.tui.stop({ preserveHistory: true });
+		probe.current = md("after editor");
+		h.terminal.rowBytes = "";
+		h.tui.start({ preserveHistory: true });
+		h.flush();
+		expect(h.tui.nativeRendering).toBe(true);
+		expect(h.byId(nativeComponentId(probe))?.p).toEqual({ text: "after editor" });
+		expect(h.terminal.rowBytes).not.toContain("probe rows");
+		expect(h.terminal.rowBytes).not.toContain("\x1b[3J");
+		expect(h.terminal.rowBytes).not.toContain("\x1b[6n");
+		expect(h.errors).toEqual([]);
+	});
+
 	it("keeps at most `credits` frames unacknowledged and coalesces changes made while blocked", async () => {
 		const stream = new Probe(md("", { stream: true }));
 		harness = await TspHarness.start(tui => tui.addChild(stream), { credits: 2, autoAck: false });

@@ -8,6 +8,7 @@ import {
 	TUI,
 	type ViewportSize,
 } from "@oh-my-pi/pi-tui";
+import { getCellDimensions, setCellDimensions } from "@oh-my-pi/pi-tui/terminal-capabilities";
 import { VirtualRenderScheduler } from "./virtual-render-scheduler";
 import { VirtualTerminal } from "./virtual-terminal";
 import { WidthReplayProvider } from "./width-replay-provider";
@@ -639,6 +640,118 @@ describe("terminal frame plans", () => {
 
 		expect(provider.resetCount).toBe(0);
 		expect(plainBuffer(terminal).filter(Boolean)).toEqual([...history.map(row => `${row}@20`), "editor@20"]);
+		tui.stop();
+	});
+
+	for (const stoppedResize of [false, true]) {
+		it(`preserves a large ledger on external handoff${stoppedResize ? " with stopped resize" : " at the same size"}`, async () => {
+			const cellDimensions = getCellDimensions();
+			const terminal = new CountingTerminal(80, 30, 12000);
+			const history = Array.from({ length: 10000 }, (_, index) => `committed-${index}`);
+			const provider = new WidthReplayProvider(history);
+			const renderScheduler = new VirtualRenderScheduler();
+			const tui = new TUI(terminal, undefined, { renderScheduler });
+			tui.setResizeScrollback("rebuild");
+			tui.setFrameProvider(provider);
+			tui.start();
+			await renderScheduler.settle(terminal);
+			try {
+				tui.stop({ preserveHistory: true });
+				if (stoppedResize) terminal.resize(80, 28);
+				terminal.writes.length = 0;
+				tui.start({ preserveHistory: true });
+				await renderScheduler.advance(terminal, 500);
+				expect(provider.resetCount).toBe(0);
+				expect(plainBuffer(terminal).filter(Boolean)).toEqual([...history.map(row => `${row}@80`), "editor@80"]);
+				expect(terminal.writes.join("")).not.toContain("\x1b[3J");
+				expect(terminal.writes.join("")).not.toContain("committed-");
+				expect(terminal.writes.join("").length).toBeLessThan(10000);
+
+				// Reports and delayed host restoration do not end the handoff.
+				for (const report of ["\x1b[I", "\x1b[O", "\x1b[?1;2c", "\x1b[6;20;10t", "\x1b[<35;1;1M"]) {
+					terminal.sendInput(report);
+				}
+				await renderScheduler.advance(terminal, 10000);
+				terminal.resize(81, 30);
+				await renderScheduler.advance(terminal, 500);
+				expect(provider.resetCount).toBe(0);
+				expect(plainBuffer(terminal).filter(Boolean)).toEqual([...history.map(row => `${row}@80`), "editor@81"]);
+				expect(terminal.writes.join("")).not.toContain("\x1b[3J");
+				expect(terminal.writes.join("")).not.toContain("committed-");
+
+				// Input during a resize finishes that preserved transaction first.
+				terminal.resize(82, 29);
+				terminal.sendInput("x");
+				await renderScheduler.advance(terminal, 500);
+				expect(provider.resetCount).toBe(0);
+				expect(tui.getResizeScrollback()).toBe("rebuild");
+				terminal.resize(83, 30);
+				await renderScheduler.advance(terminal, 500);
+				expect(provider.resetCount).toBe(1);
+				expect(terminal.writes.join("")).toContain("\x1b[3J");
+			} finally {
+				tui.stop();
+				setCellDimensions(cellDimensions);
+			}
+		});
+	}
+
+	for (const stoppedResize of [false, true]) {
+		it(`preserves history when typing precedes delayed editor geometry restoration${stoppedResize ? " after a stopped resize" : " at the same size"}`, async () => {
+			const terminal = new (class extends CountingTerminal {
+				readonly hostOwnsGridOnResize = true;
+			})(80, 30, 12000);
+			const history = Array.from({ length: 10000 }, (_, index) => `committed-${index}`);
+			const provider = new WidthReplayProvider(history);
+			const renderScheduler = new VirtualRenderScheduler();
+			const tui = new TUI(terminal, undefined, { renderScheduler });
+			tui.setResizeScrollback("rebuild");
+			tui.setFrameProvider(provider);
+			tui.start();
+			await renderScheduler.settle(terminal);
+			try {
+				tui.stop({ preserveHistory: true });
+				if (stoppedResize) terminal.resize(80, 28);
+				tui.start({ preserveHistory: true });
+				await renderScheduler.advance(terminal, 500);
+				terminal.writes.length = 0;
+
+				terminal.sendInput("x");
+				tui.requestRender();
+				await renderScheduler.settle(terminal);
+				terminal.resize(80, 32);
+				await renderScheduler.advance(terminal, 500);
+
+				expect(provider.resetCount).toBe(0);
+				expect(terminal.writes.join("")).not.toContain("\x1b[3J");
+				expect(terminal.writes.join("")).not.toContain("committed-");
+				expect(plainBuffer(terminal).filter(Boolean)).toEqual([...history.map(row => `${row}@80`), "editor@80"]);
+
+				terminal.resize(83, 32);
+				await renderScheduler.advance(terminal, 500);
+				expect(provider.resetCount).toBe(1);
+				expect(terminal.writes.join("")).toContain("\x1b[3J");
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	it("allows an explicit display reset during a history-preserving resume", async () => {
+		const terminal = new CountingTerminal(40, 8);
+		const provider = new WidthReplayProvider();
+		const renderScheduler = new VirtualRenderScheduler();
+		const tui = new TUI(terminal, undefined, { renderScheduler });
+		tui.setFrameProvider(provider);
+		tui.start();
+		await renderScheduler.settle(terminal);
+		tui.stop({ preserveHistory: true });
+		tui.start({ preserveHistory: true });
+		await renderScheduler.settle(terminal);
+		terminal.writes.length = 0;
+		tui.resetDisplay();
+		expect(provider.resetCount).toBe(1);
+		expect(terminal.writes.join("")).toContain("\x1b[3J");
 		tui.stop();
 	});
 
