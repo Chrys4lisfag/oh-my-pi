@@ -62,6 +62,8 @@ export interface CompactionSummaryMessage {
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
 	blocks?: (TextContent | ImageContent)[];
+	/** Source images use ordinary vision pricing; absent retains legacy Snapcompact frame pricing. */
+	archiveKind?: "snapcompact" | "messages";
 	/** Snapcompact image blocks, kept for display counts / legacy consumers. */
 	images?: ImageContent[];
 	/** Post-pass dead-end warning attached to this compaction (progress guard). */
@@ -139,6 +141,7 @@ export interface CompactionSummaryMessageOptions {
 	providerPayload?: ProviderPayload;
 	images?: ImageContent[];
 	blocks?: (TextContent | ImageContent)[];
+	archiveKind?: CompactionSummaryMessage["archiveKind"];
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
 	method?: string;
@@ -154,7 +157,17 @@ export function createCompactionSummaryMessage(
 	timestamp: string,
 	options: CompactionSummaryMessageOptions = {},
 ): CompactionSummaryMessage {
-	const { shortSummary, providerPayload, images, blocks, warning, method, tokensAfter, historyRewriteAt } = options;
+	const {
+		shortSummary,
+		providerPayload,
+		images,
+		blocks,
+		archiveKind,
+		warning,
+		method,
+		tokensAfter,
+		historyRewriteAt,
+	} = options;
 	const imageBlocks =
 		blocks?.filter((block): block is ImageContent => block.type === "image") ??
 		(images && images.length > 0 ? images : undefined);
@@ -167,6 +180,7 @@ export function createCompactionSummaryMessage(
 		method,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
+		archiveKind,
 		images: imageBlocks && imageBlocks.length > 0 ? imageBlocks : undefined,
 		warning,
 		historyRewriteAt,
@@ -258,6 +272,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 									...(message.images ?? []),
 								],
 					attribution: "agent",
+					historyArchiveKind: message.archiveKind,
 					historyRewriteAt: message.historyRewriteAt ?? message.timestamp,
 					providerPayload: message.providerPayload,
 					timestamp: message.timestamp,

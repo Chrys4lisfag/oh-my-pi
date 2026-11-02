@@ -44,6 +44,7 @@ import {
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	type ThinkingLevel,
+	Tokenizer,
 	type ToolChoiceDirective,
 } from "@oh-my-pi/pi-agent-core";
 import {
@@ -52,6 +53,7 @@ import {
 	calculatePromptTokens,
 	collectEntriesForBranchSummary,
 	generateBranchSummary,
+	isTranscriptUsageAnchor,
 	type ShakeConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
@@ -325,6 +327,9 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import { writeArtifact } from "./artifacts";
+import { countCompactMergeMessages, planCompactMerge } from "./compact-merge";
+import { type CompactMergeResult, detectMessageCountLimit } from "./compact-merge-types";
+import { planDropSnapcompactImages, snapcompactImagesRecovery } from "./drop-snapcompact-images";
 import { startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
@@ -486,12 +491,22 @@ import { SessionTools, type SessionToolsHost } from "./session-tools";
 import { resolveOpenAIWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
+import {
+	decodeMessageEdit,
+	encodeMessageEdit,
+	type EditableMessageEntry,
+	type MessageEditSnapshot,
+	sanitizeEditedMessage,
+} from "./session-edit-codec";
+import { planMessageDelete, type MessageDeletePlan, type MessageDeleteSnapshot } from "./session-message-delete";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
 export * from "./agent-session-types";
+export type { MessageEditSnapshot } from "./session-edit-codec";
+export type { MessageDeleteSnapshot } from "./session-message-delete";
 export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
@@ -1018,6 +1033,15 @@ export class AgentSession implements SettingsScope {
 	#runStartedAt: number | undefined;
 	/** The last `agent_end` that {@link #settleAgentEnd} published; a failed maintenance pass settles any other. */
 	#settledAgentEnd: AgentEndEvent | undefined;
+	readonly #messageEditSnapshots = new WeakMap<
+		MessageEditSnapshot,
+		{ entry: EditableMessageEntry; fingerprint: string; generation: number }
+	>();
+	readonly #messageDeleteSnapshots = new WeakMap<
+		MessageDeleteSnapshot,
+		{ plan: MessageDeletePlan; fingerprint: string; generation: number }
+	>();
+	#messageEditInFlight = false;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
 	#sessionChangeCallbacks = new Set<() => void>();
 	#observedSessionId: string | undefined;
@@ -1379,6 +1403,7 @@ export class AgentSession implements SettingsScope {
 	}
 
 	#beginInFlight(): number {
+		if (this.#messageEditInFlight) throw new SessionBusyError("start a turn during a message edit");
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
@@ -5094,7 +5119,8 @@ export class AgentSession implements SettingsScope {
 
 			let compactionResult = COMPACTION_CHECK_NONE;
 			let checkedCompaction = false;
-			if (activeGoal) {
+			const messageCountLimit = detectMessageCountLimit(msg.errorMessage);
+			if (activeGoal && !messageCountLimit) {
 				// Payload rejections get a pre-compaction chain consult; checkCompaction()'s overflow path commits a remedy before returning (#9235).
 				if (AIError.isPayloadRejection(msg) && this.#recovery.isHardErrorFallbackEligible(msg)) {
 					const didRetry = await this.#recovery.handleRetryableError(msg, { hardErrorFallback: true });
@@ -5233,7 +5259,7 @@ export class AgentSession implements SettingsScope {
 			}
 			this.#recovery.resolveRetry();
 
-			if (!checkedCompaction) {
+			if (!checkedCompaction && !messageCountLimit) {
 				maintenanceRoute("bottom-checkCompaction");
 				const compactionTask = this.#maintenance.checkCompaction(msg);
 				this.#trackPostPromptTask(compactionTask);
@@ -5243,6 +5269,14 @@ export class AgentSession implements SettingsScope {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
+			if (messageCountLimit && !compactionResult.continuationScheduled) {
+				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				this.emitNotice(
+					"warning",
+					`Provider limits chat history${messageCountLimit.limit ? ` to ${messageCountLimit.limit} messages` : " by message count"}. Run /compact-merge to archive older turns before retrying.`,
+					"compaction",
+				);
+			}
 			// Stop-time todo reconciliation only fires at a text-only final stop. A run
 			// that ends still mid-tool-use (deadline hit, context full, etc.) skips the
 			// reminder so we don't pile a follow-up onto an already in-flight turn.
@@ -5469,6 +5503,7 @@ export class AgentSession implements SettingsScope {
 					signal.aborted ||
 					this.#isDisposed ||
 					this.#abortInProgress ||
+					this.#messageEditInFlight ||
 					this.isCompacting ||
 					this.isGeneratingHandoff
 				) {
@@ -6068,6 +6103,7 @@ export class AgentSession implements SettingsScope {
 	}
 
 	#beginSessionTransition(): Disposable {
+		if (this.#messageEditInFlight) throw new SessionBusyError("change session during a message edit");
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
@@ -7446,19 +7482,428 @@ export class AgentSession implements SettingsScope {
 	get compactionSpeculation(): "idle" | "running" | "armed" {
 		return this.#maintenance.speculationState;
 	}
+	#assertMessageEditIdle(): void {
+		if (
+			this.isBusyForSnapshot ||
+			this.isSessionTransitioning ||
+			this.#isDisposed ||
+			this.#messageEditInFlight ||
+			this.#admittedSubmissionCount > 0 ||
+			this.#clientPromptInFlightCount > 0 ||
+			this.queuedMessageCount > 0 ||
+			this.#inFlightEventHandlers.size > 0 ||
+			this.#pendingNextTurnMessages.length > 0 ||
+			this.#irc.hasPending() ||
+			this.#branchSummaryAbortController ||
+			this.compactionSpeculation !== "idle"
+		) {
+			throw new SessionBusyError("edit a message");
+		}
+	}
+
+	beginMessageEdit(entryId: string): MessageEditSnapshot {
+		this.#assertMessageEditIdle();
+		const entry = this.sessionManager.getEntry(entryId);
+		if (!entry || (entry.type !== "message" && entry.type !== "custom_message")) {
+			throw new Error(`Entry ${entryId} is not an editable message.`);
+		}
+		if (entry.type === "message" && !["user", "assistant", "toolResult", "custom"].includes(entry.message.role)) {
+			throw new Error(`Messages with role ${entry.message.role} cannot be edited.`);
+		}
+		const content =
+			entry.type === "message" ? ("content" in entry.message ? entry.message.content : undefined) : entry.content;
+		if (typeof content !== "string" && !Array.isArray(content)) throw new Error("Message has no editable content.");
+		const snapshot = Object.freeze({
+			entryId,
+			...encodeMessageEdit(content),
+			sessionId: this.sessionId,
+			sessionFile: this.sessionManager.getSessionFile(),
+		});
+		this.#messageEditSnapshots.set(snapshot, {
+			entry,
+			fingerprint: JSON.stringify(entry),
+			generation: this.#sessionGeneration,
+		});
+		return snapshot;
+	}
+
+	async commitMessageEdit(snapshot: MessageEditSnapshot, editedText: string): Promise<boolean> {
+		this.#assertMessageEditIdle();
+		const state = this.#messageEditSnapshots.get(snapshot);
+		const assertCurrent = () => {
+			if (
+				!state ||
+				snapshot.sessionId !== this.sessionId ||
+				snapshot.sessionFile !== this.sessionManager.getSessionFile() ||
+				state.generation !== this.#sessionGeneration ||
+				this.sessionManager.getEntry(snapshot.entryId) !== state.entry ||
+				JSON.stringify(state.entry) !== state.fingerprint
+			)
+				throw new Error("Message edit snapshot is stale.");
+			if (
+				this.isBusyForSnapshot ||
+				this.#isDisposed ||
+				this.queuedMessageCount > 0 ||
+				this.#inFlightEventHandlers.size > 0
+			) {
+				throw new SessionBusyError("commit a message edit");
+			}
+		};
+		assertCurrent();
+		if (!state) throw new Error("Message edit snapshot is unavailable.");
+		if (editedText === snapshot.document) return false;
+		const entry = state.entry;
+		const original =
+			entry.type === "message" ? ("content" in entry.message ? entry.message.content : undefined) : entry.content;
+		if (typeof original !== "string" && !Array.isArray(original)) throw new Error("Message has no editable content.");
+		const content = decodeMessageEdit(original, snapshot.extension, editedText);
+		if (Bun.deepEquals(content, original)) return false;
+		using _transition = this.#beginSessionTransition();
+		const releaseWakes = this.holdIrcWakes();
+		this.#messageEditInFlight = true;
+		try {
+			await this.sessionManager.rewriteEntryAtomically(() => {
+				if (entry.type === "custom_message") {
+					const previous = entry.content;
+					entry.content = content as typeof entry.content;
+					return () => {
+						entry.content = previous;
+					};
+				}
+				const previous = entry.message;
+				const updated = sanitizeEditedMessage({ ...previous, content } as AgentMessage);
+				entry.message = updated;
+				return () => {
+					entry.message = previous;
+				};
+			}, assertCurrent);
+			this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
+			this.#advisors.resetAllRuntimes("message-edit");
+			this.#closeCodexProviderSessionsForHistoryRewrite();
+			this.#messageEditSnapshots.delete(snapshot);
+			return true;
+		} finally {
+			this.#messageEditInFlight = false;
+			releaseWakes();
+		}
+	}
+
+	beginMessageDelete(entryId: string): MessageDeleteSnapshot {
+		this.#assertMessageEditIdle();
+		const plan = planMessageDelete(this.sessionManager.getEntries(), entryId);
+		const snapshot: MessageDeleteSnapshot = Object.freeze({
+			entryId,
+			sessionId: this.sessionId,
+			sessionFile: this.sessionManager.getSessionFile(),
+			preview: plan.preview,
+			description: plan.description,
+			affectedEntryIds: Object.freeze([...plan.removedEntryIds, ...plan.updatedMessages.keys()]),
+		});
+		this.#messageDeleteSnapshots.set(snapshot, {
+			plan,
+			fingerprint: this.sessionManager.getJournalFingerprint(),
+			generation: this.#sessionGeneration,
+		});
+		return snapshot;
+	}
+
+	async commitMessageDelete(snapshot: MessageDeleteSnapshot): Promise<{ selectedEntryId: string | null }> {
+		this.#assertMessageEditIdle();
+		const state = this.#messageDeleteSnapshots.get(snapshot);
+		const assertCurrent = () => {
+			if (
+				!state ||
+				snapshot.sessionId !== this.sessionId ||
+				snapshot.sessionFile !== this.sessionManager.getSessionFile() ||
+				state.generation !== this.#sessionGeneration ||
+				this.sessionManager.getJournalFingerprint() !== state.fingerprint
+			)
+				throw new Error("Message deletion snapshot is stale. Select the message again.");
+			if (
+				this.isBusyForSnapshot ||
+				this.#isDisposed ||
+				this.#admittedSubmissionCount > 0 ||
+				this.#clientPromptInFlightCount > 0 ||
+				this.queuedMessageCount > 0 ||
+				this.#inFlightEventHandlers.size > 0 ||
+				this.#pendingNextTurnMessages.length > 0 ||
+				this.#irc.hasPending() ||
+				this.#branchSummaryAbortController ||
+				this.compactionSpeculation !== "idle"
+			)
+				throw new SessionBusyError("delete a message");
+		};
+		assertCurrent();
+		if (!state) throw new Error("Message deletion snapshot is unavailable.");
+		using _transition = this.#beginSessionTransition();
+		const releaseWakes = this.holdIrcWakes();
+		this.#messageEditInFlight = true;
+		try {
+			await this.sessionManager.deleteMessagesAtomically(state.plan, assertCurrent);
+			this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
+			this.#advisors.resetAllRuntimes("message-delete");
+			this.#closeCodexProviderSessionsForHistoryRewrite();
+			this.#messageDeleteSnapshots.delete(snapshot);
+			return { selectedEntryId: this.sessionManager.getLeafId() };
+		} finally {
+			this.#messageEditInFlight = false;
+			releaseWakes();
+		}
+	}
+
 	/** Strip image content from the current branch and persist the rewrite. */
 	dropImages(): Promise<{ removed: number; tokensFreed: number }> {
 		return this.#maintenance.dropImages();
 	}
 
+	async dropSnapcompactImages(): Promise<ShakeResult> {
+		this.#assertMessageEditIdle();
+		this.#assertVibeSessionTransitionAllowed("drop Snapcompact images");
+		const branch = this.sessionManager.getBranch();
+		const sessionId = this.sessionId;
+		const sessionFile = this.sessionManager.getSessionFile();
+		const generation = this.#sessionGeneration;
+		const fingerprint = this.sessionManager.getJournalFingerprint();
+		const initial = planDropSnapcompactImages(branch);
+		const result: ShakeResult = {
+			mode: "snapcompact-images",
+			toolResultsDropped: 0,
+			blocksDropped: 0,
+			imagesDropped: initial.imagesDropped,
+			tokensFreed: 0,
+		};
+		if (initial.imagesDropped === 0) return result;
+		const assertCurrent = () => {
+			if (
+				this.sessionId !== sessionId ||
+				this.sessionManager.getSessionFile() !== sessionFile ||
+				this.#sessionGeneration !== generation ||
+				this.sessionManager.getJournalFingerprint() !== fingerprint
+			) {
+				throw new Error("Snapcompact image removal snapshot is stale. Retry on the current branch.");
+			}
+			if (
+				this.isBusyForSnapshot ||
+				this.#isDisposed ||
+				this.#admittedSubmissionCount > 0 ||
+				this.#clientPromptInFlightCount > 0 ||
+				this.queuedMessageCount > 0 ||
+				this.#inFlightEventHandlers.size > 0 ||
+				this.#pendingNextTurnMessages.length > 0 ||
+				this.#irc.hasPending() ||
+				this.#branchSummaryAbortController ||
+				this.compactionSpeculation !== "idle"
+			) {
+				throw new SessionBusyError("drop Snapcompact images");
+			}
+		};
+		using _transition = this.#beginSessionTransition();
+		const releaseWakes = this.holdIrcWakes();
+		this.#messageEditInFlight = true;
+		try {
+			const recovery = snapcompactImagesRecovery(sessionId, initial.replacements, data =>
+				this.sessionManager.resolveImageDataForContext(data),
+			);
+			const artifactId = await this.sessionManager.saveArtifact(recovery, "snapcompact-images");
+			assertCurrent();
+			if (!artifactId)
+				throw new Error("Snapcompact image removal requires a writable recovery artifact; no history was changed.");
+			const plan = planDropSnapcompactImages(branch, artifactId);
+			const tokenizer = new Tokenizer(this.model);
+			const countOptions = { excludeEncryptedReasoning: true } as const;
+			const tokensBefore = tokenizer.countMessages(this.messages, countOptions);
+			const latestCompactionIndex = branch.findLastIndex(entry => entry.type === "compaction");
+			const anchorEntry = branch
+				.slice(latestCompactionIndex + 1)
+				.findLast(entry => entry.type === "message" && isTranscriptUsageAnchor(entry.message));
+			const anchor =
+				anchorEntry?.type === "message" && anchorEntry.message.role === "assistant"
+					? anchorEntry.message
+					: undefined;
+			const originalSnapshot = anchor?.contextSnapshot;
+			const originals = plan.replacements.map(({ entry }) => ({
+				entry,
+				summary: entry.summary,
+				preserveData: entry.preserveData,
+			}));
+			await this.sessionManager.rewriteEntryAtomically(
+				() => {
+					const undo = () => {
+						for (const { entry, summary, preserveData } of originals) {
+							entry.summary = summary;
+							entry.preserveData = preserveData;
+						}
+						if (anchor) {
+							if (originalSnapshot) anchor.contextSnapshot = originalSnapshot;
+							else delete anchor.contextSnapshot;
+						}
+					};
+					try {
+						for (const { entry, summary, preserveData } of plan.replacements) {
+							entry.summary = summary;
+							if (preserveData) entry.preserveData = preserveData;
+							else delete entry.preserveData;
+						}
+						const messages = this.buildDisplaySessionContext().messages;
+						result.tokensFreed = Math.max(0, tokensBefore - tokenizer.countMessages(messages, countOptions));
+						if (anchor && originalSnapshot) anchor.contextSnapshot = { ...originalSnapshot };
+						this.#stats.recordAnchoredHistoryRewrite(result.tokensFreed);
+						return undo;
+					} catch (error) {
+						undo();
+						throw error;
+					}
+				},
+				assertCurrent,
+				true,
+			);
+			this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
+			this.#stats.rebaseAfterCompaction();
+			this.#advisors.resetAllRuntimes("drop-snapcompact-images");
+			this.#closeCodexProviderSessionsForHistoryRewrite();
+			return { ...result, artifactId };
+		} finally {
+			this.#messageEditInFlight = false;
+			releaseWakes();
+		}
+	}
+
 	/** Reduce stored context with the selected shake strategy. */
 	shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
-		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
+		return this.#inLogContext(() => {
+			opts.signal?.throwIfAborted();
+			return mode === "snapcompact-images" ? this.dropSnapcompactImages() : this.#maintenance.shake(mode, opts);
+		});
 	}
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
+	}
+
+	async compactMerge(targetMessages?: number): Promise<CompactMergeResult> {
+		this.#assertMessageEditIdle();
+		this.#assertVibeSessionTransitionAllowed("compact merge");
+		const branch = this.sessionManager.getBranch();
+		const sessionId = this.sessionId;
+		const sessionFile = this.sessionManager.getSessionFile();
+		const generation = this.#sessionGeneration;
+		const fingerprint = this.sessionManager.getJournalFingerprint();
+		const latestBoundary = branch.findLastIndex(
+			entry => entry.type === "compaction" || entry.type === "reset_boundary",
+		);
+		const latestError = branch
+			.slice(latestBoundary + 1)
+			.findLast(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.errorMessage &&
+					entry.message.provider === this.model?.provider &&
+					entry.message.model === this.model?.id,
+			);
+		const detectedLimit =
+			latestError?.type === "message" && latestError.message.role === "assistant"
+				? detectMessageCountLimit(latestError.message.errorMessage)?.limit
+				: undefined;
+		const tokenizer = new Tokenizer(this.model);
+		const options = {
+			branch,
+			tokenizer,
+			targetMessages,
+			detectedLimit,
+			contextWindow: this.model?.contextWindow ?? undefined,
+			systemTokens: tokenizer.countTokens(this.agent.state.systemPrompt),
+			systemMessageCount: this.agent.state.systemPrompt.filter(part => part.trim().length > 0).length,
+			resolveFrameData: (data: string) => this.sessionManager.resolveImageDataForContext(data),
+		};
+		const initial = planCompactMerge(options);
+		if (!initial.result.changed) return initial.result;
+		const assertCurrent = () => {
+			if (
+				this.sessionId !== sessionId ||
+				this.sessionManager.getSessionFile() !== sessionFile ||
+				this.#sessionGeneration !== generation ||
+				this.sessionManager.getJournalFingerprint() !== fingerprint
+			) {
+				throw new Error("Compact merge snapshot is stale. Retry on the current branch.");
+			}
+			if (
+				this.isBusyForSnapshot ||
+				this.#isDisposed ||
+				this.#admittedSubmissionCount > 0 ||
+				this.#clientPromptInFlightCount > 0 ||
+				this.queuedMessageCount > 0 ||
+				this.#inFlightEventHandlers.size > 0 ||
+				this.#pendingNextTurnMessages.length > 0 ||
+				this.#irc.hasPending() ||
+				this.#branchSummaryAbortController ||
+				this.compactionSpeculation !== "idle"
+			) {
+				throw new SessionBusyError("compact merge");
+			}
+		};
+		const transition = this.#beginSessionTransition();
+		const releaseWakes = this.holdIrcWakes();
+		this.#messageEditInFlight = true;
+		let editReleased = false;
+		const releaseEdit = () => {
+			if (editReleased) return;
+			editReleased = true;
+			this.#messageEditInFlight = false;
+			transition[Symbol.dispose]();
+			releaseWakes();
+		};
+		try {
+			const artifactId = await this.sessionManager.saveArtifact(
+				JSON.stringify({ kind: "compact-merge-recovery", sessionId, branch }, null, 2),
+				"compact-merge",
+			);
+			assertCurrent();
+			if (!artifactId)
+				throw new Error("Compact merge requires a writable recovery artifact; no history was changed.");
+			const plan = planCompactMerge({ ...options, artifactId });
+			if (!plan.summary || !plan.firstKeptEntryId)
+				throw new Error("Compact merge did not produce a retained history boundary.");
+			const entryId = await this.sessionManager.appendEntriesAtomically(() => {
+				assertCurrent();
+				const id = this.sessionManager.appendCompaction(
+					plan.summary!,
+					"Older turns merged without a model",
+					plan.firstKeptEntryId!,
+					plan.result.tokensBefore,
+					{
+						details: { kind: "compact-merge", ...plan.result },
+						tokensAfter: plan.result.tokensAfter,
+						preserveData: plan.preserveData,
+					},
+				);
+				const evalState = this.#buildEvalStateContextMessage([]);
+				if (evalState) this.sessionManager.appendMessage(evalState);
+				return id;
+			});
+			await this.#maintenance.completeCommittedCompaction(entryId, {
+				fromExtension: false,
+				advisorResetReason: "compact-merge",
+				evalStatePersisted: true,
+				beforeExtensionEmit: releaseEdit,
+			});
+			const result = {
+				...plan.result,
+				afterMessages: countCompactMergeMessages(this.messages, options.systemMessageCount),
+				tokensAfter: tokenizer.countMessages(this.messages) + options.systemTokens,
+			};
+			if (result.afterMessages > result.targetMessages) {
+				this.emitNotice(
+					"warning",
+					`Compact merge committed, but post-compaction context contains ${result.afterMessages} estimated messages above target ${result.targetMessages}.`,
+					"compact-merge",
+				);
+			}
+			return result;
+		} finally {
+			releaseEdit();
+		}
 	}
 
 	/** Cancel active manual, automatic, and handoff maintenance, preserving an optional source reason. */
@@ -8307,6 +8752,7 @@ export class AgentSession implements SettingsScope {
 	}
 
 	async #prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		if (this.#messageEditInFlight) throw new SessionBusyError("submit a prompt during a message edit");
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
@@ -8630,6 +9076,7 @@ export class AgentSession implements SettingsScope {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
+		if (this.#messageEditInFlight) throw new SessionBusyError("submit a prompt during a message edit");
 		// Same barrier/claim protocol as prompt(): skill invocations, collab peer
 		// prompts and the CLI initial message must not start during idle/manual
 		// compaction or before a handoff commits its history.
@@ -10300,6 +10747,7 @@ export class AgentSession implements SettingsScope {
 			| undefined,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
+		if (this.#messageEditInFlight) await this.waitForSessionTransition();
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		// A message that may start a turn waits out idle compaction, as prompt() does; plain appends do not.

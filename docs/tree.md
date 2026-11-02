@@ -73,9 +73,44 @@ The selector recenters around current selection and shows up to:
 - `Type`: append to search query
 - `Backspace`: delete search character
 - `Shift+L`: edit/clear label when search is empty
+- `Ctrl+G` (`app.editor.external`): edit the selected message in `$VISUAL` / `$EDITOR` without navigating or creating a branch. Also available in the double-Escape transcript rewind selector.
+- `Ctrl+Delete` (`app.message.delete`): confirm deletion of the selected message from memory and the session file; later messages are retained.
 - `Ctrl+O`: cycle filter forward
 - `Shift+Ctrl+O`: cycle filter backward
 - `Alt+D/T/U/L/A`: jump directly to a filter
+
+## Deleting saved messages
+
+Select a message and press `Ctrl+Delete`, then confirm **Delete message**.
+Deletion updates the live session and JSONL file. Later messages and other
+branches remain; children are reattached to the nearest retained parent.
+
+The confirmation lists any linked tool results or tool-call blocks that must
+also be removed to avoid orphaned tool responses, plus associated labels.
+Deleting a message does not undo tool execution or filesystem changes.
+Messages referenced by a compaction boundary or branch summary are protected;
+the refusal identifies the reference rather than corrupting history. Busy or
+stale confirmations are rejected. There is no undo action.
+
+## Editing saved messages
+
+Select a message and press `Ctrl+G`, save in the external editor, then close it.
+Plain messages open as Markdown; multipart messages open as YAML with readable
+text/thinking blocks and tool-argument mappings. Keep the multipart indices and
+types. Attachments and opaque provider blocks remain in the session, not in the
+editable document. Metadata-only tree nodes cannot be edited.
+
+Saving updates the existing entry in live agent memory and the session JSONL,
+preserving its ID, branch links, active leaf, and usage metadata. The selector
+reopens at the edited entry with its filter/search restored. Invalid documents
+and saves blocked by newly queued work can be reopened without losing the draft;
+cancellation and unchanged files do not rewrite history. Busy sessions cannot
+start an edit, and stale edits are rejected. Editing an assistant invalidates
+provider replay signatures associated with the old content.
+
+Editing history does not rerun prior tools or regenerate later answers. A message
+before a compaction boundary remains edited in history, but does not rewrite the
+already-generated summary. Choose the intended branch before continuing.
 
 ## Filters and search semantics
 

@@ -536,11 +536,18 @@ export class Tokenizer {
 					if (message.blocks) {
 						for (const block of message.blocks) {
 							if (block.type === "text") fragments.push(block.text);
-							else extra += this.#frameTokens(block.data);
+							else
+								extra +=
+									message.archiveKind === "messages"
+										? this.imageTokens(base64ImageSize(block.data), block.detail)
+										: this.#frameTokens(block.data);
 						}
 					} else if (message.images) {
 						for (const image of message.images) {
-							extra += this.#frameTokens(image.data);
+							extra +=
+								message.archiveKind === "messages"
+									? this.imageTokens(base64ImageSize(image.data), image.detail)
+									: this.#frameTokens(image.data);
 						}
 					}
 				}

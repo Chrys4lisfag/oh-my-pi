@@ -73,6 +73,8 @@ import { isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import { findSessionContinuation, readSessionInfo, type SessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { MessageEditDocumentError } from "../../session/session-edit-codec";
+import { SessionBusyError } from "../../session/agent-session";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential, toLogoutAccounts } from "../../slash-commands/helpers/logout";
@@ -128,7 +130,7 @@ import { SessionAccountSelectorComponent } from "@oh-my-pi/pi-tui/overlays/sessi
 import { SessionSelectorComponent, type SessionSelectorOptions } from "@oh-my-pi/pi-tui/overlays/session-selector";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { TranscriptBlock } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
+import { TreeSelectorComponent, type TreeFilterMode } from "@oh-my-pi/pi-tui/overlays/tree-selector";
 import { ThinkingSelectorComponent } from "@oh-my-pi/pi-tui/overlays/thinking-selector";
 import { UsageDashboardComponent } from "@oh-my-pi/pi-tui/overlays/usage-dashboard";
 import { renderUsageReports } from "./command-controller";
@@ -201,6 +203,7 @@ export class SelectorController {
 	 * focuses it instead of stacking another menu on top.
 	 */
 	#openMenus = new Map<MenuKind, OpenMenu>();
+	#editingTreeMessage = false;
 
 	constructor(private ctx: InteractiveModeContext) {}
 	/**
@@ -1326,8 +1329,11 @@ export class SelectorController {
 		});
 	}
 
-	showUserMessageSelector(): void {
-		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
+	showUserMessageSelector(restore?: { selectedEntryId?: string; filter?: string }): void {
+		let entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
+		if (restore?.selectedEntryId && !entries.some(entry => entry.id === restore.selectedEntryId)) {
+			entries = this.ctx.sessionManager.getBranch(restore.selectedEntryId).filter(isTranscriptEntry);
+		}
 		if (entries.length === 0) {
 			this.ctx.showStatus("No messages to branch from");
 			return;
@@ -1352,6 +1358,18 @@ export class SelectorController {
 			requestRender: () => this.ctx.ui.requestRender(),
 			siblingPaths: entryId => this.#siblingBranchPaths(entryId),
 			onSelect: entryId => void this.#rewindFromTranscript(entryId, done),
+			onEdit: entryId => {
+				const state = { selectedEntryId: entryId, filter: selector.getFilterQuery() };
+				void this.#editTreeMessage(entryId, done, () => this.showUserMessageSelector(state));
+			},
+			onDelete: entryId => {
+				const filter = selector.getFilterQuery();
+				void this.#deleteTreeMessage(entryId, done, selectedEntryId =>
+					this.showUserMessageSelector({ selectedEntryId, filter }),
+				);
+			},
+			initialSelectedEntryId: restore?.selectedEntryId,
+			initialFilter: restore?.filter,
 			onCancel: done,
 		});
 		if (selector.targetCount === 0) {
@@ -1514,7 +1532,7 @@ export class SelectorController {
 		this.ctx.ui.requestRender();
 	}
 
-	showTreeSelector(): void {
+	showTreeSelector(restore?: { selectedEntryId?: string; searchQuery?: string; filterMode?: TreeFilterMode }): void {
 		const tree = this.ctx.sessionManager.getTree();
 		const realLeafId = this.ctx.sessionManager.getLeafId();
 
@@ -1689,11 +1707,154 @@ export class SelectorController {
 					this.ctx.sessionManager.appendLabelChange(entryId, label);
 					this.ctx.ui.requestRender();
 				},
-				cfgTreeFilterMode.get(settings),
+				restore?.filterMode ?? cfgTreeFilterMode.get(settings),
 				this.ctx.sessionManager.getSessionName(),
+				{
+					selectedEntryId: restore?.selectedEntryId,
+					searchQuery: restore?.searchQuery,
+					onEdit: entryId => {
+						const state = {
+							selectedEntryId: entryId,
+							searchQuery: selector.getSearchQuery(),
+							filterMode: selector.getFilterMode(),
+						};
+						void this.#editTreeMessage(entryId, done, () => this.showTreeSelector(state));
+					},
+					onDelete: entryId => {
+						const searchQuery = selector.getSearchQuery();
+						const filterMode = selector.getFilterMode();
+						void this.#deleteTreeMessage(entryId, done, selectedEntryId =>
+							this.showTreeSelector({ selectedEntryId, searchQuery, filterMode }),
+						);
+					},
+				},
 			);
 			return { component: selector, focus: selector };
 		});
+	}
+
+	async #deleteTreeMessage(
+		entryId: string,
+		done: () => void,
+		reopen: (selectedEntryId?: string) => void,
+	): Promise<void> {
+		if (this.#editingTreeMessage) return;
+		const session = this.ctx.session;
+		const manager = this.ctx.sessionManager;
+		const sessionId = manager.getSessionId();
+		const sessionFile = manager.getSessionFile();
+		let selectedEntryId: string | undefined = entryId;
+		let closed = false;
+		this.#editingTreeMessage = true;
+		try {
+			const snapshot = session.beginMessageDelete(entryId);
+			done();
+			closed = true;
+			const choice = await this.ctx.showHookSelector(
+				`Delete selected message permanently? ${snapshot.description}`,
+				["Cancel", "Delete message"],
+			);
+			if (choice !== "Delete message") return;
+			if (
+				this.ctx.session !== session ||
+				this.ctx.sessionManager !== manager ||
+				manager.getSessionId() !== sessionId ||
+				manager.getSessionFile() !== sessionFile
+			)
+				throw new Error("Session changed while confirming deletion.");
+			const result = await session.commitMessageDelete(snapshot);
+			selectedEntryId = result.selectedEntryId ?? undefined;
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			this.ctx.showStatus("Message deleted from the session and saved history.");
+		} catch (error) {
+			this.ctx.showError(sanitizeErrorLine(error instanceof Error ? error.message : String(error)));
+		} finally {
+			this.#editingTreeMessage = false;
+			if (
+				closed &&
+				this.ctx.session === session &&
+				this.ctx.sessionManager === manager &&
+				manager.getSessionId() === sessionId &&
+				manager.getSessionFile() === sessionFile
+			)
+				reopen(selectedEntryId);
+			this.ctx.ui.requestRender();
+		}
+	}
+
+	async #editTreeMessage(entryId: string, done: () => void, reopen: () => void): Promise<void> {
+		if (this.#editingTreeMessage) return;
+		const command = getEditorCommand();
+		if (!command) {
+			this.ctx.showWarning("Set VISUAL or EDITOR to edit a message externally.");
+			return;
+		}
+		const session = this.ctx.session;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const sessionFile = this.ctx.sessionManager.getSessionFile();
+		this.#editingTreeMessage = true;
+		let closed = false;
+		try {
+			const snapshot = session.beginMessageEdit(entryId);
+			done();
+			closed = true;
+			let draft = snapshot.document;
+			while (true) {
+				let edited: string | null;
+				try {
+					this.ctx.ui.stop({ preserveHistory: true });
+					edited = await openInEditor(command, draft, {
+						extension: snapshot.extension,
+						trimTrailingNewline: false,
+					});
+				} finally {
+					this.ctx.ui.start({ preserveHistory: true });
+				}
+				if (edited === null) {
+					this.ctx.showStatus("Message edit cancelled; session unchanged.");
+					return;
+				}
+				if (
+					this.ctx.session !== session ||
+					this.ctx.sessionManager.getSessionId() !== sessionId ||
+					this.ctx.sessionManager.getSessionFile() !== sessionFile
+				) {
+					throw new Error("Session changed while the message editor was open.");
+				}
+				let changed: boolean;
+				try {
+					changed = await session.commitMessageEdit(snapshot, edited);
+				} catch (error) {
+					if (!(error instanceof MessageEditDocumentError) && !(error instanceof SessionBusyError)) throw error;
+					const choice = await this.ctx.showHookSelector(sanitizeErrorLine(error.message), [
+						"Reopen edited draft",
+						"Discard edit",
+					]);
+					if (choice !== "Reopen edited draft") return;
+					draft = edited;
+					continue;
+				}
+				if (changed) {
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					this.ctx.showStatus("Message updated in the session and saved history.");
+				} else {
+					this.ctx.showStatus("Message unchanged.");
+				}
+				break;
+			}
+		} catch (error) {
+			this.ctx.showError(sanitizeErrorLine(error instanceof Error ? error.message : String(error)));
+		} finally {
+			this.#editingTreeMessage = false;
+			if (
+				closed &&
+				this.ctx.session === session &&
+				this.ctx.sessionManager.getSessionId() === sessionId &&
+				this.ctx.sessionManager.getSessionFile() === sessionFile
+			)
+				reopen();
+			this.ctx.ui.requestRender();
+		}
 	}
 
 	/**

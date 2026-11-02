@@ -1555,4 +1555,28 @@ describe("provider context image budgets", () => {
 		expect(textData(capped)).toContainEqual(expect.stringContaining("2 archived image frames could not be included"));
 		expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
 	});
+	it("does not apply Snapcompact frame eviction to packed source images", () => {
+		const context: Context = {
+			systemPrompt: [],
+			messages: [
+				{
+					role: "user",
+					content: [
+						text("source history"),
+						image("A".repeat(1_600_000)),
+						image("B".repeat(1_600_000)),
+						image("C".repeat(1_600_000)),
+					],
+					historyRewriteAt: 1,
+					historyArchiveKind: "messages",
+					timestamp: 1,
+				},
+			],
+		};
+		expect(imageData(capArchiveFrameBytes(context, ANTHROPIC_PROXY_MODEL)).map(data => data[0])).toEqual([
+			"A",
+			"B",
+			"C",
+		]);
+	});
 });

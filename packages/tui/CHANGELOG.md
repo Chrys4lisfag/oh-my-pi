@@ -4,10 +4,13 @@
 
 ### Added
 
+- Added external-editor actions to session tree and transcript rewind selectors, preserving selection and filters after editing.
+- Added configurable Ctrl+Delete message actions to tree and rewind selectors.
 - Added account priority badges and `+`/`-`/`a` controls to the account manager, with save-failure feedback.
 
 ### Fixed
 
+- Distinguish retained source images from Snapcompact frames in expanded compaction details.
 - Fixed external-editor return replaying the entire transcript after host layout changes, including when typing precedes delayed resize restoration.
 - Kept failed fallback requests visible with their provider/model and full expandable error details after retries recover or are superseded, including reconstructed transcripts.
 

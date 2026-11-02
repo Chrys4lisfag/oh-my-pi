@@ -83,6 +83,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
+import type { MessageDeletePlan } from "./session-message-delete";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
 	filterSessionsForPicker,
@@ -1760,14 +1761,14 @@ export class SessionManager {
 	 * synchronous rewrite from being overwritten by the stale body serialized
 	 * before it ran.
 	 */
-	async #rewriteAtomically(): Promise<void> {
+	async #rewriteAtomically(assertUnchanged?: () => void): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
 
 		const startEpoch = this.#diskEpoch;
 		await this.#scheduleDiskWork(
 			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch)) {
+				if (await this.#runFencedAtomicRewrite(startEpoch, assertUnchanged)) {
 					this.#fileIsCurrent = true;
 					this.#materializeBreadcrumb();
 					this.#rewriteRequired = false;
@@ -1787,7 +1788,7 @@ export class SessionManager {
 	 * moved so callers skip current-marking updates; a body that landed before
 	 * that change still advances the durable byte record after readback.
 	 */
-	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
+	async #runFencedAtomicRewrite(epoch: number, assertUnchanged?: () => void): Promise<boolean> {
 		if (this.#released) return false;
 		this.#atomicRewriteFenceEpoch = epoch;
 		let recoveries = 0;
@@ -1795,6 +1796,7 @@ export class SessionManager {
 			do {
 				this.#atomicRewriteDirty = false;
 				await this.#closeWriterHandle();
+				assertUnchanged?.();
 				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
@@ -1802,14 +1804,22 @@ export class SessionManager {
 				const body = this.#serializeBody();
 				const options = {
 					expectedSize: this.#expectedDiskSize,
-					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+					commitGuard: () => {
+						try {
+							assertUnchanged?.();
+						} catch {
+							return false;
+						}
+						return !this.#released && this.#diskEpoch === epoch;
+					},
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
 						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
 						: this.#storage.writeTextAtomic(sessionFile, body.lines.join(""), options));
+					assertUnchanged?.();
 				} catch (error) {
-					if (await this.#recoverFromWriteConflict(error, recoveries)) {
+					if (!assertUnchanged && (await this.#recoverFromWriteConflict(error, recoveries))) {
 						recoveries++;
 						// Publish the whole transcript against what the recovery found on the next pass.
 						this.#atomicRewriteDirty = true;
@@ -3763,6 +3773,97 @@ export class SessionManager {
 		await this.#rewriteAtomically();
 	}
 
+	/** Commit a guarded in-place edit, restoring the journal on a failed publish. */
+	rewriteEntryAtomically(apply: () => () => void, assertCurrent: () => void, guardJournal = false): Promise<void> {
+		return this.#withAtomicPersistenceLock(async () => {
+			assertCurrent();
+			if (this.#released) throw new Error("Cannot edit a released session.");
+			await this.flush();
+			assertCurrent();
+			const sessionId = this.#sessionId;
+			const entries = this.#entries;
+			const undo = apply();
+			const fingerprint = guardJournal ? this.getJournalFingerprint() : undefined;
+			this.#bodyRevision++;
+			try {
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				await this.#rewriteAtomically(
+					fingerprint === undefined
+						? undefined
+						: () => {
+								if (this.getJournalFingerprint() !== fingerprint)
+									throw new Error("Message deletion snapshot is stale.");
+							},
+				);
+				if (this.#persist && this.#sessionFile && (!this.#fileIsCurrent || this.#rewriteRequired)) {
+					throw new Error("Message edit was superseded before commit.");
+				}
+			} catch (error) {
+				undo();
+				this.#bodyRevision++;
+				if (this.#sessionId === sessionId && this.#entries === entries) {
+					await this.#authoritativelyRewriteCurrentStateLocked(toError(error));
+				}
+				throw error;
+			}
+		});
+	}
+
+	getJournalFingerprint(): string {
+		return JSON.stringify([this.#header, this.#index.leafId(), this.#entries]);
+	}
+
+	deleteMessagesAtomically(plan: MessageDeletePlan, assertCurrent: () => void): Promise<void> {
+		return this.rewriteEntryAtomically(
+			() => {
+				const entries = [...this.#entries];
+				const leaf = this.#index.leafId();
+				const previous = new Map(entries.map(entry => [entry, { ...entry }]));
+				const retainedAncestor = (id: string | null): string | null => {
+					const seen = new Set<string>();
+					while (id !== null && plan.removedEntryIds.has(id)) {
+						if (seen.has(id)) throw new Error("Cannot delete from a cyclic message branch.");
+						seen.add(id);
+						id = this.#index.get(id)?.parentId ?? null;
+					}
+					return id;
+				};
+				const retained = entries.filter(entry => !plan.removedEntryIds.has(entry.id));
+				const newLeaf = retainedAncestor(leaf);
+				const rewired = retained.map(entry => ({
+					entry,
+					parentId: retainedAncestor(entry.parentId),
+					activeLeafId:
+						typeof entry.activeLeafId === "string" ? retainedAncestor(entry.activeLeafId) : entry.activeLeafId,
+				}));
+				for (const { entry, parentId, activeLeafId } of rewired) {
+					entry.parentId = parentId;
+					if (entry.activeLeafId !== undefined) entry.activeLeafId = activeLeafId;
+					const message = plan.updatedMessages.get(entry.id);
+					if (entry.type === "message" && message) entry.message = message;
+				}
+				const last = retained.at(-1);
+				if (last) last.activeLeafId = newLeaf;
+				this.#entries.splice(0, this.#entries.length, ...retained);
+				this.#index.rebuild(this.#entries);
+				this.#index.setLeaf(newLeaf);
+				return () => {
+					for (const [entry, original] of previous) {
+						Object.assign(entry, original);
+						if (!("activeLeafId" in original)) delete entry.activeLeafId;
+					}
+					const foreign = this.#entries.filter(entry => !previous.has(entry));
+					this.#entries.splice(0, this.#entries.length, ...entries, ...foreign);
+					this.#index.rebuild(this.#entries);
+					this.#index.setLeaf(leaf);
+				};
+			},
+			assertCurrent,
+			true,
+		);
+	}
+
 	/**
 	 * Append a custom message entry (for extensions) that participates in LLM context.
 	 * @param customType Hook identifier for filtering on reload
@@ -3963,20 +4064,24 @@ export class SessionManager {
 		return this.#index.branchView();
 	}
 
+	resolveImageDataForContext(data: string): snapcompact.LazyFrameData | undefined {
+		return lazyImageDataSync(this.#blobs, data);
+	}
+
 	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
 		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
-			resolveFrameData: data => lazyImageDataSync(this.#blobs, data),
+			resolveFrameData: data => this.resolveImageDataForContext(data),
 			...options,
 		});
 	}
 
 	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */
 	snapcompactHistoryBlocks(archive: snapcompact.Archive): (TextContent | ImageContent)[] {
-		const resolveFrameData = (data: string) => lazyImageDataSync(this.#blobs, data);
+		const resolveFrameData = (data: string) => this.resolveImageDataForContext(data);
 		return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, { resolveFrameData }));
 	}
 

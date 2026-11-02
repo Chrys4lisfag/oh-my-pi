@@ -49,6 +49,13 @@ export interface TreeSelectorNode {
 	children: TreeSelectorNode[];
 	label?: string;
 }
+
+export interface TreeSelectorOptions {
+	onEdit?: (entryId: string) => void;
+	onDelete?: (entryId: string) => void;
+	selectedEntryId?: string;
+	searchQuery?: string;
+}
 import { toPathList } from "../render/render-utils";
 import { shortenPath } from "../render/render-utils";
 import { canonicalizeMessage } from "../chat/thinking-display";
@@ -63,7 +70,15 @@ import type { ThemeColor } from "../theme/schema";
 import { col, keyed, node, span, text } from "../native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { actionHint, hintsRow, overlayCard } from "../native/overlay";
-import { CLOSE_ACTION, type PickerEvent, picker, pickerAction, pickerEvent, pickerQuery } from "../native/picker";
+import {
+	bindingKeys,
+	CLOSE_ACTION,
+	type PickerEvent,
+	picker,
+	pickerAction,
+	pickerEvent,
+	pickerQuery,
+} from "../native/picker";
 import { plainText } from "../native/spans";
 import type { OutlineTarget } from "../chat/transcript-outline";
 import { collectBlocks, targetCopy, turnPreview } from "./copy-selector";
@@ -252,6 +267,8 @@ class TreeList implements Component {
 	onSelect?: (entryId: string, options: { summarize: boolean }) => void;
 	onCancel?: () => void;
 	onLabelEdit?: (entryId: string, currentLabel: string | undefined) => void;
+	onEdit?: (entryId: string) => void;
+	onDelete?: (entryId: string) => void;
 
 	/** Native item nodes by entry id, reused across filter/search changes. */
 	#itemCache = new Map<string, TreeItemMemo>();
@@ -289,9 +306,11 @@ class TreeList implements Component {
 		private readonly maxVisibleLines: number,
 		initialFilterMode: FilterMode = "default",
 		initialSelectedId?: string,
+		initialSearchQuery = "",
 	) {
 		this.#filterMode = initialFilterMode;
 		this.searchInput.prompt = `${theme.fg("muted", "Search:")} `;
+		this.searchInput.setValue(initialSearchQuery);
 		this.searchInput.placeholder = "Type to search";
 		this.#multipleRoots = tree.length > 1;
 		this.#indexSession(tree);
@@ -1350,6 +1369,16 @@ class TreeList implements Component {
 		if (selected && this.onLabelEdit) this.onLabelEdit(selected.entry.id, selected.label);
 	}
 
+	editMessage(): void {
+		const selected = this.#tree.selectedItem;
+		if (selected) this.onEdit?.(selected.entry.id);
+	}
+
+	deleteMessage(): void {
+		const selected = this.#tree.selectedItem;
+		if (selected) this.onDelete?.(selected.entry.id);
+	}
+
 	handleInput(keyData: string): void {
 		if (matchesSelectUp(keyData)) {
 			this.#tree.moveSelection(-1, true);
@@ -1395,6 +1424,10 @@ class TreeList implements Component {
 			this.escape();
 		} else if (matchesKey(keyData, "ctrl+c")) {
 			this.onCancel?.();
+		} else if (this.onEdit && getKeybindings().matches(keyData, "app.editor.external")) {
+			this.editMessage();
+		} else if (this.onDelete && getKeybindings().matches(keyData, "app.message.delete")) {
+			this.deleteMessage();
 		} else if (matchesKey(keyData, "shift+ctrl+o") || matchesKey(keyData, "ctrl+shift+o")) {
 			this.cycleFilter(-1);
 		} else if (matchesKey(keyData, "ctrl+o")) {
@@ -1542,6 +1575,7 @@ export class TreeSelectorComponent extends OverlayPanel {
 		initialFilterMode: FilterMode = "default",
 		/** The picker's subtitle. */
 		private readonly sessionName?: string,
+		options: TreeSelectorOptions = {},
 	) {
 		super("Session Tree");
 		// The outer panel has eight fixed rows around the tree list: top/bottom
@@ -1552,7 +1586,16 @@ export class TreeSelectorComponent extends OverlayPanel {
 			Math.min(Math.max(5, Math.floor(terminalHeight / 2)), terminalHeight - PANEL_CHROME_ROWS),
 		);
 
-		this.#treeList = new TreeList(tree, currentLeafId, maxVisibleLines, initialFilterMode);
+		this.#treeList = new TreeList(
+			tree,
+			currentLeafId,
+			maxVisibleLines,
+			initialFilterMode,
+			options.selectedEntryId,
+			options.searchQuery,
+		);
+		this.#treeList.onEdit = options.onEdit;
+		this.#treeList.onDelete = options.onDelete;
 		this.#treeList.onSelect = onSelect;
 		this.#treeList.onCancel = onCancel;
 		this.#treeList.onLabelEdit = (entryId, currentLabel) => this.#showLabelInput(entryId, currentLabel);
@@ -1579,6 +1622,12 @@ export class TreeSelectorComponent extends OverlayPanel {
 						`${formatKeyHints(["home", "end"])}: first/last item.`,
 						`${formatKeyHint("shift+enter")}: summarize & switch.`,
 						`${formatKeyHint("shift+l")}: label.`,
+						...(options.onEdit && editorKey("app.editor.external")
+							? [`${editorKey("app.editor.external")}: edit message.`]
+							: []),
+						...(options.onDelete && editorKey("app.message.delete")
+							? [`${editorKey("app.message.delete")}: delete message.`]
+							: []),
 						`${formatKeyHint("ctrl+o")}: filter.`,
 						`${formatKeyHints(["alt+d", "alt+t", "alt+u", "alt+l", "alt+a"])}: filter.`,
 						"Type to search",
@@ -1598,6 +1647,18 @@ export class TreeSelectorComponent extends OverlayPanel {
 		if (tree.length === 0) {
 			setTimeout(() => onCancel(), 100);
 		}
+	}
+
+	getSelectedEntryId(): string | undefined {
+		return this.#treeList.getSelectedNode()?.entry.id;
+	}
+
+	getSearchQuery(): string {
+		return this.#treeList.getSearchQuery();
+	}
+
+	getFilterMode(): FilterMode {
+		return this.#treeList.getFilterMode();
 	}
 
 	override describe(cx: DescribeContext): NativeNode {
@@ -1654,6 +1715,12 @@ export class TreeSelectorComponent extends OverlayPanel {
 						pickerAction("switch", "Switch", "enter", { primary: true }),
 						pickerAction("summarize", "Summarize & switch", "shift+enter"),
 						pickerAction("label", "Label", "shift+l"),
+						...(this.#treeList.onEdit
+							? [pickerAction("edit-message", "Edit message", bindingKeys("app.editor.external"))]
+							: []),
+						...(this.#treeList.onDelete
+							? [pickerAction("delete-message", "Delete message", bindingKeys("app.message.delete"))]
+							: []),
 						pickerAction("filter", "Filter", "ctrl+o"),
 						CLOSE_ACTION,
 					],
@@ -1690,6 +1757,12 @@ export class TreeSelectorComponent extends OverlayPanel {
 				return;
 			case "label":
 				if (!list.getSearchQuery()) list.editLabel();
+				return;
+			case "edit-message":
+				list.editMessage();
+				return;
+			case "delete-message":
+				list.deleteMessage();
 				return;
 			case "filter":
 				list.cycleFilter(1);
@@ -1736,6 +1809,10 @@ export class TreeSelectorComponent extends OverlayPanel {
 				{ keys: ["home", "end"], label: "first/last" },
 				{ keys: ["shift+enter"], label: "summarize & switch" },
 				{ keys: ["shift+l"], label: "label" },
+				...(this.#treeList.onEdit && !this.#labelInput ? [actionHint("app.editor.external", "edit message")] : []),
+				...(this.#treeList.onDelete && !this.#labelInput
+					? [actionHint("app.message.delete", "delete message")]
+					: []),
 				{ keys: ["ctrl+o"], label: "filter" },
 			]),
 		];

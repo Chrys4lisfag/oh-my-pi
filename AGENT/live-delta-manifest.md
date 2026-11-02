@@ -16,6 +16,48 @@ code and behavioral verification take precedence over their patch shapes.
 - Mandatory runtime/build floor is Bun 1.4.4. Generate export-viewer metadata
   with that toolchain; its bytes differ from the former Bun 1.3 build.
 
+### Post-merge selected-message mutation
+
+- `session-edit-codec.ts` exposes readable Markdown / strict multipart YAML while
+  retaining opaque attachments. `session-message-delete.ts` plans deletion and
+  linked tool-call/result changes before confirmation.
+- Preserve AgentSession edit/delete snapshot guards, mutation admission barriers,
+  advisor resets and provider replay/signature invalidation.
+- Keep SessionManager `rewriteEntryAtomically(..., guardJournal)` and
+  `deleteMessagesAtomically`: guarded publication, failure rollback, retained-child
+  reparenting, `activeLeafId` repair, index rebuilding and persisted active leaf.
+- Tree AND default double-Escape rewind selectors expose `onEdit` / `onDelete`;
+  Ctrl+G edits externally, `app.message.delete` defaults to Ctrl+Delete and asks
+  for confirmation. Reopen selected/filter state and refresh the base transcript.
+- Verify `agent-session-message-edit.test.ts`, `agent-session-message-delete.test.ts`,
+  `session/session-edit-codec.test.ts`, `selector-controller-message-edit.test.ts`,
+  input-controller routing and both native selector suites. See the checklist's
+  selected-message section for commands and required runtime smoke.
+
+### Post-merge local message packing
+
+- `/compact-merge [target]` combines cloned-prefix shake with local text packing.
+  Preserve `compact-merge.ts` / `compact-merge-types.ts`, guarded atomic append,
+  recovery artifacts and original journal entries. Recent complete turns/media
+  and tool pairing remain protected; unrecoverable archives are refused.
+- Preserve explicit message-count error detection and guidance without changing
+  provider fallback ownership. Register the command in both lifecycle dispatch
+  and print-mode local-command allowlist.
+- Local merge uses the standard post-commit maintenance lifecycle, including
+  atomic eval-state snapshots, try-shake/native-failure resets and extension
+  events. Do not reintroduce a partial hand-written cache-reset sequence.
+- Verify planner, recovery and slash-command compact-merge suites plus a real
+  local wire-count/reopen smoke, never a live inference request.
+
+### Post-merge explicit Snapcompact removal
+
+- `/shake snapcompact-images` strips stored frame archives and reader variants,
+  preserving text edges and full recovery artifacts without an LLM call.
+- Keep `drop-snapcompact-images.ts`, guarded session rewrite, frame byte recovery,
+  rollback and post-removal reader guards. Do not silently broaden it to user
+  attachments or packed source images; do not recreate frames on model switch.
+- Verify the agent-session and slash-command drop-snapcompact-images suites.
+
 ### Merge-sensitive seams (v18.12.6)
 
 - Preserve `inferenceBaseUrl` while adopting advertised reasoning ladders in custom discovery.

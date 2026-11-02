@@ -235,7 +235,7 @@ function compactionNativeDetail(message: CompactionSummaryMessage): NativeChild[
 	const frames = message.images?.length ?? 0;
 	const caption =
 		frames > 0
-			? `Summary · ${frames} snapcompact frame${frames === 1 ? "" : "s"} attached`
+			? `Summary · ${frames} ${message.archiveKind === "messages" ? "source image" : "snapcompact frame"}${frames === 1 ? "" : "s"} attached`
 			: "Summary of the earlier conversation";
 	const detail: NativeChild[] = [text([span(caption, "dim")], { role: "omp.compaction.caption", key: "caption" })];
 	if (message.warning) detail.push(noticeRow("warning", message.warning, { key: "warning" }));
@@ -263,7 +263,9 @@ function compactionDetailMarkdown(message: CompactionSummaryMessage): string {
 				: "Compacted context";
 	const frameCount = message.images?.length ?? 0;
 	const frameNote =
-		frameCount > 0 ? `\n\n_${frameCount} snapcompact frame${frameCount === 1 ? "" : "s"} attached_` : "";
+		frameCount > 0
+			? `\n\n_${frameCount} ${message.archiveKind === "messages" ? "source image" : "snapcompact frame"}${frameCount === 1 ? "" : "s"} attached_`
+			: "";
 	const warningNote = message.warning ? `\n\n${theme.icon.warning} **Warning:** ${message.warning}` : "";
 	return `**${tokenLine}**${warningNote}\n\n${message.summary}${frameNote}`;
 }

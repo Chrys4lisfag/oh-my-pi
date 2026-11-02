@@ -6,7 +6,7 @@
  */
 
 /** Mode selector for `AgentSession.shake`. */
-export type ShakeMode = "elide" | "images" | "thinking";
+export type ShakeMode = "elide" | "images" | "thinking" | "snapcompact-images";
 
 /** Outcome of an `AgentSession.shake` run. */
 export interface ShakeResult {
@@ -15,7 +15,7 @@ export interface ShakeResult {
 	toolResultsDropped: number;
 	/** Large fenced/XML blocks dropped. */
 	blocksDropped: number;
-	/** Image blocks removed (images mode only). */
+	/** Image blocks removed, or stored Snapcompact frames including cached variants. */
 	imagesDropped?: number;
 	/** Thinking blocks dropped (thinking mode only). */
 	thinkingBlocksDropped?: number;
@@ -27,6 +27,12 @@ export interface ShakeResult {
 
 /** One-line operator summary of a {@link ShakeResult} (shared by TUI + ACP). */
 export function formatShakeSummary(result: ShakeResult): string {
+	if (result.mode === "snapcompact-images") {
+		const count = result.imagesDropped ?? 0;
+		return count === 0
+			? "No stored Snapcompact images found on this branch."
+			: `Dropped ${count} stored Snapcompact frame${count === 1 ? "" : "s"} (including cached variants). The imaged middle is no longer in active context; available text edges remain.${result.artifactId ? ` Recovery: artifact://${result.artifactId}.` : ""}`;
+	}
 	if (result.mode === "images") {
 		const n = result.imagesDropped ?? 0;
 		return n === 0

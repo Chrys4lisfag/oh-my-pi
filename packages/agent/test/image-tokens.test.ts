@@ -7,6 +7,7 @@ import {
 import { estimateImageTokens } from "@oh-my-pi/pi-agent-core/image-tokens";
 import type { Model, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { createCompactionSummaryMessage } from "../src/compaction/messages";
 
 /** Base64 PNG whose IHDR declares `width`x`height`; the pixel data is irrelevant to sizing. */
 function pngWithSize(width: number, height: number): string {
@@ -20,6 +21,24 @@ function pngWithSize(width: number, height: number): string {
 	bytes[25] = 6;
 	return bytes.toString("base64");
 }
+
+test("packed source images retain normal vision pricing instead of Snapcompact frame pricing", () => {
+	const model = getBundledModel("openai", "gpt-4.1")!;
+	const tokenizer = new Tokenizer(model);
+	const image = {
+		type: "image" as const,
+		data: pngWithSize(1000, 1000),
+		mimeType: "image/png",
+		detail: "low" as const,
+	};
+	const packed = createCompactionSummaryMessage("", 0, new Date(0).toISOString(), {
+		blocks: [image],
+		archiveKind: "messages",
+	});
+	const user: UserMessage = { role: "user", content: [image], timestamp: 0 };
+	expect(tokenizer.countMessage(packed)).toBe(tokenizer.countMessage(user));
+	expect(tokenizer.countMessage(packed)).toBe(tokenizer.imageTokens({ width: 1000, height: 1000 }, "low"));
+});
 
 describe("estimateImageTokens", () => {
 	test("matches OpenAI's documented patch examples", () => {

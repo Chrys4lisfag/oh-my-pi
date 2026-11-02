@@ -447,6 +447,7 @@ export class InputController {
 					const focused = this.ctx.ui.getFocused();
 					if (
 						focused instanceof HookEditorComponent ||
+						focused instanceof TreeSelectorComponent ||
 						focused === this.ctx.hookSelector ||
 						focused === this.ctx.hookInput
 					) {

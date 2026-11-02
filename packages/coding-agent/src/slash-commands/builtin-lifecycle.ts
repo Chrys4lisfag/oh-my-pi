@@ -10,6 +10,8 @@ import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-b
 import { continuesConversation } from "../modes/utils/conversation-position";
 import type { FreshSessionResult, HandoffResult } from "../session/agent-session";
 import { COMPACT_MODES, parseCompactArgs } from "../session/compact-modes";
+import { formatCompactMergeResult } from "../session/compact-merge-types";
+import { parseCompactMergeTarget } from "./helpers/compact-merge";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { toggleSessionPin } from "../session/session-pins";
@@ -53,7 +55,8 @@ function parseShakeMode(args: string): ShakeMode | { error: string } {
 	if (verb === "" || verb === "elide") return "elide";
 	if (verb === "images") return "images";
 	if (verb === "thinking") return "thinking";
-	return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
+	if (verb === "snapcompact-images") return "snapcompact-images";
+	return { error: `Unknown /shake mode "${verb}". Use elide, images, thinking, or snapcompact-images.` };
 }
 
 function parseTryShakeTokenAmount(value: string): number | undefined {
@@ -317,6 +320,55 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		},
 	},
 	{
+		name: "compact-merge",
+		icon: "compress",
+		description: "Locally shake old tool/assistant content and merge history to reduce message count",
+		acpInputHint: "[target-message-count]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			let target: number | undefined;
+			try {
+				target = parseCompactMergeTarget(command.args);
+			} catch (error) {
+				return usage(errorMessage(error), runtime);
+			}
+			const result = await runtime.session.compactMerge(target);
+			await runtime.output(formatCompactMergeResult(result));
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			const { ctx } = runtime;
+			clearSubmittedText(runtime);
+			const origin = runtime.followUp;
+			if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
+			if (origin && !continuesConversation(ctx.sessionManager, origin)) {
+				restoreDetachedDraft(ctx.editor, command.text, runtime.input?.images, runtime.input?.imageLinks);
+				ctx.showWarning("Conversation changed before /compact-merge ran; returned it to the editor");
+				return;
+			}
+			const session = ctx.session;
+			const file = session.sessionFile;
+			const sessionId = session.sessionId;
+			const leaf = session.sessionManager.getLeafId();
+			try {
+				const result = await session.compactMerge(parseCompactMergeTarget(command.args));
+				if (result.changed) await ctx.renderInitialMessages({ clearTerminalHistory: true });
+				ctx.showStatus(formatCompactMergeResult(result));
+				ctx.ui.requestRender();
+			} catch (error) {
+				if (
+					ctx.session === session &&
+					session.sessionId === sessionId &&
+					session.sessionFile === file &&
+					session.sessionManager.getLeafId() !== leaf
+				) {
+					await ctx.renderInitialMessages({ clearTerminalHistory: true });
+				}
+				ctx.showError(errorMessage(error));
+			}
+		},
+	},
+	{
 		name: "shake",
 		icon: "vibrate",
 		description: "Drop heavy content from context (tool results, large blocks)",
@@ -325,8 +377,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			{ name: "elide", description: "Strip tool results + large blocks (default)" },
 			{ name: "images", description: "Strip image blocks" },
 			{ name: "thinking", description: "Drop all thinking blocks" },
+			{
+				name: "snapcompact-images",
+				description: "Remove Snapcompact frames; save recovery data and retain text edges",
+			},
 		],
-		acpInputHint: "[elide|images|thinking]",
+		acpInputHint: "[elide|images|thinking|snapcompact-images]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			const mode = parseShakeMode(command.args);

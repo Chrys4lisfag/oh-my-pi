@@ -1205,6 +1205,8 @@ export interface UserMessage {
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */
 	historyRewriteAt?: number;
+	/** Runtime provenance of images carried by rewritten history, not a provider wire field. */
+	historyArchiveKind?: "snapcompact" | "messages";
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */

@@ -205,6 +205,52 @@ Including `shake` in `compaction.methodOrder` performs an inline, local reductio
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
+#### Remove stored Snapcompact images
+
+Run `/shake snapcompact-images` to remove stored Snapcompact frames on the active
+branch, including cached alternate-reader frames. This is deliberately lossy for
+the live prompt: the imaged middle is omitted, while the existing plain-text
+head and tail remain. A recovery artifact is saved before changing the session
+and contains the original archived source and frame bytes.
+
+The rewrite persists across resume and model changes. It does not delete shared
+blob files, ordinary attached images, or source images preserved by
+`/compact-merge`. It also does not disable future automatic Snapcompact runs or
+inline imaging settings. No model call or new image rendering occurs.
+
+Use `/shake images` for ordinary message attachments. For non-interactive use:
+`omp --resume <file> -p "/shake snapcompact-images"`.
+
+### Local shake and message packing
+
+`/compact-merge [target-message-count]` is a local escape hatch for gateways that
+limit the number of history messages independently of token context size.
+It does not call a model or generate images.
+
+The pass prefers the manual shake preset's 4,000-token tail, extended to
+complete user turns, rather than `/compact`'s `compaction.keepRecentTokens`
+summarization budget. That preference yields when it would leave no older
+prefix to pack or exceed the message target; the newest complete user turn
+still remains intact. It elides older tool output and large assistant blocks,
+removes archived assistant thinking, then packs older turns into a labelled
+archive containing text and preserved source images. Original session
+entries remain available in the tree; a persisted compaction boundary selects
+the archive plus retained recent messages for future requests. The command
+reports shaken content separately from combined messages.
+
+The default target is 600, reduced to 75% of a detected numeric message cap
+when smaller. An explicit target overrides that choice. Counts are reported as
+a conservative estimate unless an exact wire conversion was measured. Recent
+tool exchanges are never split; an irreducible tail or token overflow is
+refused rather than silently discarded.
+
+Packing does not make an image-bearing request text-only by deleting images.
+Ordinary source images are preserved in order inside the archive, including
+blob-backed images after restarting or packing again; they still require vision
+support. A Snapcompact archive can be restored as text only when its retained
+source is available. Unsupported opaque media causes an actionable refusal.
+Changing automatic compaction preferences is separate from this one-off command.
+
 ### Snapcompact method
 
 Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarization call with a local, deterministic archival pass (`compact` from `@oh-my-pi/snapcompact`):

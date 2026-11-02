@@ -23,7 +23,8 @@
  * filter (typing narrows the current path to matching items; Esc leaves the
  * filter with the selection kept), Enter rewinds to the outlined item, A loads
  * earlier turns without changing selection (stepping above the oldest replayed
- * turn loads them too), Esc cancels.
+ * turn loads them too), the external-editor binding edits the outlined entry,
+ * Esc cancels.
  *
  * In a TSP terminal (Tern) the same replay is a page, not a sheet: a screen
  * surface of the transcript's own blocks with `pick`/`drop` marks in place of
@@ -55,6 +56,7 @@ import { padToWidth } from "../render/utils";
 import { expandKeyHint } from "../render/render-utils";
 import { formatKeyHint, formatKeyHints } from "../app-keybindings";
 import { editorKey, editorKeys } from "../chrome/keybinding-hints";
+import { getKeybindings } from "../keybindings";
 import {
 	appendOutlineEntries,
 	type ComposedColumn,
@@ -96,6 +98,10 @@ export interface RewindSelectorDeps {
 	/** Rewind the session to `entryId` (a message entry anywhere in the tree). */
 	onSelect: (entryId: string) => void;
 	onCancel: () => void;
+	onEdit?: (entryId: string) => void;
+	onDelete?: (entryId: string) => void;
+	initialSelectedEntryId?: string;
+	initialFilter?: string;
 }
 
 /** Lazily built transcript column for one alternate branch. */
@@ -234,19 +240,61 @@ export class RewindSelectorComponent implements Component {
 		private readonly deps: RewindSelectorDeps,
 	) {
 		this.#entries = entries;
-		const tail = recentTranscriptEntries(entries);
+		const tail =
+			deps.initialSelectedEntryId !== undefined || deps.initialFilter !== undefined
+				? entries
+				: recentTranscriptEntries(entries);
 		this.#truncated = tail.length < entries.length;
 		this.#builder = this.#replay(tail);
 		this.#selected = Math.max(0, this.#targets.length - 1);
+		if (deps.initialSelectedEntryId !== undefined) {
+			const restored = this.#targets.findIndex(target => target.entryId === deps.initialSelectedEntryId);
+			if (restored >= 0) this.#selected = restored;
+		}
 		this.#browser = new TranscriptBrowser({
 			getHeight: () => this.deps.ui.terminal?.rows || process.stdout.rows || 40,
 			frame: context => this.#frame(context.contentWidth),
 		});
+		if (deps.initialFilter !== undefined) {
+			this.#openFilter();
+			this.#filterInput!.setValue(deps.initialFilter);
+			this.#filterChanged();
+		}
 	}
 
 	/** Number of selectable rewind points on the current path; hosts skip mounting when zero. */
 	get targetCount(): number {
 		return this.#targets.length;
+	}
+
+	getSelectedEntryId(): string | undefined {
+		return this.#outlinedTarget()?.entryId;
+	}
+
+	getFilterQuery(): string | undefined {
+		return this.#filter;
+	}
+
+	#editSelected(): void {
+		if (this.#filter !== undefined && !this.#filterMatches().includes(this.#selected)) return;
+		const target = this.#outlinedTarget();
+		if (target) this.deps.onEdit?.(target.entryId);
+	}
+
+	#deleteSelected(): void {
+		if (this.#filter !== undefined && !this.#filterMatches().includes(this.#selected)) return;
+		const target = this.#outlinedTarget();
+		if (target) this.deps.onDelete?.(target.entryId);
+	}
+
+	#editHint(): string {
+		const key = this.deps.onEdit ? editorKey("app.editor.external") : "";
+		return key ? `${key} edit message  ` : "";
+	}
+
+	#deleteHint(): string {
+		const key = this.deps.onDelete ? editorKey("app.message.delete") : "";
+		return key ? `${key} delete message  ` : "";
 	}
 
 	#newBuilder(): ChatTranscriptBuilder {
@@ -383,6 +431,14 @@ export class RewindSelectorComponent implements Component {
 				}
 				return true;
 			});
+			return;
+		}
+		if (this.deps.onEdit && getKeybindings().matches(data, "app.editor.external")) {
+			this.#editSelected();
+			return;
+		}
+		if (this.deps.onDelete && getKeybindings().matches(data, "app.message.delete")) {
+			this.#deleteSelected();
 			return;
 		}
 		if (this.#filter !== undefined) {
@@ -534,11 +590,14 @@ export class RewindSelectorComponent implements Component {
 
 	/** The query changed; keep the selection when it still matches, else rest on the newest match above it. */
 	#filterChanged(): void {
-		const matches = this.#filterMatches();
+		this.#selectFilterMatch(this.#filterMatches());
+		this.deps.requestRender();
+	}
+
+	#selectFilterMatch(matches: readonly number[]): void {
 		if (!matches.includes(this.#selected)) {
 			this.#selected = matches.findLast(index => index < this.#selected) ?? matches.at(-1) ?? this.#selected;
 		}
-		this.deps.requestRender();
 	}
 
 	#stepFiltered(delta: -1 | 1, userTurnsOnly: boolean): void {
@@ -727,6 +786,7 @@ export class RewindSelectorComponent implements Component {
 		if (filter !== undefined) {
 			// Only the matching turns of the current path, like the filtered frame.
 			const matches = this.#filterMatches();
+			this.#selectFilterMatch(matches);
 			for (const index of matches) {
 				const target = this.#targets[index]!;
 				const picked = index === this.#selected;
@@ -859,6 +919,12 @@ export class RewindSelectorComponent implements Component {
 		const title = text([span(`${theme.icon.rewind} `, "accent"), span("Rewind", "strong")], { wrap: "none" });
 		const upDown = actionHint(["tui.select.up", "tui.select.down"], "step");
 		const rewind = actionButton("Rewind here", "rewind", { keys: "enter", tone: "accent" });
+		const edit = this.deps.onEdit
+			? actionButton("Edit message", "edit-message", { keys: getKeybindings().getKeys("app.editor.external")[0] })
+			: null;
+		const remove = this.deps.onDelete
+			? actionButton("Delete message", "delete-message", { keys: getKeybindings().getKeys("app.message.delete")[0] })
+			: null;
 		let children: NativeChild[];
 		if (filter === undefined) {
 			const column = columns[this.#activeVariant - 1];
@@ -873,7 +939,13 @@ export class RewindSelectorComponent implements Component {
 					{ keys: ["f"], label: "filter" },
 					this.#truncated ? { keys: ["a"], label: "earlier turns" } : undefined,
 				]),
-				actionBar([null, actionButton("Cancel", "cancel", { keys: "escape" }), rewind]),
+				actionBar([
+					null,
+					actionButton("Cancel", "cancel", { keys: "escape" }),
+					...(edit ? [edit] : []),
+					...(remove ? [remove] : []),
+					rewind,
+				]),
 			];
 		} else {
 			const matches = this.#filterMatches();
@@ -890,7 +962,13 @@ export class RewindSelectorComponent implements Component {
 					{ wrap: "none" },
 				),
 				hintsRow([upDown, { keys: ["left", "right"], label: "user turns" }]),
-				actionBar([null, actionButton("Show all", "cancel", { keys: "escape" }), rewind]),
+				actionBar([
+					null,
+					actionButton("Show all", "cancel", { keys: "escape" }),
+					...(edit ? [edit] : []),
+					...(remove ? [remove] : []),
+					rewind,
+				]),
 			];
 		}
 		const root = node("row", { role: "omp.rewind.bar", gap: "md", align: "center", wrap: true }, children);
@@ -905,6 +983,10 @@ export class RewindSelectorComponent implements Component {
 		if (event.act === "rewind") {
 			if (filtering) this.#selectFiltered();
 			else this.#selectOutlined();
+		} else if (event.act === "edit-message") {
+			this.#editSelected();
+		} else if (event.act === "delete-message") {
+			this.#deleteSelected();
 		} else if (event.act === "cancel") {
 			if (filtering) this.#closeFilter();
 			else this.deps.onCancel();
@@ -944,7 +1026,7 @@ export class RewindSelectorComponent implements Component {
 		const upDown = editorKeys("tui.select.up", "tui.select.down");
 		const leftRight = formatKeyHints(["left", "right"]);
 		const lateral = columns.length > 0 ? `${leftRight} branches` : `${leftRight} user turns`;
-		const keys = `${upDown} step  ${lateral}  ${formatKeyHint("f")} filter  ${formatKeyHint("enter")} rewind  ${this.#truncated ? `${formatKeyHint("a")} earlier turns  ` : ""}${expandKeyHint()} expand  ${editorKey("tui.select.cancel")} cancel`;
+		const keys = `${upDown} step  ${lateral}  ${formatKeyHint("f")} filter  ${formatKeyHint("enter")} rewind  ${this.#editHint()}${this.#deleteHint()}${this.#truncated ? `${formatKeyHint("a")} earlier turns  ` : ""}${expandKeyHint()} expand  ${editorKey("tui.select.cancel")} cancel`;
 		return {
 			header: [this.#header()],
 			body: {
@@ -966,6 +1048,7 @@ export class RewindSelectorComponent implements Component {
 		contentWidth: number,
 	): TranscriptBrowserFrame {
 		const matches = this.#filterMatches();
+		this.#selectFilterMatch(matches);
 		const rows: (readonly string[])[] = [];
 		const targets: OutlineTarget[] = [];
 		for (const index of matches) {
@@ -982,7 +1065,7 @@ export class RewindSelectorComponent implements Component {
 				? theme.fg("error", "no matches")
 				: theme.fg("dim", `${selected >= 0 ? selected + 1 : "-"}/${matches.length}`);
 		const upDown = editorKeys("tui.select.up", "tui.select.down");
-		const keys = `${upDown} step  ${formatKeyHints(["left", "right"])} user turns  ${formatKeyHint("enter")} rewind  ${editorKey("tui.select.cancel")} show all`;
+		const keys = `${upDown} step  ${formatKeyHints(["left", "right"])} user turns  ${formatKeyHint("enter")} rewind  ${this.#editHint()}${this.#deleteHint()}${editorKey("tui.select.cancel")} show all`;
 		return {
 			header: [this.#header()],
 			body: {

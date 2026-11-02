@@ -294,7 +294,12 @@ async function runPrintModeCore(
 	// behavior of every undispatched command.
 	// Matched with the dispatcher's own parser, so `/compact:focus` and
 	// `/compact focus` are treated alike; `/mcp` dispatches only `reauth`.
-	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = { compact: true, handoff: true, retry: true };
+	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = {
+		compact: true,
+		"compact-merge": true,
+		handoff: true,
+		retry: true,
+	};
 	/**
 	 * Dispatch a CLI-authored message as a local command, if it is one.
 	 * Only CLI-authored input (`messages`, the positional/-p args) is ever
@@ -311,7 +316,9 @@ async function runPrintModeCore(
 			parsed !== null &&
 			(parsed.name === "mcp"
 				? parseSubcommand(parsed.args).verb === "reauth"
-				: Object.hasOwn(PRINT_DISPATCHED_COMMANDS, parsed.name));
+				: parsed.name === "shake"
+					? parseSubcommand(parsed.args).verb === "snapcompact-images"
+					: Object.hasOwn(PRINT_DISPATCHED_COMMANDS, parsed.name));
 		if (!dispatched) return false;
 		// `/retry` schedules its model turn outside `promptTurn`
 		// (`session.retry()` posts the continuation as a post-prompt task),

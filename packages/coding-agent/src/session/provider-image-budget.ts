@@ -419,6 +419,7 @@ export function capArchiveFrameBytes(context: Context, model: Model): Context {
 	let messages: Message[] | undefined;
 	for (let index = 0; index < context.messages.length; index++) {
 		const message = context.messages[index];
+		if (message.role === "user" && message.historyArchiveKind === "messages") continue;
 		if (message.role !== "user" || message.historyRewriteAt === undefined || !Array.isArray(message.content)) {
 			continue;
 		}

@@ -17,6 +17,8 @@ import { cfgProfilesActive, cfgProfilesItems } from "../src/config/profile-setti
 import { cfgDefaultThinkingLevel } from "../src/session/settings";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-tui/keybindings";
 
 type FakeEditor = {
 	onEscape?: () => void;
@@ -1686,6 +1688,46 @@ describe("InputController global tool-output expand (ctrl+o)", () => {
 
 		expect(dispatchInput(listeners, CTRL_O)).toBeUndefined();
 		expect(ctx.toolOutputExpanded).toBe(false);
+	});
+
+	it("lets the tree edit its selected message instead of opening the prompt editor", async () => {
+		const { listeners, setFocused } = await setup();
+		const previous = getKeybindings();
+		setKeybindings(KeybindingsManager.inMemory());
+		try {
+			const edited: string[] = [];
+			const tree: SessionTreeNode[] = [
+				{
+					entry: {
+						id: "root",
+						type: "message",
+						parentId: null,
+						timestamp: new Date().toISOString(),
+						message: { role: "user", content: "Existing message", timestamp: Date.now() },
+					},
+					children: [],
+				},
+			];
+			const selector = new TreeSelectorComponent(
+				tree,
+				"root",
+				20,
+				() => {},
+				() => {},
+				undefined,
+				"default",
+				undefined,
+				{
+					onEdit: id => edited.push(id),
+				},
+			);
+			setFocused(selector);
+			expect(dispatchInput(listeners, "\x07")).toBeUndefined();
+			selector.handleInput("\x07");
+			expect(edited).toEqual(["root"]);
+		} finally {
+			setKeybindings(previous);
+		}
 	});
 
 	it("honors a remapped expand key while the tree selector has focus", async () => {

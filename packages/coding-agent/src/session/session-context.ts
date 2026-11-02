@@ -18,6 +18,7 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { compactMergeHistoryBlocks, getCompactMergeArchive } from "./compact-merge-archive";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import {
 	type CompactionEntry,
@@ -471,7 +472,11 @@ export function buildSessionContext(
 						entry.timestamp,
 						{
 							shortSummary: active ? entry.shortSummary : SUPERSEDED_COMPACTION_SHORT_SUMMARY,
-							blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
+							blocks: active
+								? (compactMergeHistoryBlocks(entry.preserveData, options?.resolveFrameData) ??
+									snapcompactHistoryBlocksForContext(snapcompactArchive, options))
+								: undefined,
+							archiveKind: active && getCompactMergeArchive(entry.preserveData) ? "messages" : undefined,
 							warning: entry.warning,
 							method: entry.method,
 							tokensAfter: entry.tokensAfter,
@@ -553,7 +558,10 @@ export function buildSessionContext(
 			{
 				shortSummary: compaction.shortSummary,
 				providerPayload,
-				blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
+				blocks:
+					compactMergeHistoryBlocks(compaction.preserveData, options?.resolveFrameData) ??
+					snapcompactHistoryBlocksForContext(snapcompactArchive, options),
+				archiveKind: getCompactMergeArchive(compaction.preserveData) ? "messages" : undefined,
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,

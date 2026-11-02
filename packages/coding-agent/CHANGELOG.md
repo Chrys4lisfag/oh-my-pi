@@ -4,6 +4,10 @@
 
 ### Added
 
+- Added Ctrl+G external editing for selected tree/rewind messages, saving readable edits to live context and session history without branching.
+- Added confirmed Ctrl+Delete removal of selected tree/rewind messages from memory and saved history, preserving later branches and tool-call consistency.
+- Added `/compact-merge [target]` to locally shake older tool/assistant content and combine history for provider message-count limits, retaining recovery data.
+- Added `/shake snapcompact-images` to remove stored Snapcompact frames while saving recovery data and retaining available text edges.
 - Added `replace_global.bat` for Windows source builds with native-addon backups, verified executable replacement, and rollback on failure.
 
 ### Changed
@@ -14,6 +18,7 @@
 
 ### Fixed
 
+- Fixed `/compact-merge` being blocked by older images; source images now remain in the packed archive instead of protecting the entire remaining conversation.
 - Fixed external-editor return replaying long conversation histories during terminal resizes, including delayed Orca resizes after typing resumes.
 - Fallback failures now retain each provider/model and its error in the transcript, including after retries finish.
 - Fixed persistent headed browsers suppressing native password save/update prompts and autofill by launching with ordinary browser defaults and the OS credential store.

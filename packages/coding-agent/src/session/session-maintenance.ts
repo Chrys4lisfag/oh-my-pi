@@ -2745,7 +2745,21 @@ export class SessionMaintenance {
 						: this.#projectCompactedContextTokens(args),
 			},
 		);
-		this.#host.persistEvalStateContext();
+		return this.completeCommittedCompaction(entryId, args);
+	}
+
+	async completeCommittedCompaction(
+		entryId: string,
+		args: {
+			fromExtension: boolean;
+			advisorResetReason: string;
+			codexCompaction?: CodexCompactionContext;
+			detachExtensionEmit?: boolean;
+			evalStatePersisted?: boolean;
+			beforeExtensionEmit?: () => void;
+		},
+	): Promise<CompactionEntry | undefined> {
+		if (!args.evalStatePersisted) this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; native compaction gets a fresh try.
 		this.#failedNativeSpeculation = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
@@ -2767,6 +2781,7 @@ export class SessionMaintenance {
 		const savedCompactionEntry = newEntries.find(e => e.type === "compaction" && e.id === entryId) as
 			| CompactionEntry
 			| undefined;
+		args.beforeExtensionEmit?.();
 		if (this.#host.extensionRunner && savedCompactionEntry) {
 			const compactEmit = this.#host.extensionRunner.emit({
 				type: "session_compact",
@@ -5096,14 +5111,16 @@ export class SessionMaintenance {
 		const details = entry.details as Partial<snapcompact.CompactionDetails> | undefined;
 		// The stored variant, the original when it carries no reasoning, else the
 		// text-only form without frames.
-		const readableView = () =>
-			snapcompact.viewWithoutThinking(
-				entry.summary,
-				archive,
-				Array.isArray(details?.readFiles) && Array.isArray(details?.modifiedFiles)
-					? { readFiles: details.readFiles, modifiedFiles: details.modifiedFiles }
-					: undefined,
-			);
+		const readableView = (): snapcompact.ArchiveView =>
+			snapcompact.getPreservedArchive(entry.preserveData)
+				? snapcompact.viewWithoutThinking(
+						entry.summary,
+						archive,
+						Array.isArray(details?.readFiles) && Array.isArray(details?.modifiedFiles)
+							? { readFiles: details.readFiles, modifiedFiles: details.modifiedFiles }
+							: undefined,
+					)
+				: { summary: entry.summary, archive: { frames: [], totalChars: 0, truncatedChars: 0 } };
 		const archiveText = snapcompact.archiveSourceText(archive);
 		if (archive.withoutThinking || !snapcompact.summaryIncludesThinking(entry.summary) || !archiveText) {
 			return readableView();
@@ -5120,21 +5137,23 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
+		if (!snapcompact.getPreservedArchive(entry.preserveData)) return readableView();
 		const preserveData = entry.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
-		entry.preserveData = {
+		const updatedPreserveData = {
 			...preserveData,
 			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
 		};
+		entry.preserveData = updatedPreserveData;
 		try {
 			await this.#host.sessionManager.rewriteEntries();
 		} catch (error) {
-			entry.preserveData = preserveData;
+			if (entry.preserveData === updatedPreserveData) entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return view;
+		return snapcompact.getPreservedArchive(entry.preserveData) ? view : readableView();
 	}
 
 	/**

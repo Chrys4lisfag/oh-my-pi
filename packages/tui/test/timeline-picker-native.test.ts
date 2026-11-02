@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { TspKind, TspPickerProps, TspProps } from "@oh-my-pi/pi-wire";
 import type { SessionMessageEntryLike } from "../src/chat/transcript-entry";
@@ -9,6 +9,8 @@ import { CopySelectorComponent } from "../src/overlays/copy-selector";
 import { type BranchVariantPath, RewindSelectorComponent } from "../src/overlays/rewind-selector";
 import { TreeSelectorComponent, type TreeSelectorNode } from "../src/overlays/tree-selector";
 import { initTheme, setTheme } from "../src/theme";
+import { KeybindingsManager } from "../src/app-keybindings";
+import { getKeybindings, setKeybindings } from "../src/keybindings";
 
 const pickerCx: DescribeContext = {
 	cols: 120,
@@ -81,13 +83,33 @@ const typeText = (component: { handleInput(data: string): void }, text: string) 
 };
 
 describe("rewind page", () => {
-	function rewind(deps: { selected?: string[]; cancelled?: { count: number }; siblings?: BranchVariantPath[] } = {}) {
+	let previousKeybindings = getKeybindings();
+	beforeEach(() => {
+		previousKeybindings = getKeybindings();
+		setKeybindings(KeybindingsManager.inMemory());
+	});
+	afterEach(() => setKeybindings(previousKeybindings));
+	function rewind(
+		deps: {
+			selected?: string[];
+			edited?: string[];
+			deleted?: string[];
+			cancelled?: { count: number };
+			siblings?: BranchVariantPath[];
+			initialSelectedEntryId?: string;
+			initialFilter?: string;
+		} = {},
+	) {
 		return new RewindSelectorComponent(transcript(), {
 			ui,
 			cwd: "/tmp",
 			requestRender: () => {},
 			siblingPaths: id => (id === "u2" ? (deps.siblings ?? []) : []),
 			onSelect: id => deps.selected?.push(id),
+			onEdit: deps.edited ? id => deps.edited!.push(id) : undefined,
+			onDelete: deps.deleted ? id => deps.deleted!.push(id) : undefined,
+			initialSelectedEntryId: deps.initialSelectedEntryId,
+			initialFilter: deps.initialFilter,
 			onCancel: () => {
 				if (deps.cancelled) deps.cancelled.count++;
 			},
@@ -235,6 +257,243 @@ describe("rewind page", () => {
 		selector.handleInput("\r");
 		expect(selected).toEqual(["u3"]);
 	});
+
+	test("Ctrl+G and the edit button edit the selected target without rewinding", () => {
+		const edited: string[] = [];
+		const selected: string[] = [];
+		const selector = rewind({ edited, selected, initialSelectedEntryId: "a2" });
+		try {
+			selector.handleInput("\x07");
+			selector.handleNativeEvent({ type: "action", key: "edit-message", act: "edit-message", mods: [] });
+			expect(edited).toEqual(["a2", "a2"]);
+			expect(selected).toEqual([]);
+			expect(selector.getSelectedEntryId()).toBe("a2");
+			expect(JSON.stringify(selector.describe(pickerCx))).toContain("Edit message");
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("restores filter selection and ignores edits when no filtered target matches", () => {
+		const edited: string[] = [];
+		const selector = rewind({ edited, initialSelectedEntryId: "u2", initialFilter: "thanks" });
+		setNativeRendering(true);
+		try {
+			selector.describeScreen(pickerCx);
+			selector.handleInput("\x07");
+			expect(edited).toEqual(["u2"]);
+			expect(selector.getFilterQuery()).toBe("thanks");
+			typeText(selector, "zzz");
+			selector.handleInput("\x07");
+			selector.handleNativeEvent({ type: "action", key: "edit-message", act: "edit-message", mods: [] });
+			expect(edited).toEqual(["u2"]);
+		} finally {
+			setNativeRendering(false);
+			selector.dispose();
+		}
+	});
+
+	test("edits the selected sibling without navigating to its branch", () => {
+		const edited: string[] = [];
+		const selected: string[] = [];
+		const selector = rewind({
+			edited,
+			selected,
+			siblings: [
+				{
+					rootId: "u3",
+					entries: [entry("u3", "a2", user("alternate"))],
+				},
+			],
+		});
+		try {
+			selector.handleInput(RIGHT);
+			selector.handleInput("\x07");
+			expect(edited).toEqual(["u3"]);
+			expect(selected).toEqual([]);
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("restores an earlier entry outside the startup history tail", () => {
+		const entries = Array.from({ length: 100 }, (_, i) =>
+			entry(`u${i}`, i === 0 ? null : `u${i - 1}`, user(`turn ${i}`)),
+		);
+		const edited: string[] = [];
+		const selector = new RewindSelectorComponent(entries, {
+			ui,
+			cwd: "/tmp",
+			requestRender: () => {},
+			onSelect: () => {},
+			onCancel: () => {},
+			onEdit: id => edited.push(id),
+			initialSelectedEntryId: "u0",
+		});
+		try {
+			selector.handleInput("\x07");
+			expect(edited).toEqual(["u0"]);
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("edits the actual folded tool result record rather than the call's turn", () => {
+		const edited: string[] = [];
+		const selector = rewind({ edited });
+		try {
+			selector.handleInput(UP);
+			selector.handleInput(UP);
+			selector.handleInput("\x07");
+			expect(edited).toEqual(["t1"]);
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("respects remapped and unbound external-editor keys", () => {
+		const edited: string[] = [];
+		const selector = rewind({ edited });
+		try {
+			setKeybindings(KeybindingsManager.inMemory({ "app.editor.external": "ctrl+x" }));
+			selector.handleInput("\x07");
+			expect(edited).toEqual([]);
+			selector.handleInput("\x18");
+			expect(edited).toEqual(["u2"]);
+			setKeybindings(KeybindingsManager.inMemory({ "app.editor.external": [] }));
+			selector.handleInput("\x07");
+			selector.handleInput("\x18");
+			expect(edited).toEqual(["u2"]);
+			selector.handleNativeEvent({ type: "action", key: "edit-message", act: "edit-message", mods: [] });
+			expect(edited).toEqual(["u2", "u2"]);
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("Ctrl+Delete and the native action delete the selected target without rewinding", () => {
+		const deleted: string[] = [];
+		const selected: string[] = [];
+		const selector = rewind({ deleted, selected, initialSelectedEntryId: "a2" });
+		try {
+			selector.handleInput("\x1b[3;5~");
+			selector.handleNativeEvent({ type: "action", key: "delete-message", act: "delete-message", mods: [] });
+			expect(deleted).toEqual(["a2", "a2"]);
+			expect(selected).toEqual([]);
+			expect(selector.getSelectedEntryId()).toBe("a2");
+			expect(JSON.stringify(selector.describe(pickerCx))).toContain("Delete message");
+			expect(Bun.stripANSI(selector.render(1000).join("\n"))).toContain("delete message");
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("deletes the selected sibling and folded result by their actual entry IDs", () => {
+		const deleted: string[] = [];
+		const selected: string[] = [];
+		const selector = rewind({
+			deleted,
+			selected,
+			siblings: [{ rootId: "u3", entries: [entry("u3", "a2", user("alternate"))] }],
+		});
+		try {
+			selector.handleInput(RIGHT);
+			selector.handleInput("\x1b[3;5~");
+			expect(deleted).toEqual(["u3"]);
+			selector.handleInput("\x1b[D");
+			selector.handleInput(UP);
+			selector.handleInput(UP);
+			selector.handleNativeEvent({ type: "action", key: "delete-message", act: "delete-message", mods: [] });
+			expect(deleted).toEqual(["u3", "t1"]);
+			expect(selected).toEqual([]);
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("honors remapped and unbound message-delete keys", () => {
+		const deleted: string[] = [];
+		setKeybindings(KeybindingsManager.inMemory({ "app.message.delete": "ctrl+x" }));
+		const selector = rewind({ deleted });
+		try {
+			selector.handleInput("\x1b[3;5~");
+			expect(deleted).toEqual([]);
+			selector.handleInput("\x18");
+			expect(deleted).toEqual(["u2"]);
+			setKeybindings(KeybindingsManager.inMemory({ "app.message.delete": [] }));
+			selector.handleInput("\x1b[3;5~");
+			selector.handleInput("\x18");
+			expect(deleted).toEqual(["u2"]);
+			expect(Bun.stripANSI(selector.render(1000).join("\n"))).not.toContain("delete message");
+			selector.handleNativeEvent({ type: "action", key: "delete-message", act: "delete-message", mods: [] });
+			expect(deleted).toEqual(["u2", "u2"]);
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	test("omits deletion controls when no deletion callback is provided", () => {
+		const selected: string[] = [];
+		const selector = rewind({ selected });
+		try {
+			selector.handleInput("\x1b[3;5~");
+			selector.handleNativeEvent({ type: "action", key: "delete-message", act: "delete-message", mods: [] });
+			expect(selected).toEqual([]);
+			expect(JSON.stringify(selector.describe(pickerCx))).not.toContain("Delete message");
+			expect(Bun.stripANSI(selector.render(1000).join("\n"))).not.toContain("delete message");
+		} finally {
+			selector.dispose();
+		}
+	});
+
+	for (const native of [false, true]) {
+		test(`deletes only filtered matches and preserves search editing (${native ? "native" : "ANSI"})`, () => {
+			const deleted: string[] = [];
+			setNativeRendering(native);
+			const selector = rewind({ deleted, initialSelectedEntryId: "u2", initialFilter: "thanks" });
+			try {
+				if (native) selector.describeScreen(pickerCx);
+				else selector.render(120);
+				selector.handleInput("\x7f");
+				expect(selector.getFilterQuery()).toBe("thank");
+				selector.handleInput("\x02");
+				selector.handleInput("\x1b[3~");
+				expect(selector.getFilterQuery()).toBe("than");
+				expect(deleted).toEqual([]);
+				selector.handleInput("\x1b[3;5~");
+				expect(deleted).toEqual([]);
+				typeText(selector, "ks");
+				expect(selector.getFilterQuery()).toBe("thanks");
+				selector.handleInput("\x1b[3;5~");
+				expect(deleted).toEqual(["u2"]);
+				typeText(selector, "zzz");
+				selector.handleInput("\x1b[3;5~");
+				selector.handleNativeEvent({ type: "action", key: "delete-message", act: "delete-message", mods: [] });
+				expect(deleted).toEqual(["u2"]);
+			} finally {
+				selector.dispose();
+				setNativeRendering(false);
+			}
+		});
+	}
+
+	for (const native of [false, true]) {
+		test(`restored filter selects a remaining match after edited text stops matching (${native ? "native" : "ANSI"})`, () => {
+			const edited: string[] = [];
+			setNativeRendering(native);
+			const selector = rewind({ edited, initialSelectedEntryId: "u1", initialFilter: "thanks" });
+			try {
+				if (native) selector.describeScreen(pickerCx);
+				else selector.render(120);
+				selector.handleInput("\x07");
+				expect(edited).toEqual(["u2"]);
+				expect(selector.getFilterQuery()).toBe("thanks");
+			} finally {
+				selector.dispose();
+				setNativeRendering(false);
+			}
+		});
+	}
 });
 
 describe("copy picker", () => {

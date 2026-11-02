@@ -203,6 +203,89 @@ Do not replace this with a global `preserve` setting or full-ledger Ctrl+G redra
 Verify `history-frame-plan` and native backend handoff tests plus real ConPTY
 output capture; assert all committed rows survive and normal later resizes work.
 
+### Selected message editing and deletion
+
+Preserve `session-edit-codec.ts` (Markdown / strict YAML with literal blocks and
+opaque attachment references) and `session-message-delete.ts` (linked-tool deletion
+planning). Keep the direct `yaml` dependency in the workspace catalog.
+
+`AgentSession.beginMessageEdit` / `commitMessageEdit` and `beginMessageDelete` /
+`commitMessageDelete` guard busy state, session identity, stale snapshots and
+concurrent admission. Commit through `SessionManager.rewriteEntryAtomically`;
+deletion uses `deleteMessagesAtomically` and the `guardJournal` fence, not
+`discardEntryDurably` (which can leave the message in an inactive branch).
+Retain rollback on publish failure, branch reparenting, `activeLeafId` repair,
+index rebuild and durable leaf selection. Validate compaction/summary references
+before deletion; confirmation must disclose linked tool and label changes.
+
+After mutation rebuild live agent context, invalidate provider replay/signatures
+where necessary, and reset advisor runtimes. Do not rerun tools or silently
+regenerate summaries. Preserve unchanged/cancelled edits as disk no-ops and keep
+the edited draft available when parsing or a newly busy session prevents saving.
+
+Wire `onEdit` / `onDelete` into BOTH `TreeSelectorComponent` and
+`RewindSelectorComponent` (the default double-Escape view). Keep Ctrl+G routed
+to the focused selector rather than the prompt editor, and register
+`app.message.delete` as Ctrl+Delete with configurable/unbound semantics.
+Preserve native actions, label/search input, selector state after reopening,
+confirmation before deletion, and base-transcript refresh after a saved change.
+External editing must use the history-preserving terminal handoff above.
+
+```sh
+bun test packages/coding-agent/test/agent-session-message-edit.test.ts packages/coding-agent/test/agent-session-message-delete.test.ts
+bun test packages/coding-agent/test/session/session-edit-codec.test.ts packages/coding-agent/test/selector-controller-message-edit.test.ts packages/coding-agent/test/input-controller-keybindings.test.ts packages/tui/test/selector-picker-native.test.ts packages/tui/test/timeline-picker-native.test.ts
+```
+
+Also smoke an actual editor subprocess and reopen the resulting JSONL; verify
+the real selector action and that deletion keeps later messages and branches.
+
+### Local message-count compaction
+
+Preserve `compact-merge-types.ts`, the pure `compact-merge.ts` planner, and
+`AgentSession.compactMerge`: clone-only tool/assistant shaking followed by
+role-labelled text packing, with recovery artifacts and one guarded atomic
+compaction append. Original journal entries remain untouched.
+Append the eval-state snapshot within that atomic batch, then use maintenance's
+shared `completeCommittedCompaction` to refresh context, reset checkpoints and
+native-failure state, and emit `session_compact` exactly once. Release local
+mutation guards before awaiting extension hooks so they can append context
+without deadlocking; hook failures do not undo an already committed boundary.
+Refresh the TUI even when a post-commit hook reports an error.
+Keep recent complete turns and tool pairing. Ordinary images pack in ordered
+`compactMergeArchive.blocks` via `compact-merge-archive.ts`; never pin the whole
+remaining history because an image precedes the first retained user turn.
+Preserve blob refs on disk and hydrate via the session manager's image resolver.
+Keep `archiveKind: "messages"` / `historyArchiveKind` through runtime conversion
+so ordinary images use normal vision pricing, not Snapcompact frame eviction.
+Unknown opaque media remains protected. The 4K manual-shake tail is a preference:
+stop extending it when that would consume all history or exceed the count budget.
+Legitimate dangling calls are stripped by the normal context projection.
+Explicit count errors suggest `/compact-merge` after provider fallback, without
+automatically invoking LLM compaction for that count-only failure.
+Keep lifecycle TUI/ACP/RPC registration and the print-mode local-command allowlist.
+
+```sh
+bun test packages/coding-agent/test/agent-session-compact-merge-lifecycle.test.ts packages/coding-agent/test/compact-merge-planner.test.ts packages/coding-agent/test/compact-merge-media.test.ts packages/coding-agent/test/compact-merge-error-recovery.test.ts packages/coding-agent/test/slash-commands/compact-merge.test.ts packages/coding-agent/test/session/provider-image-budget.test.ts packages/agent/test/image-tokens.test.ts
+```
+
+Smoke actual local Chat Completions conversion before/after, zero model calls,
+reopened session equivalence and original branch-entry preservation.
+
+### Explicit Snapcompact frame removal
+
+Preserve `/shake snapcompact-images`, `drop-snapcompact-images.ts` and the
+guarded `AgentSession.dropSnapcompactImages` rewrite. Save a recovery artifact
+with real frame bytes before removing archive state, including cached
+`withoutThinking` variants. Keep text edges, never expand full source into the
+active prompt, and leave ordinary/source images and unrelated preserveData alone.
+Use the journal freshness fence and rollback; refresh model context and usage.
+Reader renders finishing after removal must not recreate the deleted archive.
+Keep TUI/ACP/RPC parsing plus explicit print-mode dispatch for this subcommand.
+
+```sh
+bun test packages/coding-agent/test/agent-session-drop-snapcompact-images.test.ts packages/coding-agent/test/slash-commands/drop-snapcompact-images.test.ts packages/coding-agent/test/slash-commands/shake.test.ts
+```
+
 ### `packages/coding-agent/src/session/session-maintenance.ts`
 
 Take upstream's full ordered maintenance dispatcher, including retries,

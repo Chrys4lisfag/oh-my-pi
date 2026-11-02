@@ -2374,7 +2374,7 @@ export class CommandController {
 			(result.imagesDropped ?? 0) +
 			(result.thinkingBlocksDropped ?? 0);
 		if (dropped === 0) {
-			this.ctx.showStatus("Nothing to shake.");
+			this.ctx.showStatus(formatShakeSummary(result));
 			return;
 		}
 		this.ctx.rebuildChatFromMessages();

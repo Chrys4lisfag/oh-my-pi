@@ -8,6 +8,7 @@ import {
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
+import { COMPACT_MERGE_ARCHIVE_KEY } from "./compact-merge-archive";
 import type { FileEntry } from "./session-entries";
 
 const MAX_PERSIST_CHARS = 500_000;
@@ -76,7 +77,11 @@ export function isExternalizableImagePosition(
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
 	if (!isImageDataPayload(value)) return false;
-	return (key === TEXT_CONTENT_KEY && isImageBlock(value)) || key === "images" || key === SNAPCOMPACT_FRAMES_KEY;
+	return (
+		((key === TEXT_CONTENT_KEY || key === "blocks") && isImageBlock(value)) ||
+		key === "images" ||
+		key === SNAPCOMPACT_FRAMES_KEY
+	);
 }
 
 function shouldExternalizeImagePayload(
@@ -144,6 +149,30 @@ function isSnapcompactArchiveSlot(
 	value: unknown,
 ): value is Record<string, unknown> {
 	return key === "preserveData" && childKey === SNAPCOMPACT_PRESERVE_KEY && isRecord(value);
+}
+
+function isCompactMergeArchiveSlot(
+	key: string | undefined,
+	childKey: string,
+	value: unknown,
+): value is Record<string, unknown> & { blocks: unknown[] } {
+	return (
+		key === "preserveData" && childKey === COMPACT_MERGE_ARCHIVE_KEY && isRecord(value) && Array.isArray(value.blocks)
+	);
+}
+
+function persistCompactMergeArchive(
+	archive: Record<string, unknown> & { blocks: unknown[] },
+	blobStore: BlobStore,
+): Record<string, unknown> {
+	let changed = false;
+	const blocks = archive.blocks.map(block => {
+		if (!isExternalizableImagePosition(block, "blocks")) return block;
+		const persisted = truncateForPersistence(block, blobStore, "blocks");
+		if (persisted !== block) changed = true;
+		return persisted;
+	});
+	return changed ? { ...archive, blocks } : archive;
 }
 
 /**
@@ -295,9 +324,11 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 				changed = true;
 				continue;
 			}
-			const newValue = isSnapcompactArchiveSlot(key, childKey, value)
-				? persistSnapcompactArchive(value, blobStore)
-				: truncateForPersistence(value, blobStore, childKey);
+			const newValue = isCompactMergeArchiveSlot(key, childKey, value)
+				? persistCompactMergeArchive(value, blobStore)
+				: isSnapcompactArchiveSlot(key, childKey, value)
+					? persistSnapcompactArchive(value, blobStore)
+					: truncateForPersistence(value, blobStore, childKey);
 			if (newValue !== value) changed = true;
 			entries.push([childKey, newValue]);
 		}
@@ -376,6 +407,10 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 		for (const childKey in obj) {
 			if (!Object.hasOwn(obj, childKey)) continue;
 			const value = (obj as Record<string, unknown>)[childKey];
+			if (isCompactMergeArchiveSlot(key, childKey, value)) {
+				if (value.blocks.some(block => shouldExternalizeImagePayload(block, "blocks"))) return true;
+				continue;
+			}
 			if (isSnapcompactArchiveSlot(key, childKey, value)) {
 				if (snapcompactArchiveNeedsRewrite(value)) return true;
 				continue;

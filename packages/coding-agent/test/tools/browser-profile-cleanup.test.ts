@@ -444,7 +444,7 @@ describe("shared Chromium session-restore state", () => {
 				expect(sessionsAtLaunch).toEqual([[path.basename(sessionFile)], [path.basename(sessionFile)]]);
 				expect(await Bun.file(sessionFile).text()).toBe("retained session fixture");
 				expect(await Bun.file(prefsFile).json()).toMatchObject({ live: true, session: { restore_on_startup: 1 } });
-				await broker.client.request({ op: "stop", name: `${name}.cookies` });
+				await broker.client.request({ op: "stop", name: `${name}.cookies`, timeoutMs: 1_000 });
 				await ensureSharedBrowser({ projectDir: root, headless, globalState: true });
 				expect(broker.starts).toBe(2);
 				expect(broker.cookieSpecs).toHaveLength(2);

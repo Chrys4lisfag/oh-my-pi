@@ -42,6 +42,7 @@ interface AppKeybindings {
 	"app.editor.external": true;
 	"app.local.open": true;
 	"app.message.followUp": true;
+	"app.message.delete": true;
 	"app.retry": true;
 	"app.message.dequeue": true;
 	"app.clipboard.pasteImage": true;
@@ -182,6 +183,10 @@ export const KEYBINDINGS = {
 		// for character composition, leaving Alt+Up unreachable there.
 		defaultKeys: ["alt+up", "shift+up"],
 		description: "Dequeue message",
+	},
+	"app.message.delete": {
+		defaultKeys: "ctrl+delete",
+		description: "Delete selected message in tree or rewind selector",
 	},
 	"app.clipboard.pasteImage": {
 		defaultKeys: getDefaultPasteImageKeys(),

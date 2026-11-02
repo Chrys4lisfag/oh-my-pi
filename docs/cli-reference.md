@@ -208,6 +208,11 @@ omp -p --mode json "List every TODO in src/" > todos.json
 echo "review this diff" | omp -p
 ```
 
+To reduce a resumed session's message count without a model call, use
+`omp --resume <file> -p "/compact-merge 600"` or run `/compact-merge 600`
+interactively. The command combines local tool/assistant shaking with text
+history packing; see [local compaction](./compaction.md#local-shake-and-message-packing).
+
 Related flags for headless runs:
 
 - `--print-thoughts` — include thinking blocks in the printed text output.
