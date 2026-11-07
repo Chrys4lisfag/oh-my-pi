@@ -579,28 +579,76 @@ describe("browser open — concurrent different-name acquisitions each own a lea
 	});
 });
 
-describe("browser open — external relay opens cannot bypass the managed profile", () => {
-	it.each([undefined, false, true])("rejects before probing or acquisition with globalState=%s", async globalState => {
-		const notice = spyOn(probe, "relayExtensionNotice").mockResolvedValue(null);
-		const acquire = spyOn(registry, "acquireBrowser").mockImplementation(async () => {
-			throw new Error("Rejected relay open must not acquire a browser");
-		});
-		const failure = await rejectionOf(
-			createBrowserHost()({
-				action: "open",
-				name: "rejected-relay",
-				app: { relay: true },
-				headed: false,
-				...(globalState === undefined ? {} : { globalState }),
-				persist: false,
-			}),
+describe("browser open — relay failures never launch a substitute profile", () => {
+	it.each([undefined, false, true])(
+		"rejects competing modes before acquisition with globalState=%s",
+		async globalState => {
+			const notice = spyOn(probe, "waitForRelayExtension").mockRejectedValue(new Error("unexpected relay probe"));
+			const acquire = spyOn(registry, "acquireBrowser").mockRejectedValue(new Error("unexpected acquisition"));
+			const executable = spyOn(launch, "ensureChromiumExecutable").mockRejectedValue(new Error("unexpected launch"));
+			const failure = await rejectionOf(
+				createBrowserHost()({
+					action: "open",
+					name: "rejected-relay",
+					app: { relay: true, path: "chrome.exe" },
+					headed: false,
+					...(globalState === undefined ? {} : { globalState }),
+					persist: false,
+				}),
+			);
+			expect(failure).toBeInstanceOf(ToolError);
+			expect(failure).toMatchObject({
+				message: expect.stringContaining("app.path, app.cdp_url, app.tern:true, and app.args are incompatible"),
+			});
+			expect(notice).not.toHaveBeenCalled();
+			expect(acquire).not.toHaveBeenCalled();
+			expect(executable).not.toHaveBeenCalled();
+			expect(getTabsMapForTest().has("rejected-relay")).toBe(false);
+		},
+	);
+
+	it("does not acquire any browser when explicit relay is disabled by the environment", async () => {
+		const previousRelay = process.env.PI_BROWSER_RELAY;
+		process.env.PI_BROWSER_RELAY = "0";
+		const acquire = spyOn(registry, "acquireBrowser").mockRejectedValue(new Error("unexpected acquisition"));
+		const executable = spyOn(launch, "ensureChromiumExecutable").mockRejectedValue(new Error("unexpected launch"));
+		try {
+			await expect(
+				createBrowserHost()({ action: "open", name: "disabled-relay", app: { relay: true } }),
+			).rejects.toThrow(/app.relay:true is disabled by PI_BROWSER_RELAY/);
+			expect(acquire).not.toHaveBeenCalled();
+			expect(executable).not.toHaveBeenCalled();
+			expect(getTabsMapForTest().has("disabled-relay")).toBe(false);
+		} finally {
+			if (previousRelay === undefined) delete process.env.PI_BROWSER_RELAY;
+			else process.env.PI_BROWSER_RELAY = previousRelay;
+		}
+	});
+
+	it("surfaces an unavailable relay without a Chromium or private-window fallback", async () => {
+		const previousRelay = process.env.PI_BROWSER_RELAY;
+		delete process.env.PI_BROWSER_RELAY;
+		const notice = spyOn(probe, "waitForRelayExtension").mockResolvedValue("unreachable");
+		const executable = spyOn(launch, "ensureChromiumExecutable").mockRejectedValue(new Error("unexpected launch"));
+		const sharedLaunch = spyOn(shared, "ensureSharedBrowser").mockRejectedValue(new Error("unexpected broker"));
+		const privateLaunch = spyOn(launch, "launchHeadlessBrowser").mockRejectedValue(
+			new Error("unexpected private browser"),
 		);
-		expect(failure).toBeInstanceOf(ToolError);
-		expect(failure).toMatchObject({
-			message: expect.stringContaining("app options other than relay:false or tern:false are incompatible"),
-		});
-		expect(notice).not.toHaveBeenCalled();
-		expect(acquire).not.toHaveBeenCalled();
-		expect(getTabsMapForTest().has("rejected-relay")).toBe(false);
+		const connect = spyOn(launch, "connectPuppeteer").mockRejectedValue(new Error("unexpected connection"));
+		try {
+			await expect(
+				createBrowserHost()({ action: "open", name: "broken-relay", app: { relay: true } }),
+			).rejects.toThrow(/browser relay is not reachable/);
+			expect(notice).toHaveBeenCalledTimes(1);
+			expect(executable).not.toHaveBeenCalled();
+			expect(sharedLaunch).not.toHaveBeenCalled();
+			expect(privateLaunch).not.toHaveBeenCalled();
+			expect(connect).not.toHaveBeenCalled();
+			expect(registry.getBrowsersMapForTest().size).toBe(0);
+			expect(getTabsMapForTest().has("broken-relay")).toBe(false);
+		} finally {
+			if (previousRelay === undefined) delete process.env.PI_BROWSER_RELAY;
+			else process.env.PI_BROWSER_RELAY = previousRelay;
+		}
 	});
 });

@@ -612,7 +612,7 @@ def _make_browser():
             timeout=None,
             persist=None,
         ):
-            """Open visible global Chromium; headed, globalState and persist are forced true, even if false."""
+            """Open managed visible/global/persistent Chromium, or control an existing browser via app={relay: True, target: ...}."""
             if name is not None:
                 _require_name(name, "browser.open()")
             details = await _invoke(

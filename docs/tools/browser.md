@@ -1,6 +1,6 @@
 # Browser Eval prelude
 
-The Eval `browser` facade opens, reuses, scripts, and closes named tabs in visible managed Chromium. Every `open` enforces `headed: true`, `globalState: true`, and `persist: true`, including omitted or false flags. Use [`read`](./read.md) for static URLs; use `browser` for authenticated state, JavaScript execution, or interaction.
+The Eval `browser` facade opens, reuses, scripts, and closes named tabs in visible managed Chromium or the user's relay-connected Chrome. Managed opens enforce `headed: true`, `globalState: true`, and `persist: true`, including omitted or false flags. Relay opens retain the user's actual browser profile. Use [`read`](./read.md) for static URLs; use `browser` for authenticated state, JavaScript execution, or interaction.
 
 ## Source
 
@@ -56,7 +56,7 @@ await tab.close();
 |---|---|
 | `name` | Managed-tab name; default `"main"`. |
 | `url` | Navigate the opened or reused tab to this URL. On Chromium-backed tabs, a navigation that outlasts `timeout` throws an error naming the tab and keeps it on what loaded; reach it with `browser.tab(name)`. A navigation that fails outright (refused connection, blocked domain, certificate error) or an open that is cancelled closes a tab the open created; a reused tab stays open. |
-| `app` | `{ cdp_url?, path?, args?, relay?, tern?, target? }`; `open` accepts only empty options or `relay: false` / `tern: false`. Other defined fields are incompatible and rejected. Target inspection retains external backend selection. |
+| `app` | Managed opens accept empty options or `relay: false` / `tern: false`. Relay opens accept `relay: true` and `target` from `browser.targets`; configured relay also accepts `target`. Other external backends remain inspection-only. |
 | `viewport` | `{ width, height, scale? }`; `scale` becomes the device scale factor. |
 | `wait_until` | `"load"`, `"domcontentloaded"`, `"networkidle0"`, or `"networkidle2"`. |
 | `dialogs` | `"accept"` or `"dismiss"` automatic policy. Without one, alerts and beforeunload prompts are accepted; confirms and prompts remain pending. |
@@ -66,9 +66,9 @@ await tab.close();
 | `user_agent` | Per-tab user-agent override. |
 | `ignore_https_errors` | Ignore invalid HTTPS certificates for the tab. |
 | `allow_file_access` | `true` is rejected because this process-level launch flag is incompatible with the shared global profile. |
-| `headed` | Boolean accepted; always normalized to `true`, regardless of omission, `false`, or `browser.headless`. Every open or reuse activates the managed tab and restores a minimized window. |
-| `globalState` | Boolean accepted; always normalized to `true`. Uses the persistent OMP-owned headed Chromium profile shared across projects and sessions; see [Shared, autosaved browser state](#shared-autosaved-browser-state). |
-| `persist` | Boolean accepted; always normalized to `true`, including reuse by another session. Disables settle-freeze and idle-close; pages survive session disposal and process exit. Explicit close still closes the page. |
+| `headed` | Managed opens always normalize to `true`; each open/reuse activates the tab and restores a minimized window. Relay visibility belongs to the existing browser. |
+| `globalState` | Managed opens always normalize to `true`. Relay uses the user's actual profile, not OMP's profile; this flag does not migrate or copy state. |
+| `persist` | Managed opens always normalize to `true` and survive session/process disposal. Relay preserves its existing ownership semantics: borrowed tabs detach rather than close. |
 | `timeout` | Seconds; default 30, capped by positive `tools.maxTimeout`, then clamped to 1–300. First-use Chromium installation is outside the open deadline. An open that runs out names the step it stalled in: launching or connecting to the browser, closing a tab to reopen it, opening the tab, or showing the tab. |
 
 Reopening with init scripts, a download directory, a user-agent override, or `ignore_https_errors: true` recycles an existing tab so those worker-init options can take effect.
@@ -138,11 +138,20 @@ Python `tab.run` accepts a JavaScript string only; it does not accept a Python c
 
 ## Browser modes
 
-`browser.open` always selects visible managed Chromium. It ignores automatic Tern and cmux selection rather than silently bypassing the global profile. Installation happens automatically on first use.
+Managed `browser.open` selects visible global Chromium. Automatic Tern/cmux selection does not override that default. Explicit `app.relay:true`, an enabled `browser.relay`, or `PI_BROWSER_RELAY=1` instead selects the relay. `app.relay:false` selects managed Chromium. `PI_BROWSER_RELAY=0` disables relay; an explicit relay request then errors rather than silently opening another browser.
 
-Explicit `app.path`, `app.args`, `app.cdp_url`, `app.target`, `app.relay: true`, and `app.tern: true` are incompatible and rejected. A configured `browser.cdpUrl` or enabled relay is also rejected, so an existing external session is never silently replaced by a fresh OMP profile. Clear `browser.cdpUrl` or disable the relay; `app.relay: false` explicitly opts out of the relay, including `PI_BROWSER_RELAY=1`. `app.tern: false` remains accepted.
+To control an existing user tab without navigating it:
 
-`browser.targets({ app?, timeout? })` retains external inspection: `app: { relay: true }` lists Chrome pages exposed by the relay; inside Tern, it lists the window's browser blocks, including when automatic Tern selection is disabled. It returns `{ target, title, url, shown?, docked?, driven?, tab? }` entries without adopting or navigating them. Listing targets does not make external `open` options compatible.
+```javascript
+const targets = await browser.targets({ app: { relay: true } });
+// Choose the exact target for the user-requested page from the returned list.
+const tab = await browser.open({ name: "existing", app: { relay: true, target: targets[0].target } });
+await tab.observe();
+```
+
+Choose the intended target; do not assume the first entry is the user's requested page. Omit `url` to preserve the page. Relay failures never fall back to managed Chromium. Closing a borrowed tab releases its attachment without closing the user's page.
+
+Explicit `app.path`, `app.args`, `app.cdp_url`, and `app.tern:true` remain incompatible with `open`; `app.target` requires relay selection. Configured `browser.cdpUrl` must be cleared for managed opens. `targets` still supports Tern and relay inspection and returns `{target, title, url, shown?, docked?, driven?, tab?}`.
 
 The native-webview backends retained for existing handles do not provide full Puppeteer/CDP capabilities. Tern provides fetch/XHR and navigation-response logging, not complete CDP subresource coverage; routing accepts only fetch/XHR resource types. CPU/network throttling, timezone/headers/reduced-motion emulation, CSS-transformed frame input, and tracing/profiling are unsupported; `metrics` returns navigation timing and DOM counts rather than full CDP metrics. Tern PDF accepts only `path`; storage loading restores only the current origin; `webmcp*` helpers throw (WKWebView has no WebMCP). Inspect backend-specific errors rather than assuming Chromium behavior.
 
@@ -150,7 +159,7 @@ Reusing one tab name across browser kinds or profile scopes is rejected until th
 
 ### Shared, autosaved browser state
 
-Every `open` uses the OMP-owned **headed global Chromium profile**, shared across projects and sessions. `globalState: false` and omission are normalized to `true`; they cannot select a project profile. This does not attach to or import your personal Chrome profile.
+Managed opens use the OMP-owned **headed global Chromium profile**, shared across projects and sessions. `globalState: false` and omission are normalized to `true`; they cannot select a project profile. Relay opens instead use existing user-browser state without importing or copying it.
 
 ```js
 const tab = await browser.open({ name: "account", url: "https://example.com" });
@@ -196,7 +205,7 @@ Every agent-managed open enforces `persist: true`, so its tab is excluded from s
 - Stale id/ref: call `observe` or `ariaSnapshot` again, then reacquire the handle.
 - Busy tab: await the active helper/run before issuing another.
 - Selector timeout: re-observe and use a supported selector.
-- Configured relay or CDP blocks `open`: explicitly opt out with `app.relay: false` or clear `browser.cdpUrl`; external backends cannot satisfy the managed profile policy.
+- Relay unavailable: check extension/relay connectivity and the `PI_BROWSER_RELAY` kill switch. Use `app.relay:false` only when the user wants a separate managed browser. For managed opens, clear incompatible configured CDP.
 - Named tab belongs to another browser/profile: close it explicitly or choose another name; no automatic profile migration occurs.
 
 `tab.run` and direct helpers execute against live browser state. Verify the actual page after every UI-changing action.

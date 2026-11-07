@@ -299,6 +299,7 @@ async function runPrintModeCore(
 		"compact-merge": true,
 		handoff: true,
 		retry: true,
+		provider: true,
 	};
 	/**
 	 * Dispatch a CLI-authored message as a local command, if it is one.

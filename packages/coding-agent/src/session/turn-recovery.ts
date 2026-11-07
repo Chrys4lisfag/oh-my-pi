@@ -47,6 +47,7 @@ import {
 import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { detectMessageCountLimit } from "./compact-merge-types";
 import type {
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
@@ -2713,7 +2714,7 @@ export class TurnRecovery {
 	 * model is not worth retrying, yet a DIFFERENT model is a fresh chance, so
 	 * the chain is consulted before the error becomes final. Skips failures a
 	 * model switch cannot fix or must not replay: cancellations (abort-flavored
-	 * errors are not model faults), context overflow (compaction's job),
+	 * errors are not model faults), token overflow (compaction's job),
 	 * classifier refusals (chain consult is handled on the retryable path with
 	 * `pinFallback`), and turns that already emitted replay-unsafe output.
 	 */
@@ -2735,10 +2736,14 @@ export class TurnRecovery {
 		const id = this.#classifyRetryMessage(message);
 		if (AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.UserInterrupt)) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))) return false;
-		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
+		// Route-specific message caps can differ across chain entries; they do not
+		// make the same prompt too large for every model's token window.
 		const contextWindow = model.contextWindow ?? 0;
+		const messageCountLimit =
+			detectMessageCountLimit(message.errorMessage) !== undefined &&
+			!AIError.isUsageBackedContextOverflow(message, contextWindow);
 		const textAmbiguousOverflow = AIError.isTextAmbiguousContextOverflow(id, message, contextWindow);
-		if (!textAmbiguousOverflow && AIError.isContextOverflow(message, contextWindow)) {
+		if (!messageCountLimit && !textAmbiguousOverflow && AIError.isContextOverflow(message, contextWindow)) {
 			return false;
 		}
 		if (this.#hasReplayUnsafeOutput(message)) return false;

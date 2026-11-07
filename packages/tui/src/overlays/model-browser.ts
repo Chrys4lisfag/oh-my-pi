@@ -152,6 +152,7 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	 * except the storage-backed `mruOrder` and `modelPerf`. Keys derived-scope caches.
 	 */
 	readonly revision: number;
+	readonly disabledProviders?: readonly string[];
 	readonly defaultThinkingLevel: string;
 	readonly modelProviderOrder: readonly string[];
 	readonly knownRoleIds: readonly string[];

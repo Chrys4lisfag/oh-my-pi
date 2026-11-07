@@ -13,7 +13,6 @@ import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 import { chromiumAvailable } from "./chromium-probe";
-import { acquireExternalTab } from "./acquire-external-tab";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const TAB_ID = 1;
@@ -29,6 +28,8 @@ const HANG = { code: "await page.evaluate(() => new Promise(function ompHang() {
  * command in flight, and reports the detach.
  */
 class ChromeBackedExtension {
+	readonly operations: string[] = [];
+	readonly detached = Promise.withResolvers<void>();
 	readonly #relay: WebSocket;
 	readonly #chrome: WebSocket;
 	#seq = 0;
@@ -134,6 +135,7 @@ class ChromeBackedExtension {
 
 	async #onRelay(message: Record<string, unknown>): Promise<void> {
 		if (message.t !== "rpc" || typeof message.id !== "number") return;
+		this.operations.push(String(message.op));
 		const id = message.id;
 		switch (message.op) {
 			case "attach": {
@@ -153,6 +155,7 @@ class ChromeBackedExtension {
 				this.#relay.send(
 					JSON.stringify({ t: "detached", tabId: TAB_ID, reason: "target_closed", relayInitiated: true }),
 				);
+				this.detached.resolve();
 				return this.#reply(id, { result: {} });
 			}
 			case "send": {
@@ -280,7 +283,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 	}
 
 	/** Adopt a page through the relay and leave state on it that only survives a re-adoption without reload. */
-	async function openRelayTab(): Promise<ChromeBackedExtension> {
+	async function openRelayTab(explicit = true): Promise<ChromeBackedExtension> {
 		if (!chromium || !site) throw new Error("Chromium not launched");
 		page = await chromium.newPage();
 		pageUrl = `${site.url}login?case=${crypto.randomUUID()}`;
@@ -297,21 +300,14 @@ describe("relay tabs Chrome detaches omp from", () => {
 			getSessionSpawns: () => null,
 			settings: Settings.isolated({
 				"browser.enabled": true,
-				"browser.relay": true,
+				"browser.relay": !explicit,
 				"browser.relayUrl": `http://127.0.0.1:${port}`,
 				"browser.cmux": false,
 				"browser.tern": false,
 				"tools.maxTimeout": 0,
 			}),
 		};
-		await acquireExternalTab(
-			name,
-			{ kind: "relay", cdpUrl: `http://127.0.0.1:${port}` },
-			{
-				target: "case=",
-				timeoutMs: 20_000,
-			},
-		);
+		await invoke({ action: "open", app: { ...(explicit ? { relay: true } : {}), target: pageUrl }, timeout: 20 });
 		await invoke({ action: "run", code: "await page.evaluate(() => { window.mark = 'kept'; });", timeout: 10 });
 		return extension;
 	}
@@ -357,6 +353,33 @@ describe("relay tabs Chrome detaches omp from", () => {
 			unavailable.mockRestore();
 		}
 	}
+
+	it.skipIf(!CHROMIUM_AVAILABLE).each([true, false])(
+		"controls a borrowed page through public open (explicit relay=%s) and detaches without closing it",
+		async explicit => {
+			const ext = await openRelayTab(explicit);
+			if (!page) throw new Error("Expected browser page");
+			expect(getTab(name)).toMatchObject({ backend: "worker", kindTag: "relay", ownsPage: false });
+			const result = await invoke({
+				action: "run",
+				code: `await page.evaluate(() => document.querySelector("#user").addEventListener("click", () => { window.clicked = true; }, {once:true})); await tab.click("#user"); return await page.evaluate(() => ({clicked:window.clicked,mark:window.mark}));`,
+			});
+			expect(result.value).toEqual({ clicked: true, mark: "kept" });
+			const closeStart = ext.operations.length;
+			await invoke({ action: "close", timeout: 20 });
+			await ext.detached.promise;
+			expect(ext.operations.slice(closeStart)).toContain("detach");
+			expect(ext.operations.slice(closeStart)).not.toContain("removeTab");
+			expect(getTab(name)).toBeUndefined();
+			expect(page.isClosed()).toBe(false);
+			expect(page.url()).toBe(pageUrl);
+			expect(await page.evaluate("({clicked:window.clicked,mark:window.mark})")).toEqual({
+				clicked: true,
+				mark: "kept",
+			});
+		},
+		60_000,
+	);
 
 	it.skipIf(!CHROMIUM_AVAILABLE)(
 		"fails the call in flight at once, names the cause, and re-adopts the same page for the next call",
@@ -525,14 +548,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 			await page?.evaluate("location.hash = 'moved'");
 			ext.urlChanged(`${pageUrl}#moved`);
 			if (!relay) throw new Error("Expected relay fixture");
-			await acquireExternalTab(
-				name,
-				{ kind: "relay", cdpUrl: `http://127.0.0.1:${relay.port}` },
-				{
-					target: "case=",
-					timeoutMs: 20_000,
-				},
-			);
+			await invoke({ action: "open", app: { relay: true, target: pageUrl }, timeout: 20 });
 			expect((await invoke(readMark)).value).toBe("kept");
 		},
 		60_000,

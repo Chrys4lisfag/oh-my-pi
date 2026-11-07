@@ -69,14 +69,19 @@ describe("browser open options CDP helpers", () => {
 		expect(args).toContain("--allow-file-access-from-files");
 	});
 
-	it("rejects an external relay even with ignore_https_errors before opening a tab", async () => {
+	it("rejects competing relay modes even with ignore_https_errors before opening a tab", async () => {
 		const name = `relay-tls-${crypto.randomUUID()}`;
 		const error = await rejectionOf(
-			browserHost()({ action: "open", name, app: { relay: true }, ignore_https_errors: true }),
+			browserHost()({
+				action: "open",
+				name,
+				app: { relay: true, cdp_url: "http://127.0.0.1:9222" },
+				ignore_https_errors: true,
+			}),
 		);
 		expect(error).toBeInstanceOf(ToolError);
 		expect(error).toMatchObject({
-			message: expect.stringContaining("app options other than relay:false or tern:false are incompatible"),
+			message: expect.stringContaining("app.path, app.cdp_url, app.tern:true, and app.args are incompatible"),
 		});
 		expect(getTab(name)).toBeUndefined();
 	});
@@ -314,29 +319,28 @@ describe("browser global state options", () => {
 	const incompatibleApps: NonNullable<Parameters<typeof resolveBrowserKind>[0]["app"]>[] = [
 		{ path: "chrome.exe" },
 		{ cdp_url: "http://127.0.0.1:9222" },
-		{ relay: true },
 		{ tern: true },
-		{ target: "Account" },
 		{ args: ["--user-data-dir=personal"] },
 	];
 	for (const globalState of [undefined, false, true]) {
 		it.each(incompatibleApps)(`rejects incompatible app options with globalState=${globalState}: %j`, app => {
 			expect(() => resolveBrowserKind({ action: "open", globalState, app }, session(), {})).toThrow(
-				/app options other than relay:false or tern:false are incompatible/,
+				/app.path, app.cdp_url, app.tern:true, and app.args are incompatible/,
 			);
 		});
 	}
 
-	it.each([{ "browser.cdpUrl": "http://127.0.0.1:9222" }, { "browser.relay": true }])(
-		"rejects configured external browsers without a scope fallback: %j",
-		settings => {
-			for (const globalState of [undefined, false, true]) {
-				expect(() => resolveBrowserKind({ action: "open", globalState }, session(settings), {})).toThrow(
-					/always uses headed, persistent global Chromium/,
-				);
-			}
-		},
-	);
+	it("rejects configured CDP without a scope fallback", () => {
+		for (const globalState of [undefined, false, true]) {
+			expect(() =>
+				resolveBrowserKind(
+					{ action: "open", globalState },
+					session({ "browser.cdpUrl": "http://127.0.0.1:9222" }),
+					{},
+				),
+			).toThrow(/configured browser.cdpUrl is incompatible/);
+		}
+	});
 
 	it.each([{}, { CMUX_SOCKET_PATH: "/tmp/cmux.sock" }, { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" }])(
 		"ignores automatic native backends and forces headed global Chromium: %j",
@@ -353,9 +357,9 @@ describe("browser global state options", () => {
 		},
 	);
 
-	it("rejects an environment-enabled relay and process-only file access", () => {
-		expect(() => resolveBrowserKind({ action: "open" }, session(), { PI_BROWSER_RELAY: "1" })).toThrow(
-			/the configured relay is incompatible/,
+	it("rejects a target without relay and process-only file access", () => {
+		expect(() => resolveBrowserKind({ action: "open", app: { target: "Account" } }, session(), {})).toThrow(
+			/app.target requires an enabled relay/,
 		);
 		expect(() => resolveBrowserKind({ action: "open", allow_file_access: true }, session(), {})).toThrow(
 			/allow_file_access:true is incompatible/,

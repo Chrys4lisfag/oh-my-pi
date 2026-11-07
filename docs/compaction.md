@@ -251,6 +251,12 @@ support. A Snapcompact archive can be restored as text only when its retained
 source is available. Unsupported opaque media causes an actionable refusal.
 Changing automatic compaction preferences is separate from this one-off command.
 
+When a later soft, remote, handoff, or Snapcompact pass replaces a packed
+archive, it consumes the packed history as input and retires the carried
+`compactMergeArchive` metadata. The new summary or native payload must win in
+live context. The original packing entry stays in the journal for recovery;
+merely loading a genuine `/compact-merge` entry never strips its archive.
+
 ### Snapcompact method
 
 Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarization call with a local, deterministic archival pass (`compact` from `@oh-my-pi/snapcompact`):

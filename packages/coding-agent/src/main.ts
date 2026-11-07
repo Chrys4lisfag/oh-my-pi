@@ -96,6 +96,7 @@ import {
 } from "./modes/startup-composer";
 import { ensureTheme, initTheme, stopThemeWatcher } from "@oh-my-pi/pi-tui/theme";
 import type { SubmittedUserInput } from "./modes/types";
+import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager } from "./registry/agent-lifecycle";
 import {
@@ -2761,7 +2762,14 @@ export async function runRootCommand(
 				notifs.push({ kind: "error", message: modelRegistryError.message });
 			}
 
-			if (!isInteractive && !session.model) {
+			const providerCommandsOnly =
+				!initialMessage &&
+				!initialImages?.length &&
+				initialArgs.messages.length > 0 &&
+				initialArgs.messages.every(message => parseSlashCommand(message)?.name === "provider");
+			const providerRecoveryRpc =
+				(mode === "rpc" || mode === "rpc-ui") && session.getForbiddenProviders().length > 0;
+			if (!isInteractive && !session.model && !providerCommandsOnly && !providerRecoveryRpc) {
 				if (modelRegistryError) {
 					process.stderr.write(`${chalk.red(modelRegistryError.message)}\n\n`);
 				}

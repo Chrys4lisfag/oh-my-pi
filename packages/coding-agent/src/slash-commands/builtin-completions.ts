@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
 import { getMCPConfigPath, getProjectDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatModelRoleAlias, getKnownRoleIds } from "../config/model-roles";
+import { resolveModelRoleValue } from "../config/model-resolver";
 import { cfgCycleOrder } from "../config/model-settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
@@ -285,6 +286,7 @@ export function buildModelSelectorCompletions(
 ): (argumentPrefix: string) => AutocompleteItem[] | null {
 	let rankModels: ModelMentionCandidateSource | undefined;
 	return (argumentPrefix: string) => {
+		const session = runtime.ctx.viewSession;
 		if (argumentPrefix.includes(" ")) return null;
 		const suffixIndex = argumentPrefix.indexOf(":");
 		const suffix = suffixIndex === -1 ? "" : argumentPrefix.slice(suffixIndex);
@@ -293,20 +295,29 @@ export function buildModelSelectorCompletions(
 		if (query.startsWith("@")) {
 			const { settings } = runtime.ctx;
 			const lower = query.toLowerCase();
+			const allowedModels =
+				session.getForbiddenProviders().length > 0 ? session.modelRegistry.getAvailable() : undefined;
 			for (const role of new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)])) {
 				const configured = settings.getModelRole(role);
 				if (!configured) continue;
 				const alias = formatModelRoleAlias(role);
 				if (!alias.toLowerCase().includes(lower)) continue;
+				if (allowedModels && !resolveModelRoleValue(configured, allowedModels, { settings }).model) continue;
 				matches.push({ value: `${alias}${suffix} `, label: alias, description: configured });
 			}
 		} else {
 			rankModels ??= createModelMentionSource({
-				source: createModelBrowserSource(runtime.ctx.settings, model =>
-					runtime.ctx.session.effectiveServiceTier(model),
+				source: createModelBrowserSource(
+					runtime.ctx.settings,
+					model => runtime.ctx.viewSession.effectiveServiceTier(model),
+					() => runtime.ctx.viewSession.getForbiddenProviders(),
 				),
-				registry: runtime.ctx.session.modelRegistry,
-				scopedModels: () => runtime.ctx.session.scopedModels.map(entry => entry.model),
+				registry: {
+					getError: () => runtime.ctx.viewSession.modelRegistry.getError(),
+					getAll: kind => runtime.ctx.viewSession.modelRegistry.getAll(kind),
+					getAvailable: kind => runtime.ctx.viewSession.modelRegistry.getAvailable(kind),
+				},
+				scopedModels: () => runtime.ctx.viewSession.scopedModels.map(entry => entry.model),
 			});
 			for (const { selector, model } of rankModels(query)) {
 				matches.push({ value: `${selector}${suffix} `, label: selector, description: model.name });

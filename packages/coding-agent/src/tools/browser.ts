@@ -96,10 +96,10 @@ const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", 
 const appSchema = type({
 	"path?": type("string").describe("external executable; incompatible with managed open"),
 	"cdp_url?": type("string").describe("external CDP endpoint; incompatible with managed open"),
-	"relay?": type("boolean").describe("targets: inspect relay pages; open: only false is accepted to opt out"),
+	"relay?": type("boolean").describe("use the user's browser relay; false opts out of configured relay"),
 	"tern?": type("boolean").describe("targets: select Tern; open: only false is accepted"),
 	"args?": type("string[]").describe("external executable arguments; incompatible with managed open"),
-	"target?": type("string").describe("external page selector; incompatible with managed open"),
+	"target?": type("string").describe("relay page selector for open; native or relay page selector for targets"),
 });
 
 const tabCallStepSchema = type({
@@ -126,10 +126,10 @@ const browserSchema = type({
 	"downloads?": type("string").describe("cwd-relative download directory"),
 	"user_agent?": type("string").describe("tab user agent override"),
 	"ignore_https_errors?": type("boolean").describe("ignore invalid HTTPS certificates"),
-	"allow_file_access?": type("boolean").describe("true is incompatible with the shared global Chromium profile"),
-	"headed?": type("boolean").describe("always true for open; false or omission still opens visible Chromium"),
+	"allow_file_access?": type("boolean").describe("true is incompatible with managed Chromium and relay opens"),
+	"headed?": type("boolean").describe("managed opens are always visible; relay uses the user's browser"),
 	"globalState?": type("boolean").describe(
-		"always true for open; uses the autosaved OMP Chromium profile across projects",
+		"managed opens always use the autosaved OMP profile; ignored for the user's relay profile",
 	),
 	"code?": type("string").describe("js body to run in tab"),
 	"fn?": type("string").describe("serialized JavaScript function to run in tab"),
@@ -138,7 +138,7 @@ const browserSchema = type({
 	"timeout?": type("number").describe("timeout in seconds"),
 	"all?": type("boolean").describe("release every managed tab"),
 	"kill?": type("boolean").describe("also kill spawned-app browsers"),
-	"persist?": type("boolean").describe("always true for open and reuse; explicit close still releases the tab"),
+	"persist?": type("boolean").describe("managed opens always persist; borrowed relay pages are never closed"),
 });
 
 type BrowserParams = typeof browserSchema.infer;
@@ -154,38 +154,43 @@ interface BrowserPreludeDetails {
 	value?: unknown;
 }
 
-/** Opens require visible global Chromium; target inspection retains configured backend selection. */
+/** Opens use the user's relay when selected, otherwise visible global Chromium. */
 export function resolveBrowserKind(
 	params: BrowserParams,
 	session: ToolSession,
 	env: Record<string, string | undefined> = process.env,
 ): BrowserKind {
 	if (params.action !== "open") return resolveConfiguredBrowserKind(params, session, env);
-	if (
-		params.app &&
-		Object.entries(params.app).some(
-			([key, value]) => value !== undefined && !((key === "relay" || key === "tern") && value === false),
-		)
-	) {
+	const app = params.app;
+	if (app?.path !== undefined || app?.cdp_url !== undefined || app?.tern === true || app?.args !== undefined) {
 		throw new ToolError(
-			"browser.open always uses headed, persistent global Chromium; app options other than relay:false or tern:false are incompatible.",
+			"browser.open supports managed Chromium or relay; app.path, app.cdp_url, app.tern:true, and app.args are incompatible.",
+		);
+	}
+	const relay =
+		app?.relay !== false &&
+		resolveRelayKind(
+			{
+				settingEnabled: app?.relay === true || cfgBrowserRelay.get(session.settings),
+				url: cfgBrowserRelayUrl.get(session.settings),
+			},
+			env,
+		);
+	if (app?.relay === true && !relay) {
+		throw new ToolError(
+			"browser.open app.relay:true is disabled by PI_BROWSER_RELAY; no managed browser was opened.",
 		);
 	}
 	if (params.allow_file_access) {
 		throw new ToolError(
-			"browser.open uses the shared global Chromium profile; allow_file_access:true is incompatible.",
+			relay
+				? "browser.open uses the user's relay profile; allow_file_access:true is incompatible."
+				: "browser.open uses the shared global Chromium profile; allow_file_access:true is incompatible.",
 		);
 	}
-	const relay =
-		params.app?.relay !== false &&
-		resolveRelayKind(
-			{ settingEnabled: cfgBrowserRelay.get(session.settings), url: cfgBrowserRelayUrl.get(session.settings) },
-			env,
-		);
-	if (relay) {
-		throw new ToolError(
-			"browser.open always uses headed, persistent global Chromium; the configured relay is incompatible. Pass app.relay:false or disable the relay.",
-		);
+	if (relay) return relay;
+	if (app?.target !== undefined) {
+		throw new ToolError("browser.open app.target requires an enabled relay; no managed browser was opened.");
 	}
 	if (cfgBrowserCdpUrl.get(session.settings)?.trim()) {
 		throw new ToolError(
@@ -384,8 +389,8 @@ async function openBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	params = { ...params, headed: true, globalState: true, persist: true };
 	const kind = resolveBrowserKind(params, session);
+	if (kind.kind === "headless") params = { ...params, headed: true, globalState: true, persist: true };
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
 	details.browser = kind.kind;
 
@@ -487,9 +492,11 @@ async function openBrowser(
 					persist: params.persist,
 				}),
 			);
-			await untilAborted(openSignal, () => retainManagedTab(result.tab));
-			stage = `showing tab ${JSON.stringify(name)}`;
-			await untilAborted(openSignal, () => showManagedTab(result.tab));
+			if (kind.kind === "headless") {
+				await untilAborted(openSignal, () => retainManagedTab(result.tab));
+				stage = `showing tab ${JSON.stringify(name)}`;
+				await untilAborted(openSignal, () => showManagedTab(result.tab));
+			}
 		} catch (error) {
 			await releaseBrowser(browser, {
 				kill: "subprocess" in browser && browser.subprocess !== undefined,

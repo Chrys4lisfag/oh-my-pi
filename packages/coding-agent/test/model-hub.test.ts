@@ -118,6 +118,7 @@ function createHub(options: {
 	models: Model[] | (() => Model[]);
 	scoped?: boolean;
 	settings?: Settings;
+	forbiddenProviders?: () => readonly string[];
 	registry?: RegistryOverrides;
 	registryInstance?: ModelRegistry;
 	hub?: ModelHubOptions;
@@ -146,7 +147,7 @@ function createHub(options: {
 	});
 	const hub = new ModelHubComponent(
 		ui,
-		createModelBrowserSource(settings),
+		createModelBrowserSource(settings, undefined, options.forbiddenProviders),
 		registry,
 		options.scoped ? modelsFn().map(model => ({ model })) : [],
 		{
@@ -164,6 +165,23 @@ function createHub(options: {
 	openHubs.push(hub);
 	return { hub, onAssign, onUnassign, onLoginRequest, onCancel, onFallbackChainChange };
 }
+
+test("refreshes an open model hub after session provider restrictions change", () => {
+	let forbidden: readonly string[] = [];
+	const { hub } = createHub({
+		models: [
+			makeModel("restricted-provider", "restricted-example"),
+			makeModel("allowed-provider", "allowed-example"),
+		],
+		forbiddenProviders: () => forbidden,
+	});
+	hub.handleInput("restricted-example");
+	expect(normalize(hub.render(140))).toContain("restricted-provider");
+	forbidden = ["restricted-provider"];
+	expect(normalize(hub.render(140))).not.toContain("restricted-provider");
+	forbidden = [];
+	expect(normalize(hub.render(140))).toContain("restricted-provider");
+});
 
 const DOWN = "\x1b[B";
 const UP = "\x1b[A";

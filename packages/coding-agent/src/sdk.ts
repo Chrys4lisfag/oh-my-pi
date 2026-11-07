@@ -62,6 +62,7 @@ import {
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
+import { SessionProviderPolicy } from "./session/provider-policy";
 import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
@@ -585,6 +586,8 @@ export interface CreateAgentSessionOptions {
 	 * bypasses it.
 	 */
 	oauthAccountPools?: OAuthAccountPools;
+	/** Provider restrictions inherited by this session and persisted with its branch. */
+	forbiddenProviders?: readonly string[];
 
 	/** Model to use. Default: from settings, else first available */
 	model?: Model;
@@ -2021,6 +2024,13 @@ async function createAgentSessionScopedWithSettings(
 		modelRegistry = accountPoolScope.registry(modelRegistry);
 		startupCleanup.defer(() => accountPoolScope.release());
 	}
+	const providerPolicy = new SessionProviderPolicy(sessionManager, modelRegistry, options.forbiddenProviders);
+	modelRegistry = providerPolicy.registry(modelRegistry);
+	if (options.model) providerPolicy.assertAllowed(options.model.provider);
+	if (providerPolicy.getForbiddenProviders().length > 0) {
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+	}
 	const forkCacheShapeChanged =
 		options.model !== undefined ||
 		options.modelPattern !== undefined ||
@@ -2171,9 +2181,14 @@ async function createAgentSessionScopedWithSettings(
 		!hasExplicitModel && hasExistingSession
 			? sessionManager.getRestorableModels(sessionProfile ? defaultRoleValue : undefined)
 			: [];
+	const savedProvider = sessionModelStrings[0] && parseModelString(sessionModelStrings[0])?.provider;
+	const savedProviderForbidden = savedProvider !== undefined && providerPolicy.isProviderForbidden(savedProvider);
+	if (savedProviderForbidden) {
+		modelFallbackMessage = `Saved provider "${savedProvider}" is forbidden in this session. Select another model with /model or change /provider forbid.`;
+	}
 	let restoredSessionModelIndex = -1;
 	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
-	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
+	if (!savedProviderForbidden && !hasExplicitModel && !model && sessionModelStrings.length > 0) {
 		logger.time("restoreSessionModel", () => {
 			let failedSessionModel: string | undefined;
 			for (let i = 0; i < sessionModelStrings.length; i++) {
@@ -2195,7 +2210,7 @@ async function createAgentSessionScopedWithSettings(
 
 	// If still no model, try settings default.
 	// Skip settings fallback when an explicit model was requested.
-	if (!hasExplicitModel && !model && defaultRoleSpec.model) {
+	if (!savedProviderForbidden && !hasExplicitModel && !model && defaultRoleSpec.model) {
 		const settingsDefaultModel = defaultRoleSpec.model;
 		logger.time("resolveSettingsDefaultModel", () => {
 			// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
@@ -2380,8 +2395,9 @@ async function createAgentSessionScopedWithSettings(
 	let contextFiles = initialContextFiles;
 
 	let agent: Agent;
-	const effectiveGetApiKey =
-		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
+	const effectiveGetApiKey = providerPolicy.guardGetApiKey(
+		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId)),
+	);
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
@@ -2491,7 +2507,7 @@ async function createAgentSessionScopedWithSettings(
 			tuiTranscript,
 			// Explicit resolvers retain their existing pass-through contract. Ordinary
 			// sessions inherit stored affinity into the child's own provider session.
-			getApiKey: options.getApiKey,
+			getApiKey: options.getApiKey ? effectiveGetApiKey : undefined,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
@@ -3018,7 +3034,7 @@ async function createAgentSessionScopedWithSettings(
 		// downstream fallback filling `model`). Reclaim it here so resume
 		// honors the last active role in either case.
 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
-		if (!hasExplicitModel && sessionRetryLimit > 0) {
+		if (!savedProviderForbidden && !hasExplicitModel && sessionRetryLimit > 0) {
 			const restoreSessionModel = (): boolean => {
 				for (let i = 0; i < sessionRetryLimit; i++) {
 					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
@@ -3065,6 +3081,7 @@ async function createAgentSessionScopedWithSettings(
 		// Exhaust persisted candidates (including configured and extension discovery)
 		// before permitting a settings-default or first-available substitution.
 		if (
+			!savedProviderForbidden &&
 			sessionModelStrings.length > 0 &&
 			restoredSessionModelIndex < 0 &&
 			(!options.hasUI || options.allowSessionModelFallback === false || !cfgRetryModelFallback.get(settings))
@@ -3386,7 +3403,7 @@ async function createAgentSessionScopedWithSettings(
 		// Fall back to first available model with a valid API key, honoring the
 		// path-scoped `enabledModels` allow-list when configured. Skip when the
 		// user explicitly requested a model via --model that wasn't found.
-		if (!model && deferredModelPatterns.length === 0) {
+		if (!savedProviderForbidden && !model && deferredModelPatterns.length === 0) {
 			// Retry the configured default role against the current catalog,
 			// setting `model` (+ thinking level) when it resolves. Extension
 			// factories register providers AFTER the early `defaultRoleSpec`
@@ -4659,10 +4676,11 @@ async function createAgentSessionScopedWithSettings(
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK
 		// sessions in one process each keep their own policy.
-		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) =>
+		const settingsAwareStreamFn = providerPolicy.guardStream((streamModel, context, streamOptions) =>
 			withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
 				settingsBoundStreamFn(streamModel, context, streamOptions),
-			);
+			),
+		);
 		// Primary-agent (and its auto-learn capture twin) provider options read per
 		// request, so `/settings` changes to budgets, Kimi format, or the Codex
 		// websocket policy reach the next call without a session recreate.
@@ -4735,6 +4753,7 @@ async function createAgentSessionScopedWithSettings(
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
+				providerPolicy.assertAllowed(streamModel.provider);
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
@@ -5084,6 +5103,7 @@ async function createAgentSessionScopedWithSettings(
 			agentKind,
 			providerSessionId: options.providerSessionId,
 			accountPoolScope,
+			providerPolicy,
 			providerPromptCacheKeySource,
 			advisorTools,
 			// Same per-call `grep` seam the primary bridge gets, built against the

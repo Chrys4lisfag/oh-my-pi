@@ -264,7 +264,8 @@ describe("browser facade in real Eval runtimes", () => {
 		});
 		for (const result of [js, py]) {
 			expect(result.exitCode).not.toBe(0);
-			expect(result.output).toContain("browser.open always uses headed, persistent global Chromium");
+			expect(result.output).toContain("app.cdp_url");
+			expect(result.output).toContain("incompatible");
 		}
 	});
 

@@ -227,6 +227,8 @@ interface ReviveOwnerOptions {
 
 function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
+		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
+		getForbiddenProviders: () => [],
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
@@ -1194,6 +1196,8 @@ describe("persisted subagent revival", () => {
 			const ref = { ...createRef(sessionFile), parentId: parent };
 			const factory = createPersistedSubagentReviverFactory({
 				session: {
+					getForbiddenProviders: () => [],
+					modelRegistry: stubRegistry([parentModel, rootModel]),
 					sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 					getSessionAgents: () => [],
@@ -1942,6 +1946,9 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				getAvailable: () => [],
 				find: () => agent.state.model,
 				hasConfiguredAuth: () => true,
+				onModelsUpdated: () => () => {},
+				awaitInitialBackgroundRefresh: async () => {},
+				drainConfigWarnings: () => [],
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			extensionRunner: {
@@ -2009,7 +2016,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			enableLsp: false,
 			artifactsDir: cwd,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, JSON.stringify(result)).toBe(0);
 		if (!spawned) throw new Error("Expected the spawn to create a session");
 		return spawned;
 	}

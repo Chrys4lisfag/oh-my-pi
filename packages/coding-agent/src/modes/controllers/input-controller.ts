@@ -2975,9 +2975,17 @@ export class InputController {
 			basePath,
 			commandUsage: name => commandUsage.get(name),
 			modelMentions: createModelMentionSource({
-				source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
-				registry: this.ctx.session.modelRegistry,
-				scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
+				source: createModelBrowserSource(
+					this.ctx.settings,
+					model => this.ctx.viewSession.effectiveServiceTier(model),
+					() => this.ctx.viewSession.getForbiddenProviders(),
+				),
+				registry: {
+					getError: () => this.ctx.viewSession.modelRegistry.getError(),
+					getAll: kind => this.ctx.viewSession.modelRegistry.getAll(kind),
+					getAvailable: kind => this.ctx.viewSession.modelRegistry.getAvailable(kind),
+				},
+				scopedModels: () => this.ctx.viewSession.scopedModels.map(s => s.model),
 			}),
 			// This TUI host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {

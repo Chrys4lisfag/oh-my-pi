@@ -172,6 +172,82 @@ describe("global browser state", () => {
 		);
 	}
 
+	for (const explicit of [false, true]) {
+		it.each([undefined, false, true])(
+			`${explicit ? "explicit" : "configured"} relay borrows the user profile without managed policy, flags=%s`,
+			async flag => {
+				const previousRelay = process.env.PI_BROWSER_RELAY;
+				delete process.env.PI_BROWSER_RELAY;
+				const kind = { kind: "relay", cdpUrl: "http://127.0.0.1:9333" } as const;
+				const browser = { kind, key: browserKey(kind), refCount: 0, browser: {} } as unknown as BrowserHandle;
+				const tab = {
+					name: "relay-policy",
+					backend: "worker",
+					kindTag: "relay",
+					browser,
+					ownsPage: false,
+					persist: false,
+					info: { targetId: "user-tab", url: "https://example.com/", title: "User page" },
+				} as unknown as supervisor.TabSession;
+				const existing = spyOn(supervisor, "getTab").mockReturnValue(undefined);
+				const executable = spyOn(launch, "ensureChromiumExecutable").mockRejectedValue(
+					new Error("unexpected launch"),
+				);
+				const acquire = spyOn(registry, "acquireBrowser").mockResolvedValue(browser);
+				const release = spyOn(registry, "releaseBrowser").mockResolvedValue(undefined);
+				const open = spyOn(supervisor, "acquireTab").mockResolvedValue({ tab, created: true });
+				const retain = spyOn(supervisor, "retainManagedTab").mockRejectedValue(new Error("unexpected retention"));
+				const show = spyOn(supervisor, "showManagedTab").mockRejectedValue(
+					new Error("unexpected window activation"),
+				);
+				const run = spyOn(supervisor, "runInTab").mockRejectedValue(new Error("unexpected worker run"));
+				try {
+					const session: ToolSession = {
+						cwd: process.cwd(),
+						hasUI: false,
+						getSessionFile: () => null,
+						getSessionSpawns: () => "*",
+						settings: Settings.isolated({
+							"browser.enabled": true,
+							"browser.relay": !explicit,
+							"browser.relayUrl": kind.cdpUrl,
+						}),
+					};
+					const result = await createBrowserPrelude(session).invoke(
+						{
+							action: "open",
+							name: tab.name,
+							app: { ...(explicit ? { relay: true } : {}), target: "user-tab" },
+							...(flag === undefined ? {} : { headed: flag, globalState: flag, persist: flag }),
+						},
+						{ session, toolCallId: `browser-relay-policy-${crypto.randomUUID()}` },
+					);
+					expect(acquire.mock.calls[0]?.[0]).toEqual(kind);
+					expect(open.mock.calls[0]?.[2]).toMatchObject({ target: "user-tab", persist: flag });
+					expect(tab.persist).toBe(false);
+					expect(executable).not.toHaveBeenCalled();
+					expect(retain).not.toHaveBeenCalled();
+					expect(show).not.toHaveBeenCalled();
+					expect(run).not.toHaveBeenCalled();
+					expect(result.content).toEqual([
+						{ type: "text", text: expect.stringContaining(`relay ${kind.cdpUrl}`) },
+					]);
+				} finally {
+					existing.mockRestore();
+					executable.mockRestore();
+					acquire.mockRestore();
+					release.mockRestore();
+					open.mockRestore();
+					retain.mockRestore();
+					show.mockRestore();
+					run.mockRestore();
+					if (previousRelay === undefined) delete process.env.PI_BROWSER_RELAY;
+					else process.env.PI_BROWSER_RELAY = previousRelay;
+				}
+			},
+		);
+	}
+
 	it("fails instead of substituting a temporary profile when the global broker is unavailable", async () => {
 		spyOn(shared, "ensureSharedBrowser").mockResolvedValue(null);
 		const temporaryLaunch = spyOn(launch, "launchHeadlessBrowser").mockRejectedValue(new Error("temporary launch"));

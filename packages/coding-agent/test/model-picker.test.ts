@@ -55,6 +55,7 @@ function createPicker(options: {
 	models: Model[] | (() => Model[]);
 	scoped?: boolean;
 	settings?: Settings;
+	forbiddenProviders?: () => readonly string[];
 	registry?: RegistryOverrides;
 	picker?: ModelPickerOptions;
 }): PickerHarness {
@@ -73,7 +74,7 @@ function createPicker(options: {
 	const onCancel = vi.fn();
 	const picker = new ModelPickerComponent(
 		ui,
-		createModelBrowserSource(settings),
+		createModelBrowserSource(settings, undefined, options.forbiddenProviders),
 		registry,
 		options.scoped ? modelsFn().map(model => ({ model })) : [],
 		{ onPick, onPickRole, onCancel },
@@ -91,6 +92,24 @@ describe("ModelPicker", () => {
 		if (!testTheme) {
 			throw new Error("Failed to load dark theme for ModelPicker tests");
 		}
+	});
+
+	test("refreshes scoped model rows when session provider restrictions change", () => {
+		let forbidden: readonly string[] = [];
+		const { picker, onPick } = createPicker({
+			models: [makeModel("blocked", "restricted-example"), makeModel("allowed", "allowed-example")],
+			scoped: true,
+			forbiddenProviders: () => forbidden,
+		});
+		picker.handleInput("restricted-example");
+		expect(normalize(picker.render(120))).toContain("blocked/");
+		forbidden = ["blocked"];
+		expect(normalize(picker.render(120))).not.toContain("blocked/");
+		picker.handleInput("\r");
+		expect(onPick).not.toHaveBeenCalled();
+		forbidden = [];
+		picker.handleInput("\r");
+		expect(onPick.mock.calls[0]?.[0].provider).toBe("blocked");
 	});
 
 	test("shows kind-role metadata only on accepted model kinds", () => {

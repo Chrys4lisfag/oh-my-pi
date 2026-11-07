@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `/provider forbid` with an Apply/Cancel checkbox picker and exact-ID text commands for persisted session-local provider blocks, inherited by child agents and excluded from model choices without changing global settings.
 - Added Ctrl+G external editing for selected tree/rewind messages, saving readable edits to live context and session history without branching.
 - Added confirmed Ctrl+Delete removal of selected tree/rewind messages from memory and saved history, preserving later branches and tool-call consistency.
 - Added `/compact-merge [target]` to locally shake older tool/assistant content and combine history for provider message-count limits, retaining recovery data.
@@ -12,12 +13,17 @@
 
 ### Changed
 
+- Compact reminders now steer the active run between calls instead of waiting for the agent to yield.
 - Browser opens now always use visible Chromium with global autosaved state and persistent tabs; `/browser` reports this enforced policy.
 - Windows source replacement now installs missing Rust automatically, discovers Cargo outside PATH, and runs without interactive pauses.
 - Advisor tool usage now restores alongside costs in the bounded background scan without delaying session startup.
 
 ### Fixed
 
+- Fixed multiple compactions accumulating duplicate pending compact reminders.
+- Fixed fresh summaries retaining stale `/compact-merge` archives that kept old history in the prompt after compaction.
+- Restored relay control of existing Chrome tabs while keeping visible, global, persistent defaults for OMP-managed browsers.
+- Fixed provider message-count-limit errors stopping a fallback chain early; the next usable route is now tried before suggesting local compaction.
 - Fixed `/compact-merge` being blocked by older images; source images now remain in the packed archive instead of protecting the entire remaining conversation.
 - Fixed external-editor return replaying long conversation histories during terminal resizes, including delayed Orca resizes after typing resumes.
 - Fallback failures now retain each provider/model and its error in the transcript, including after retries finish.

@@ -704,6 +704,27 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
 	});
 
+	it("allows a route message-count cap without retrying token-overflow or executed-output failures", () => {
+		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
+		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));
+		const message = {
+			...makeMessage([], model),
+			errorMessage: "413 Chat history exceeds the 800-message limit (param=chat_history_too_large)",
+		} as AssistantMessage;
+		message.errorId = AIError.classifyMessage(message);
+		expect(recovery.isRetryableError(message)).toBe(false);
+		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
+		const tokenOverflow = { ...message, usage: { ...USAGE, input: (model.contextWindow ?? 0) + 1_000 } };
+		expect(recovery.isHardErrorFallbackEligible(tokenOverflow)).toBe(false);
+		const executed = {
+			...message,
+			content: [
+				{ type: "toolCall" as const, id: "executed-call", name: "bash", arguments: { command: "write output" } },
+			],
+		};
+		expect(recovery.isHardErrorFallbackEligible(executed)).toBe(false);
+	});
+
 	it("keeps pure token-context overflows barred from the configured chain", () => {
 		const fallbackChains = { [`${model.provider}/${model.id}`]: ["openai/gpt-4o-mini"] };
 		const recovery = new TurnRecovery(createHost(model, modelRegistry, { fallbackChains }));

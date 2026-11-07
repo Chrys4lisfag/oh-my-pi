@@ -191,7 +191,7 @@ describe("Tern browser.open policy", () => {
 					{ action: "open", name: "external-tern", timeout: 5, app },
 					{ session, toolCallId: "tern-open-rejected" },
 				),
-			).rejects.toThrow("browser.open always uses headed, persistent global Chromium");
+			).rejects.toThrow(/incompatible|requires an enabled relay/);
 			expect(fake.requests).toEqual([]);
 			expect(executable).not.toHaveBeenCalled();
 		},

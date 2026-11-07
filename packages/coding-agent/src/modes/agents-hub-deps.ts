@@ -61,9 +61,10 @@ export function createAgentsHubDeps(
 	activeModelPattern?: string,
 	defaultModelPattern?: string,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	sessionForbiddenProviders?: () => readonly string[],
 ): AgentsHubDeps {
 	return {
-		browserSource: createModelBrowserSource(settings, sessionServiceTier),
+		browserSource: createModelBrowserSource(settings, sessionServiceTier, sessionForbiddenProviders),
 		loadAgents: async () => {
 			const { agents } = await discoverAgents(cwd, undefined, extensionRoots());
 			const disabled = new Set(cfgTaskDisabledAgents.get(settings));

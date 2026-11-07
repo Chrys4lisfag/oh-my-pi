@@ -173,6 +173,8 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		defaultThinkingLevel: Effort.Medium,
 	});
 	const session = {
+		modelRegistry,
+		getForbiddenProviders: () => [],
 		sessionManager: {
 			getSessionFile: () => mainFile,
 			getCwd: () => cwd,

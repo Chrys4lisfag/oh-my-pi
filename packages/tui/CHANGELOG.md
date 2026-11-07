@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Fixed open model pickers retaining providers after session restrictions change.
 - Distinguish retained source images from Snapcompact frames in expanded compaction details.
 - Fixed external-editor return replaying the entire transcript after host layout changes, including when typing precedes delayed resize restoration.
 - Kept failed fallback requests visible with their provider/model and full expandable error details after retries recover or are superseded, including reconstructed transcripts.

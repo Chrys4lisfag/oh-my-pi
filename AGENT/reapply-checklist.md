@@ -177,10 +177,12 @@ separate closed blocks.
 
 ### `packages/coding-agent/src/tools/browser/launch.ts`
 
-Preserve upstream discovery and backend internals, but agent `browser.open` always
-selects managed headed, global, persistent Chromium, including omitted/false flags.
-External backend inspection remains available through `targets`; incompatible opens
-must fail rather than silently replace a logged-in external browser.
+Managed `browser.open` selects headed, global, persistent Chromium even for
+omitted/false flags. Explicit or configured relay selection instead controls
+the user's browser through the extension; targets can be adopted without URL
+navigation. Never silently replace a failed relay with a managed profile.
+Retain relay opt-out/kill-switch, borrowed-tab detach, and managed-only window
+activation/persistence operations. Other incompatible external opens fail.
 
 Keep `--enable-automation` on Windows. Headed daemons need `windowsHide:false`, no
 `--no-startup-window`, and activation/minimized-window restoration on every open.
@@ -260,8 +262,10 @@ so ordinary images use normal vision pricing, not Snapcompact frame eviction.
 Unknown opaque media remains protected. The 4K manual-shake tail is a preference:
 stop extending it when that would consume all history or exceed the count budget.
 Legitimate dangling calls are stripped by the normal context projection.
-Explicit count errors suggest `/compact-merge` after provider fallback, without
-automatically invoking LLM compaction for that count-only failure.
+Explicit count errors are switch-only fallback failures, not token-overflow
+vetoes; try the next usable route before suggesting `/compact-merge` on chain
+exhaustion. Preserve genuine usage-backed overflow and replay-safety checks;
+do not automatically invoke LLM compaction for a count-only failure.
 Keep lifecycle TUI/ACP/RPC registration and the print-mode local-command allowlist.
 
 ```sh

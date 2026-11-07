@@ -5,6 +5,8 @@ import { isBlobRef } from "./blob-store";
 
 export const COMPACT_MERGE_ARCHIVE_KEY = "compactMergeArchive";
 
+const COMPACT_MERGE_SUMMARY_CHUNK_CHARS = 512;
+
 export interface CompactMergeArchive {
 	version: 1;
 	blocks: (TextContent | ImageContent)[];
@@ -39,6 +41,32 @@ export function getCompactMergeArchive(preserveData: unknown): CompactMergeArchi
 		throw new Error("Compact merge archive contains unsupported or invalid content; no history was changed.");
 	}
 	return { version: 1, blocks: archive.blocks };
+}
+
+export function stripCompactMergeArchive(
+	preserveData: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	if (!preserveData || !Object.hasOwn(preserveData, COMPACT_MERGE_ARCHIVE_KEY)) return preserveData;
+	const { [COMPACT_MERGE_ARCHIVE_KEY]: _archive, ...remaining } = preserveData;
+	return Object.keys(remaining).length > 0 ? remaining : undefined;
+}
+
+export function splitCompactMergeTextBlocks(blocks: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {
+	const chunks: (TextContent | ImageContent)[] = [];
+	for (const block of blocks) {
+		if (block.type !== "text" || block.text.length <= COMPACT_MERGE_SUMMARY_CHUNK_CHARS) {
+			chunks.push(block);
+			continue;
+		}
+		for (let start = 0; start < block.text.length;) {
+			let end = Math.min(start + COMPACT_MERGE_SUMMARY_CHUNK_CHARS, block.text.length);
+			const lastCodeUnit = block.text.charCodeAt(end - 1);
+			if (end < block.text.length && lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) end--;
+			chunks.push({ type: "text", text: block.text.slice(start, end) });
+			start = end;
+		}
+	}
+	return chunks;
 }
 
 export function compactMergeHistoryBlocks(

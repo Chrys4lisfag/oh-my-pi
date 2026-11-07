@@ -126,6 +126,8 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import { shouldEnableAppendOnlyContext } from "../config/append-only-context-mode";
 import type { ModelRegistry } from "../config/model-registry";
+import { SessionProviderPolicy } from "./provider-policy";
+import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
 	disabledProviderIds,
 	getModelMatchPreferences,
@@ -1203,6 +1205,7 @@ export class AgentSession implements SettingsScope {
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
+	readonly #providerPolicy: SessionProviderPolicy;
 	/** Creation-time permission for switchSession to keep the current model when a target's saved model is unrestorable. */
 	readonly #allowSessionModelFallback: boolean;
 	readonly #disableModelFallback: boolean;
@@ -2007,7 +2010,11 @@ export class AgentSession implements SettingsScope {
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
-		this.#modelRegistry = config.modelRegistry;
+		this.#providerPolicy =
+			config.providerPolicy ?? new SessionProviderPolicy(this.sessionManager, config.modelRegistry);
+		this.#modelRegistry = this.#providerPolicy.registry(config.modelRegistry);
+		this.agent.streamFn = this.#providerPolicy.guardStream(this.agent.streamFn);
+		if (this.agent.getApiKey) this.agent.getApiKey = this.#providerPolicy.guardGetApiKey(this.agent.getApiKey);
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
 		this.#interactivePrompts = config.interactivePrompts !== false;
@@ -2145,6 +2152,7 @@ export class AgentSession implements SettingsScope {
 			agent: this.agent,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
+			isProviderForbidden: provider => this.isProviderForbidden(provider),
 			sessionManager: this.sessionManager,
 			providerSessionState: this.#providerSessionState,
 			model: () => this.model,
@@ -2303,7 +2311,7 @@ export class AgentSession implements SettingsScope {
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
-		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		this.#sideStreamFn = this.#providerPolicy.guardStream(config.sideStreamFn ?? streamSimple);
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -2619,6 +2627,7 @@ export class AgentSession implements SettingsScope {
 		this.#syncAgentSessionId();
 		this.#todo.syncFromBranch();
 		this.#modelMentions.syncFromBranch();
+		this.#providerPolicy.syncFromBranch();
 		this.#goalRuntime = new GoalRuntime({
 			getState: () => this.#goalModeState,
 			setState: state => {
@@ -2724,7 +2733,7 @@ export class AgentSession implements SettingsScope {
 			memoryPrompt: config.advisorMemoryPrompt,
 			configs: config.advisorConfigs,
 			configWarnings: config.advisorConfigWarnings,
-			streamFn: config.advisorStreamFn,
+			streamFn: this.#providerPolicy.guardStream(config.advisorStreamFn ?? streamSimple),
 			createTransformProviderContext:
 				config.createAdvisorTransformProviderContext ??
 				(sharedTransformProviderContext ? () => sharedTransformProviderContext : undefined),
@@ -2835,6 +2844,8 @@ export class AgentSession implements SettingsScope {
 			syncTodoPhasesFromBranch: () => {
 				this.#todo.syncFromBranch();
 				this.#modelMentions.syncFromBranch();
+				this.#providerPolicy.syncFromBranch();
+				this.#providerPolicy.persistInheritance();
 			},
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
@@ -3208,6 +3219,24 @@ export class AgentSession implements SettingsScope {
 	/** Model registry for API key resolution and model discovery */
 	get modelRegistry(): ModelRegistry {
 		return this.#modelRegistry;
+	}
+
+	getForbiddenProviders(): readonly string[] {
+		return this.#providerPolicy.getForbiddenProviders();
+	}
+
+	getForbiddableProviders(): string[] {
+		return this.#providerPolicy.getForbiddableProviders();
+	}
+
+	async setForbiddenProviders(providers: readonly string[]): Promise<void> {
+		this.#providerPolicy.setForbiddenProviders(providers);
+		await this.sessionManager.ensureOnDisk();
+		await this.sessionManager.flush();
+	}
+
+	isProviderForbidden(provider: string): boolean {
+		return this.#providerPolicy.isProviderForbidden(provider);
 	}
 
 	get asyncJobManager(): AsyncJobManager | undefined {
@@ -5407,6 +5436,7 @@ export class AgentSession implements SettingsScope {
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
 		try {
+			if (this.model) this.#providerPolicy.assertAllowed(this.model.provider);
 			// During an automatic-retry saga the primary model's selector cooldown
 			// can expire while a chain-tail fallback is still mid-backoff. Restoring
 			// the primary then would reset the retry budget and re-enter a model
@@ -6906,6 +6936,7 @@ export class AgentSession implements SettingsScope {
 
 	async #runUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
 		if (signal?.aborted) return false;
+		if (this.model) this.#providerPolicy.assertAllowed(this.model.provider);
 		const generation = this.#promptGeneration;
 
 		const controller = new AbortController();
@@ -8832,6 +8863,7 @@ export class AgentSession implements SettingsScope {
 				text = expandSlashCommand(text, this.#slashCommands);
 			}
 		}
+		if (this.model) this.#providerPolicy.assertAllowed(this.model.provider);
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
@@ -9407,6 +9439,7 @@ export class AgentSession implements SettingsScope {
 		// preflight denial) exits silently, and prompt() uses the outcome to hand
 		// the typed text back to the host instead of losing it.
 		await this.#waitForSynchronizedProfileApply();
+		if (this.model) this.#providerPolicy.assertAllowed(this.model.provider);
 		const synchronizedProfileApplyGeneration = this.#synchronizedProfileApplyGeneration;
 		const inFlightEpoch = this.#beginInFlight();
 		// Client ownership is reserved by #prompt before dispatch preprocessing
@@ -12035,6 +12068,8 @@ export class AgentSession implements SettingsScope {
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 				});
+				this.#providerPolicy.syncFromBranch();
+				this.#providerPolicy.persistInheritance();
 				this.#releaseQueuedTtsrReservations();
 				this.agent.reset();
 				this.tokenRate.reset();
@@ -12206,6 +12241,7 @@ export class AgentSession implements SettingsScope {
 				this.#bash.finishSessionTransition(bashTransition, false);
 				return false;
 			}
+			this.#providerPolicy.persistInheritance();
 			this.#bash.markSessionTransition(bashTransition);
 			this.#bash.finishSessionTransition(bashTransition, true);
 			// The fork clones the transcript and keeps this recovery state running
@@ -12351,6 +12387,11 @@ export class AgentSession implements SettingsScope {
 	/** Lists available models after applying the configured enabled-model filter. */
 	getAvailableModels(): Model[] {
 		return this.#models.getAvailableModels();
+	}
+
+	/** Resolve transition metadata without applying the departing branch's provider restrictions. */
+	findModelForSessionSwitch(provider: string, modelId: string): Promise<Model | undefined> {
+		return this.#providerPolicy.findModelForSessionSwitch(provider, modelId);
 	}
 
 	/** Selects the session thinking level and optionally persists it as the default. */
@@ -12837,6 +12878,8 @@ export class AgentSession implements SettingsScope {
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#modelMentions.syncFromBranch();
+		this.#providerPolicy.syncFromBranch();
+		this.#providerPolicy.persistInheritance();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 		this.#checkpointState = undefined;
 		this.#pendingRewindReport = undefined;
@@ -12942,6 +12985,7 @@ export class AgentSession implements SettingsScope {
 	}
 
 	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+		this.#providerPolicy.assertAllowed(model.provider);
 		const currentModel = this.model;
 		const isChanging = !currentModel || !modelsAreEqual(currentModel, model);
 		if (currentModel) {
@@ -13714,9 +13758,6 @@ export class AgentSession implements SettingsScope {
 		},
 	): Promise<boolean> {
 		const explicitModel = options?.model;
-		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
-			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
-		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
@@ -13822,6 +13863,7 @@ export class AgentSession implements SettingsScope {
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
 			await this.sessionManager.setSessionFile(sessionPath);
+			this.#providerPolicy.syncFromBranch();
 			const targetProfileName = this.sessionManager.getSessionProfile();
 			const targetProfileSnapshot = this.sessionManager.getSessionProfileSnapshot();
 			if (targetProfileName) {
@@ -13888,8 +13930,21 @@ export class AgentSession implements SettingsScope {
 				this.getSessionProfileName() ? this.settings.getModelRole("default") : undefined,
 			);
 			let targetModel = explicitModel;
+			if (targetModel) {
+				this.#providerPolicy.assertAllowed(targetModel.provider);
+				if (!this.#modelRegistry.hasConfiguredAuth(targetModel)) {
+					throw new Error(`No API key for ${targetModel.provider}/${targetModel.id}`);
+				}
+			}
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
+				const savedProvider = parseModelString(targetModelStrings[0])?.provider;
+				const savedProviderForbidden = savedProvider !== undefined && this.isProviderForbidden(savedProvider);
+				if (savedProviderForbidden) {
+					throw new Error(
+						`Saved provider "${savedProvider}" is forbidden in that session. Resume it directly to select another model or change /provider forbid.`,
+					);
+				}
 				targetModel = await this.#resolveSessionModel(targetModelStrings);
 				if (!targetModel && switchingToDifferentSession) {
 					// Like startup resume: never hand the transcript to a model the
@@ -13934,6 +13989,8 @@ export class AgentSession implements SettingsScope {
 			this.#advisors.resetSessionState({ preserveCost: true });
 			this.#todo.syncFromBranch();
 			this.#modelMentions.syncFromBranch();
+			this.#providerPolicy.syncFromBranch();
+			this.#providerPolicy.persistInheritance();
 			if (switchingToDifferentSession) {
 				this.#closeAllProviderSessions("session switch");
 			} else if (didReloadConversationChange) {
@@ -14125,6 +14182,7 @@ export class AgentSession implements SettingsScope {
 			}
 			this.#todo.syncFromBranch();
 			this.#modelMentions.syncFromBranch();
+			this.#providerPolicy.syncFromBranch();
 			this.#advisors.resetAllRuntimes();
 			this.#advisors.reattachRecorderFeeds();
 			this.#reconnectToAgent();
@@ -14300,6 +14358,8 @@ export class AgentSession implements SettingsScope {
 			this.#rehydrateCheckpointRewindState();
 			this.#todo.syncFromBranch();
 			this.#modelMentions.syncFromBranch();
+			this.#providerPolicy.syncFromBranch();
+			this.#providerPolicy.persistInheritance();
 			this.#freshProviderSessionId = undefined;
 			this.#clearInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
@@ -14431,6 +14491,8 @@ export class AgentSession implements SettingsScope {
 			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
 			this.#todo.syncFromBranch();
 			this.#modelMentions.syncFromBranch();
+			this.#providerPolicy.syncFromBranch();
+			this.#providerPolicy.persistInheritance();
 			this.#freshProviderSessionId = undefined;
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
@@ -14763,6 +14825,8 @@ export class AgentSession implements SettingsScope {
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#modelMentions.syncFromBranch();
+		this.#providerPolicy.syncFromBranch();
+		this.#providerPolicy.persistInheritance();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 
 		this.#branchSummaryAbortController = undefined;

@@ -192,7 +192,10 @@ describe("committed compaction lifecycle", () => {
 		await session.sessionManager.flush();
 		const reopened = await SessionManager.open(session.sessionFile!);
 		try {
-			expect(reopened.buildSessionContext().messages).toEqual(session.messages);
+			// Custom-note delivery and journal append stamp their clocks independently.
+			expect(reopened.buildSessionContext().messages.map(({ timestamp: _time, ...message }) => message)).toEqual(
+				session.messages.map(({ timestamp: _time, ...message }) => message),
+			);
 			expect(snapshots(reopened.buildSessionContext().messages)).toEqual(snapshots(session.messages));
 		} finally {
 			await reopened.close();

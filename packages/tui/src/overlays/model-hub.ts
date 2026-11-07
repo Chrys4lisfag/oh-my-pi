@@ -445,6 +445,7 @@ export class ModelHubComponent implements Component {
 	#allModels: Model[] = [];
 	#availableModels: ReadonlyArray<Model> = [];
 	#catalogReady = false;
+	#disabledProviders: readonly string[] = [];
 	#providerItems = new Map<string, ModelBrowserItem[]>();
 	#fallbackItems = new Map<string, ModelBrowserItem | undefined>();
 	/** {@link #availableItems} when the candidates are that whole catalog (All scope, no role filter). */
@@ -658,6 +659,7 @@ export class ModelHubComponent implements Component {
 	}
 
 	invalidate(): void {
+		this.#refreshSource();
 		this.#nativeVersion++;
 		this.#frame.invalidate();
 	}
@@ -666,6 +668,15 @@ export class ModelHubComponent implements Component {
 	#requestRender(): void {
 		this.#nativeVersion++;
 		this.#tui.requestRender();
+	}
+
+	#refreshSource(): void {
+		const disabled = this.#settings.disabledProviders;
+		if (
+			disabled.length !== this.#disabledProviders.length ||
+			disabled.some((id, index) => id !== this.#disabledProviders[index])
+		)
+			this.#syncFromRegistryState();
 	}
 
 	// ═══════════════════════════════════════════════════════════════════════
@@ -720,6 +731,7 @@ export class ModelHubComponent implements Component {
 
 	/** Rebuild items, roles, and the sidebar from the registry's in-memory state. */
 	#syncFromRegistryState(): void {
+		this.#disabledProviders = [...this.#settings.disabledProviders];
 		this.#nativeVersion++;
 		// A background rebuild (provider refresh, mutation) must not yank the
 		// sidebar viewport: remember the focused entry's screen row so it — or
@@ -750,6 +762,9 @@ export class ModelHubComponent implements Component {
 				availableModels = [];
 			}
 		}
+		const disabled = new Set(this.#settings.disabledProviders);
+		allModels = allModels.filter(model => !disabled.has(model.provider));
+		availableModels = availableModels.filter(model => !disabled.has(model.provider));
 		const unchanged =
 			this.#catalogReady &&
 			allModels.length === this.#allModels.length &&
@@ -2415,6 +2430,7 @@ export class ModelHubComponent implements Component {
 	}
 
 	handleInput(data: string): void {
+		this.#refreshSource();
 		this.#nativeVersion++;
 		if (this.#assignmentPending) {
 			if (matchesSelectCancel(data)) this.#callbacks.onCancel();
@@ -3414,6 +3430,7 @@ export class ModelHubComponent implements Component {
 	}
 
 	render(width: number): readonly string[] {
+		this.#refreshSource();
 		const height = Math.max(16, this.#tui.terminal?.rows || process.stdout.rows || 40);
 		return this.#frame.render(width, height, this.#entries, this.#renderFooter(width - 4));
 	}
@@ -3428,6 +3445,7 @@ export class ModelHubComponent implements Component {
 	}
 
 	describe(cx: DescribeContext): NativeNode {
+		this.#refreshSource();
 		const usePicker = cx.supports("picker");
 		const cached = this.#nativeCache;
 		if (cached?.version === this.#nativeVersion && cached.picker === usePicker) return cached.node;
@@ -3452,6 +3470,7 @@ export class ModelHubComponent implements Component {
 	}
 
 	handleNativeEvent(event: NativeUiEvent): void {
+		this.#refreshSource();
 		const picked = pickerEvent(event);
 		if (picked) {
 			this.#handlePickerEvent(picked);

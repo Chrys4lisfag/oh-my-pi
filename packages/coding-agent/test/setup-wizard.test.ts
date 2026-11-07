@@ -173,6 +173,7 @@ describe("setup wizard model selection", () => {
 					},
 					setModel,
 					effectiveServiceTier: () => undefined,
+					getForbiddenProviders: () => [],
 				},
 				ui: { terminal: { rows: 30 } },
 			},
@@ -374,6 +375,7 @@ describe("setup wizard short terminals", () => {
 				invalidate: () => {},
 			},
 			session: {
+				getForbiddenProviders: () => [],
 				modelRegistry: {
 					authStorage: {
 						credentials: { has: () => false },
@@ -411,6 +413,27 @@ describe("setup wizard short terminals", () => {
 				expect(frame.length).toBe(24);
 				expect(frame.some(line => line.includes(`${theme.nav.cursor} `))).toBe(true);
 			}
+		} finally {
+			nowSpy.mockRestore();
+			component.dispose();
+		}
+	});
+
+	it("omits session-forbidden providers from setup sign-in choices", async () => {
+		await initTheme(false, "unicode", false, "titanium", "light");
+		const ctx = shortTerminalCtx(30);
+		Object.assign(ctx.session, { getForbiddenProviders: () => ["openai-codex", "anthropic"] });
+		const component = new SetupWizardComponent(createSetupHost(ctx), [providersSetupScene]);
+		void component.run();
+		component.handleInput("\r");
+		const nowSpy = skipDissolve();
+		try {
+			const frame = component
+				.render(110)
+				.map(line => Bun.stripANSI(line))
+				.join("\n");
+			expect(frame).not.toContain("ChatGPT Plus/Pro");
+			expect(frame).not.toContain("Anthropic (Claude Pro/Max)");
 		} finally {
 			nowSpy.mockRestore();
 			component.dispose();

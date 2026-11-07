@@ -99,18 +99,18 @@ or `--fork`.
 
 #### Model selection
 
-| Flag                         | Description                                                                                                                |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `--model <id-or-role>` | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
-| `--smol <id>`                | Smol/fast model for lightweight tasks (or `PI_SMOL_MODEL`).                                                                |
-| `--slow <id>`                | Slow/reasoning model for thorough analysis (or `PI_SLOW_MODEL`).                                                           |
-| `--plan <id>`                | Plan model for architectural planning (or `PI_PLAN_MODEL`).                                                                |
-| `--model <id-or-role>` | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
-| `--provider <name>`          | Provider to use (legacy; prefer `--model`).                                                                                |
-| `--api-key <key>`            | API key (defaults to env vars).                                                                                            |
-| `--provider-session-id <id>` | Reuse a specific provider-side session id for continuity and cache scoping.                                                |
-| `--prompt-cache-key <key>`   | Override the provider prompt-cache key for this session.                                                                   |
-| `--service-tier <tier>`      | OpenAI service tier: `none`, `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast` (`none` omits `service_tier`). |
+| Flag                         | Description                                                                                                                                              |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--model <id-or-role>`       | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
+| `--smol <id>`                | Smol/fast model for lightweight tasks (or `PI_SMOL_MODEL`).                                                                                              |
+| `--slow <id>`                | Slow/reasoning model for thorough analysis (or `PI_SLOW_MODEL`).                                                                                         |
+| `--plan <id>`                | Plan model for architectural planning (or `PI_PLAN_MODEL`).                                                                                              |
+| `--model <id-or-role>`       | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
+| `--provider <name>`          | Provider to use (legacy; prefer `--model`).                                                                                                              |
+| `--api-key <key>`            | API key (defaults to env vars).                                                                                                                          |
+| `--provider-session-id <id>` | Reuse a specific provider-side session id for continuity and cache scoping.                                                                              |
+| `--prompt-cache-key <key>`   | Override the provider prompt-cache key for this session.                                                                                                 |
+| `--service-tier <tier>`      | OpenAI service tier: `none`, `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast` (`none` omits `service_tier`).                               |
 
 See [providers](./providers.md) and [models](./models.md) for model resolution.
 
@@ -349,3 +349,50 @@ Auto preserves OMP's normal usage balancing and session stickiness. A positive p
 A recovered higher-priority account normally reclaims selection immediately. An explicit per-account `reclaimAbovePct` opts into measured recovery hysteresis before it reclaims a warm backup. Returning priority to Auto preserves this separate policy field.
 
 Priorities persist in `auth.accountPolicies` by provider and OAuth identity, including organization where available. Raw API-key entries have no editable priority. Returning to Auto removes only the priority and preserves any configured reserve. If another settings layer overrides the policy, the manager reports that source rather than pretending a global edit took effect.
+
+## Session provider restrictions
+
+`/provider forbid` opens a checkbox picker in the interactive TUI. It lists all
+known provider IDs, including providers already forbidden in this session, so
+they can be allowed again. **Checked means forbidden**, not enabled. Use the arrow
+keys or type to search, then Enter to toggle a provider. Select **Apply** and press
+Enter to save; **Cancel** or Escape discards every pending toggle.
+
+| Command                             | Effect                                                                                                                                                       |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/provider`                         | Show the current forbidden list, known provider IDs, and text-command usage.                                                                                 |
+| `/provider status`                  | Show the current forbidden list and warn if the active provider is forbidden.                                                                                |
+| `/provider forbid`                  | Open the checkbox picker in the TUI; in text, print, RPC, or ACP mode, show status and usage without changing anything.                                      |
+| `/provider forbid <provider-id>...` | Replace the entire forbidden list with the space-separated IDs. Use exact, case-sensitive IDs; duplicates are ignored. Unknown IDs reject the entire change. |
+| `/provider forbid none`             | Clear this session's forbidden list. `none` must be the only argument.                                                                                       |
+
+For example, `/provider forbid anthropic openai` forbids exactly those two
+providers; a later `/provider forbid anthropic` allows `openai` again. Commas are
+not separators. `/providers` remains the separate alias for `/setup`.
+
+The restriction is saved in the current session history, survives resume, and
+is inherited when that history is forked. An unrelated new session starts without
+these restrictions. With `--no-session`, the list lasts only for that in-memory
+session. No global provider settings, credentials, model roles, or fallback-chain
+configuration are changed; clearing the session list does not enable a provider
+disabled globally.
+
+Child agents cannot clear restrictions inherited from their parent: changing the
+child's local list only changes its own additional restrictions. After Apply or
+a text command, OMP reports the effective list and explicitly identifies any
+inherited providers that remain blocked despite being unchecked. Restrictions
+inherited when a child starts remain in that child's history; allowing them in
+the parent does not clear that existing child's inherited baseline. Allow the
+providers in the parent and start a new child agent to use them.
+
+Forbidden providers are hidden from model choices and cannot be used by this
+session's model requests, fallback attempts, auxiliary model work, or inherited
+child-agent requests. It is valid to forbid the current provider: OMP warns you
+to select an allowed model with `/model`, keeps the current selection unchanged,
+and refuses the next request rather than silently switching providers. Uncheck
+that provider and Apply, or use `/provider forbid none`, to allow it again.
+
+Resuming with a forbidden saved provider opens the session without selecting a
+replacement model. Use `/model` or `/provider forbid none` to recover. Restrictions
+apply to model requests; shared catalog discovery is not a per-session network
+firewall, and provider credentials remain available to other sessions.

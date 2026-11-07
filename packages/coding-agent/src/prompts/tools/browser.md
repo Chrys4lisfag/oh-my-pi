@@ -1,10 +1,10 @@
-Drive visible Chromium tabs from JavaScript or Python Eval with the global `browser` object. Every open enforces `headed: true`, `globalState: true`, and `persist: true`, including omitted or false flags.
+Drive Chromium tabs from JavaScript or Python Eval with `browser`. Managed opens enforce visible/global/persistent state; relay opens control the user's existing browser with `app:{relay:true,target}`.
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JavaScript execution, authenticated sessions, and interactive actions.
 - JavaScript: `await browser.open(options)` returns a `BrowserTab`; `browser.tab(name)` returns an existing handle; `await browser.tabs()` lists managed tabs; `await browser.targets({app?})` inspects the user's Tern or relay pages without adopting them; `await browser.close(options)` releases tabs.
 - Python: `await browser.open(name=…, url=…)`, synchronous `browser.tab(name)`, `await browser.tabs()`, `await browser.targets(app=…)`, and `await browser.close(name=…)`. Python methods accept keyword arguments.
-- `targets` options: `app`, `timeout`. Inspect Tern browser blocks or relay pages (e.g. `app: {relay: true}`); returns `{target, title, url, shown?, docked?, driven?, tab?}` entries. Target inspection does not change the managed-open policy: `open` rejects external targets.
+- `targets` options: `app`, `timeout`. Inspect relay pages with `app: {relay: true}`; returns `{target, title, url, shown?, docked?, driven?, tab?}`. Adopt a returned relay target with `open({name, app:{relay:true,target}})`; omit `url` to keep its current page.
 - `open` options: `name`, `url`, `app`, `viewport`, `wait_until`, `dialogs`, `allowed_domains`, `init_scripts`, `downloads`, `user_agent`, `ignore_https_errors`, `allow_file_access`, `headed`, `globalState`, `timeout`, `persist`.
 - `close` options: `name`, `all`, `kill`, `timeout`.
 - `open`, `close`, and `run` take `timeout` in seconds (default 30, capped by `tools.maxTimeout` when set, clamped to 1–300); `waitFor*` helpers take `timeout` in milliseconds.
@@ -41,15 +41,16 @@ Drive visible Chromium tabs from JavaScript or Python Eval with the global `brow
 
 Browser policy:
 
-- Every `open`, including reuse, uses visible managed Chromium with autosaved global state and persistent tabs. `headed`, `globalState`, and `persist` accept booleans but are forced true, even when false or omitted. Automatic Tern/cmux selection and `browser.headless` do not override this policy.
-- Every open or reuse activates the managed tab and restores its minimized window; screenshots alone do not raise it.
+- Managed Chromium opens force `headed`, `globalState`, and `persist` true, even when false or omitted. Automatic Tern/cmux selection and `browser.headless` do not override managed defaults.
+- Managed opens activate the tab and restore its minimized window. Explicit `app.relay:true` or an enabled relay instead controls Chrome through its extension, using the user's existing browser state, not the OMP global profile. `app.relay:false` opts out.
 - Persistent cookies, localStorage, IndexedDB, and other persistent site data are shared across projects and sessions in OMP's headed global profile, not your personal Chrome profile. The global browser stays running without clients and uses Chromium's normal session restoration after restart; sites can still expire or revoke logins. No `saveState`/`loadState` call is required. Existing project and hidden profile data is never imported or copied.
 - The headed browser uses its native password manager and OS credential store. A broker-owned companion flushes cookie changes while the browser runs (cookie-response triggers plus a one-second timer), even without agent clients. This does not guarantee zero loss for writes racing a crash; no plaintext cookie snapshots are written.
-- `open` rejects `app.path`, `app.args`, `app.cdp_url`, `app.target`, `app.relay:true`, and `app.tern:true`. Configured CDP or an enabled relay also fails rather than silently selecting another profile; clear `browser.cdpUrl` or disable the relay (`app.relay:false` opts out). `app.tern:false` is accepted.
+- For relay control, inspect `browser.targets({app:{relay:true}})` then use its exact target with `browser.open({name,app:{relay:true,target}})`. Relay failure NEVER silently opens managed Chromium. `PI_BROWSER_RELAY=0` disables relay control.
+- `open` rejects `app.path`, `app.args`, `app.cdp_url`, and `app.tern:true`; `app.target` requires relay selection. Clear configured `browser.cdpUrl` for managed opens. `app.tern:false` is accepted.
 - `allow_file_access:true` is incompatible with the shared global profile. `ignore_https_errors` applies per tab through CDP. Failed persistent-profile acquisition never falls back to temporary or project storage.
 - Reopening a named tab in a different browser/profile is rejected: explicitly close it first or use another name. Reopening the same global headed tab restores `persist:true`, even when another session created it.
-- Pages survive turn settle, idle close, session disposal, and process exit; disposal releases workers/connections, not pages. Explicit `browser.close` still closes the page without clearing global site data. Logging out or clearing storage affects other projects using this profile; NEVER do either without authorization.
-- `targets` retains Tern/relay inspection; it does not authorize adoption, navigation, or interaction with the user's own pages.
+- Managed pages survive settle, idle close, session disposal, and process exit; explicit close closes their page without clearing site data. Borrowed relay tabs detach on close without closing the user's tab. NEVER log out or clear storage without authorization.
+- `targets` retains Tern inspection, but Tern opens are not supported by this policy. Listing a page alone does not authorize changing it; follow the user's requested scope.
  </instruction>
 
 <examples>
@@ -74,5 +75,5 @@ await tab.close()
 - MUST open a tab before direct use; `browser.tab(name)` does not open one.
 - Default to `tab.observe()`; use screenshots for visual confirmation.
 - `tab.run` has full Bun/Node and tool-bridge access; it is not sandboxed.
-- Every open is headed, globally stateful, and persistent; external app/attach opens are rejected.
+- Managed opens enforce visible/global/persistent state. Relay opens use existing user-browser state; NEVER substitute a fresh managed window for a failed relay.
 </critical>

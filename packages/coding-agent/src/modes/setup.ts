@@ -22,7 +22,7 @@ import {
 	cfgThemeDark,
 	cfgThemeLight,
 } from "./settings";
-import { cfgDisabledProviders, cfgModelRoleStorage } from "../config/model-settings";
+import { cfgModelRoleStorage } from "../config/model-settings";
 
 export { ALL_SCENES, CURRENT_SETUP_VERSION };
 export type { SetupScene, SetupSceneHost } from "@oh-my-pi/pi-tui/setup/scenes/types";
@@ -30,7 +30,11 @@ export { runStartupSplash } from "@oh-my-pi/pi-tui/setup/startup-splash";
 
 /** Bind application preferences and runtime effects to the setup presentation. */
 export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
-	const modelSource = createModelBrowserSource(ctx.settings, model => ctx.session.effectiveServiceTier(model));
+	const modelSource = createModelBrowserSource(
+		ctx.settings,
+		model => ctx.session.effectiveServiceTier(model),
+		() => ctx.session.getForbiddenProviders(),
+	);
 	return {
 		ui: ctx.ui,
 		get statusLine() {
@@ -46,7 +50,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			return cfgColorBlindMode.get(ctx.settings);
 		},
 		get disabledProviders() {
-			return cfgDisabledProviders.get(ctx.settings);
+			return modelSource.disabledProviders;
 		},
 		get authStorage() {
 			return ctx.session.modelRegistry.authStorage;

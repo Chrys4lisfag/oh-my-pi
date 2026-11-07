@@ -2,7 +2,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI, ReadonlySessionManager } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ReadonlySessionManager } from "@oh-my-pi/pi-coding-agent";
 
 export type CompactReminderConfig = {
 	enabled: boolean;
@@ -342,24 +342,54 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 	const automaticCompactionHandledAtCommit = new Set<string>();
 	const automaticEndHandledAwaitingCommit = new Set<string>();
 	const suppressNextAgentEndAfterCompaction = new Set<string>();
-	const pendingReminderTurnSessions = new Set<string>();
+	const pendingReminderTurnSessions = new Map<string, { id: string; queued: boolean }>();
+	const sendingReminderSessions = new Set<string>();
+	const deliveredReminderTurnSessions = new Set<string>();
 
 	const syncState = (ctx: { sessionManager: ReadonlySessionManager }) => {
 		config = readConfig(ctx.sessionManager);
 		midState = readMidReminderState(ctx.sessionManager);
 	};
-	const sendReminder = (sessionManager: ReadonlySessionManager) => {
+	const reconcilePendingReminder = (ctx: ExtensionContext) => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		const pending = pendingReminderTurnSessions.get(sessionId);
+		if (!pending || sendingReminderSessions.has(sessionId)) return;
+		if (ctx.hasPendingMessages()) {
+			pending.queued = true;
+		} else if (pending.queued) {
+			pendingReminderTurnSessions.delete(sessionId);
+		}
+	};
+	const sendReminder = async (ctx: ExtensionContext) => {
+		reconcilePendingReminder(ctx);
 		if (!config.enabled || !config.instructions.trim()) return;
-		pi.sendMessage(
-			{
-				customType: "compact-reminder",
-				content: `[Compact reminder sent]\n${config.instructions}`,
-				display: true,
-				attribution: "user",
-			},
-			{ triggerTurn: true, deliverAs: "followUp" },
-		);
-		pendingReminderTurnSessions.add(sessionManager.getSessionId());
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (pendingReminderTurnSessions.has(sessionId) || sendingReminderSessions.has(sessionId)) return;
+		const pending = { id: crypto.randomUUID(), queued: false };
+		pendingReminderTurnSessions.set(sessionId, pending);
+		sendingReminderSessions.add(sessionId);
+		try {
+			await pi.sendMessage(
+				{
+					customType: "compact-reminder",
+					content: `[Compact reminder sent]\n${config.instructions}`,
+					display: true,
+					attribution: "user",
+					details: { compactReminderId: pending.id, sessionId },
+				},
+				{ triggerTurn: true, deliverAs: "steer" },
+			);
+		} catch (error) {
+			if (pendingReminderTurnSessions.get(sessionId) === pending) {
+				pendingReminderTurnSessions.delete(sessionId);
+			}
+			throw error;
+		} finally {
+			sendingReminderSessions.delete(sessionId);
+			if (ctx.sessionManager.getSessionId() === sessionId && ctx.hasPendingMessages()) {
+				pending.queued = true;
+			}
+		}
 	};
 	const resetMidReminder = (sessionManager: ReadonlySessionManager) => {
 		const reset = { sessionId: sessionManager.getSessionId(), lastCheckpointTokens: 0 };
@@ -384,11 +414,13 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 		return `${source.firstKeptEntryId}:${source.tokensBefore}`;
 	};
 	const remindedCompactions = new Set<string>();
-	const handleCompaction = (
-		sessionManager: ReadonlySessionManager,
+	const handleCompaction = async (
+		ctx: ExtensionContext,
 		suppressOriginalAgentEnd: boolean,
 		options?: { identity?: string },
 	) => {
+		const { sessionManager } = ctx;
+		syncState(ctx);
 		resetMidReminder(sessionManager);
 		if (suppressOriginalAgentEnd) {
 			suppressNextAgentEndAfterCompaction.add(sessionManager.getSessionId());
@@ -403,12 +435,45 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 				if (oldest !== undefined) remindedCompactions.delete(oldest);
 			}
 		}
-		sendReminder(sessionManager);
+		try {
+			await sendReminder(ctx);
+		} catch (error) {
+			if (options?.identity !== undefined) remindedCompactions.delete(options.identity);
+			throw error;
+		}
 	};
 
 	pi.on("session_start", async (_event, ctx) => syncState(ctx));
 	pi.on("session_switch", async (_event, ctx) => syncState(ctx));
 	pi.on("session_branch", async (_event, ctx) => syncState(ctx));
+
+	const reminderDelivered = (event: { message: unknown }, ctx: ExtensionContext) => {
+		const message = event.message as {
+			customType?: string;
+			details?: { compactReminderId?: string; sessionId?: string };
+		};
+		if (message.customType !== "compact-reminder") return;
+		const sessionId = ctx.sessionManager.getSessionId();
+		const sourceSessionId = message.details?.sessionId;
+		if (
+			typeof sourceSessionId === "string" &&
+			pendingReminderTurnSessions.get(sourceSessionId)?.id === message.details?.compactReminderId
+		) {
+			pendingReminderTurnSessions.delete(sourceSessionId);
+		}
+		deliveredReminderTurnSessions.add(sessionId);
+	};
+	pi.on("message_start", reminderDelivered);
+	pi.on("message_end", reminderDelivered);
+	pi.on("session_shutdown", async (_event, ctx) => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		reconcilePendingReminder(ctx);
+		deliveredReminderTurnSessions.delete(sessionId);
+		suppressNextAgentEndAfterCompaction.delete(sessionId);
+		automaticCompactionInFlight.delete(sessionId);
+		automaticCompactionHandledAtCommit.delete(sessionId);
+		automaticEndHandledAwaitingCommit.delete(sessionId);
+	});
 
 	const command = {
 		description: "Configure visible post-compaction and mid-context reminders",
@@ -481,7 +546,7 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Try-compact ${config.enabled ? "enabled" : "disabled"} for this session.`, "info");
 				return;
 			}
-			ctx.ui.notify("Usage: /try-compact status|settings|load [number]|on|off", "info");
+			ctx.ui.notify("Usage: /try-compact status|settings|load [number]|on|off|send", "info");
 		},
 	};
 	pi.registerCommand("try-compact", command);
@@ -508,7 +573,7 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 		}
 		if (automaticEndHandledAwaitingCommit.delete(sessionId)) return;
 		const automaticReason = automaticCompactionInFlight.get(sessionId);
-		handleCompaction(ctx.sessionManager, automaticReason !== undefined && automaticReason !== "idle", {
+		await handleCompaction(ctx, automaticReason !== undefined && automaticReason !== "idle", {
 			identity: committedIdentity,
 		});
 		if (automaticReason !== undefined) automaticCompactionHandledAtCommit.add(sessionId);
@@ -520,7 +585,7 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 		automaticCompactionInFlight.delete(sessionId);
 		if (automaticCompactionHandledAtCommit.delete(sessionId)) return;
 		if (!event.result || event.aborted) return;
-		handleCompaction(ctx.sessionManager, automaticReason !== undefined && automaticReason !== "idle", {
+		await handleCompaction(ctx, automaticReason !== undefined && automaticReason !== "idle", {
 			identity: compactionIdentity(event.result),
 		});
 		automaticEndHandledAwaitingCommit.add(sessionId);
@@ -528,11 +593,13 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (event, ctx) => {
 		const sessionId = ctx.sessionManager.getSessionId();
+		const hadPendingReminder = pendingReminderTurnSessions.has(sessionId);
+		reconcilePendingReminder(ctx);
+		const deliveredReminder = deliveredReminderTurnSessions.has(sessionId);
+		if (event.willContinue !== true) deliveredReminderTurnSessions.delete(sessionId);
 		if (suppressNextAgentEndAfterCompaction.delete(sessionId)) return;
-		if (pendingReminderTurnSessions.has(sessionId)) {
-			if (event.willContinue !== true) pendingReminderTurnSessions.delete(sessionId);
-			return;
-		}
+		if (hadPendingReminder || deliveredReminder || sendingReminderSessions.has(sessionId)) return;
+		syncState(ctx);
 		if (!config.enabled || !config.midRemind || event.willContinue === true) {
 			return;
 		}
@@ -544,9 +611,18 @@ export default function compactReminderExtension(pi: ExtensionAPI) {
 			config.midRemindStepTokens,
 		);
 		if (checkpoint === undefined) return;
+		const previous = midState;
 		const consumed = { sessionId: ctx.sessionManager.getSessionId(), lastCheckpointTokens: checkpoint };
 		persistMidReminderState(pi, consumed);
 		midState = consumed;
-		sendReminder(ctx.sessionManager);
+		try {
+			await sendReminder(ctx);
+		} catch (error) {
+			if (ctx.sessionManager.getSessionId() === sessionId && midState === consumed) {
+				persistMidReminderState(pi, previous);
+				midState = previous;
+			}
+			throw error;
+		}
 	});
 }

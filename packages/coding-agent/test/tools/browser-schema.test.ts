@@ -74,7 +74,6 @@ describe("browser prelude", () => {
 				{ cdp_url: "http://127.0.0.1:1" },
 				{ args: ["--headless"] },
 				{ target: "external-page" },
-				{ relay: true },
 				{ tern: true },
 			]) {
 				await expect(
@@ -82,7 +81,7 @@ describe("browser prelude", () => {
 						{ action: "open", app, headed: false, globalState: false, persist: false },
 						{ session, toolCallId: "browser-external-open-rejected" },
 					),
-				).rejects.toThrow("browser.open always uses headed, persistent global Chromium");
+				).rejects.toThrow(/incompatible|requires an enabled relay/);
 			}
 			expect(executable).not.toHaveBeenCalled();
 		} finally {

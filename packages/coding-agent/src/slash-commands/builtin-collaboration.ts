@@ -502,16 +502,16 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "browser",
 		icon: "globe",
-		description: "Show the enforced visible, global, persistent browser policy",
+		description: "Show managed-browser and relay control policy",
 		allowArgs: false,
 		getTuiAutocompleteDescription: runtime =>
-			cfgBrowserEnabled.get(runtime.ctx.settings) ? "Browser: visible, global, persistent" : "Browser: disabled",
+			cfgBrowserEnabled.get(runtime.ctx.settings) ? "Browser: managed or relay" : "Browser: disabled",
 		handle: async (_command, runtime) => {
 			if (!cfgBrowserEnabled.get(runtime.settings)) {
 				return usage("Browser capability is disabled (enable in settings).", runtime);
 			}
 			await runtime.output(
-				"Browser: visible, global state, persistent tabs. Hidden and project-scoped opens are disabled.",
+				"Browser: managed tabs are visible, global and persistent. Relay controls existing user-browser tabs; app.relay:false selects managed Chromium.",
 			);
 			return commandConsumed();
 		},
@@ -520,7 +520,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				runtime.ctx.showWarning("Browser capability is disabled (enable in settings)");
 			} else {
 				runtime.ctx.showStatus(
-					"Browser: visible, global state, persistent tabs. Hidden and project-scoped opens are disabled.",
+					"Browser: managed tabs are visible, global and persistent. Relay controls existing user-browser tabs; app.relay:false selects managed Chromium.",
 				);
 			}
 			clearSubmittedText(runtime);

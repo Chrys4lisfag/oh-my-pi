@@ -38,7 +38,7 @@ export const cfgBrowserRelay = register({
 		group: "Grep & Browser",
 		label: "Browser Relay",
 		description:
-			"Inspect Chrome tabs through the omp browser relay. Managed opens reject an active relay unless app.relay:false is supplied.",
+			"Control existing Chrome tabs through the browser relay extension. app.relay:false selects managed Chromium instead.",
 	},
 });
 

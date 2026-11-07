@@ -127,6 +127,22 @@ describe("print-mode dispatched builtins", () => {
 		expect(spies.order.indexOf("waitForIdle")).toBeLessThan(spies.order.indexOf("prompt:next question"));
 	});
 
+	it("applies provider restrictions locally without forwarding the command to a model", async () => {
+		const { session, spies } = createMockSession();
+		let forbidden: readonly string[] = [];
+		Object.assign(session, {
+			getForbiddableProviders: () => ["openai"],
+			getForbiddenProviders: () => forbidden,
+			setForbiddenProviders: async (providers: readonly string[]) => {
+				forbidden = providers;
+			},
+		});
+		const code = await runPrintMode(session, { mode: "text", messages: ["/provider forbid openai"] });
+		expect(code).toBe(0);
+		expect(forbidden).toEqual(["openai"]);
+		expect(spies.prompt).not.toHaveBeenCalled();
+	});
+
 	it("leaves /stats undispatched so its literal text reaches the model", async () => {
 		const { session, spies } = createMockSession();
 

@@ -57,6 +57,50 @@ function makeBrowser(
 	return browser;
 }
 
+describe("session provider policy browser source", () => {
+	test("combines live session forbids with global disabled providers without writing settings", () => {
+		const settings = Settings.isolated({ disabledProviders: ["globally-disabled", "openai"] });
+		let forbidden = ["openai", "anthropic"];
+		const source = createModelBrowserSource(settings, undefined, () => forbidden);
+		expect(source.disabledProviders).toEqual(["globally-disabled", "openai", "anthropic"]);
+		forbidden = [];
+		expect(source.disabledProviders).toEqual(["globally-disabled", "openai"]);
+		expect(createModelBrowserSource(settings).disabledProviders).toEqual(["globally-disabled", "openai"]);
+	});
+
+	test("invalidates cached scopes when session forbids change without changing global revision", () => {
+		const settings = Settings.isolated({});
+		const globalRevision = settings.revision;
+		let forbidden = ["openai"];
+		const source = createModelBrowserSource(settings, undefined, () => forbidden);
+		const before = source.revision;
+		forbidden = ["openai"];
+		expect(source.revision).toBe(before);
+		forbidden = ["anthropic"];
+		const replaced = source.revision;
+		expect(replaced).toBeGreaterThan(before);
+		forbidden.length = 0;
+		expect(source.revision).toBeGreaterThan(replaced);
+		expect(settings.revision).toBe(globalRevision);
+	});
+
+	test("cached model mentions hide forbidden providers and restore them after unblocking", () => {
+		const models = [makeModel("openai", "example"), makeModel("anthropic", "example")];
+		let forbidden: string[] = [];
+		const allowed = () => models.filter(model => !forbidden.includes(model.provider));
+		const candidates = createModelMentionSource({
+			source: createModelBrowserSource(Settings.isolated({}), undefined, () => forbidden),
+			registry: { getError: () => undefined, getAvailable: allowed, getAll: allowed },
+			scopedModels: () => [],
+		});
+		expect(candidates("example")).toHaveLength(2);
+		forbidden = ["openai"];
+		expect(candidates("example").map(candidate => candidate.selector)).toEqual(["anthropic/example"]);
+		forbidden = [];
+		expect(candidates("example")).toHaveLength(2);
+	});
+});
+
 describe("resolveRoleAssignments", () => {
 	test("rejects configured models that do not match the role's accepted kind", () => {
 		const chat = makeModel("demo", "chat");

@@ -31,6 +31,7 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	getPreservedAnthropicCompactionData,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
 	NativeCompactionError,
@@ -89,6 +90,12 @@ import { isCompleteReadResult } from "../tools/read-supersede";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown, HandoffResult, SessionHandoffOptions } from "./agent-session-types";
+import {
+	COMPACT_MERGE_ARCHIVE_KEY,
+	compactMergeHistoryBlocks,
+	splitCompactMergeTextBlocks,
+	stripCompactMergeArchive,
+} from "./compact-merge-archive";
 import { findCompactMode } from "./compact-modes";
 import {
 	type CompactionMethod,
@@ -4089,8 +4096,11 @@ export class SessionMaintenance {
 			}
 		}
 
+		preserveData ??= hookCompaction?.preserveData;
+		if (preserveData?.[COMPACT_MERGE_ARCHIVE_KEY] === preparation.previousPreserveData?.[COMPACT_MERGE_ARCHIVE_KEY]) {
+			preserveData = stripCompactMergeArchive(preserveData);
+		}
 		if (hookCompaction) {
-			preserveData ??= hookCompaction.preserveData;
 			return {
 				kind: "fromHook",
 				summary: hookCompaction.summary,
@@ -4102,6 +4112,34 @@ export class SessionMaintenance {
 				providerReplayThroughEntryId: hookCompaction.providerReplayThroughEntryId,
 			};
 		}
+		const previousPreserveData = preparation.previousPreserveData;
+		if (
+			!getOpenAiRemoteCompactionPayload({ preserveData: previousPreserveData }) &&
+			!getPreservedAnthropicCompactionData(previousPreserveData)
+		) {
+			const blocks = compactMergeHistoryBlocks(previousPreserveData, data =>
+				this.#host.sessionManager.resolveImageDataForContext(data),
+			);
+			if (blocks) {
+				const historyChunks =
+					preparation.settings.remoteEnabled === false
+						? splitCompactMergeTextBlocks(blocks).map(block => [block])
+						: [blocks];
+				preparation.messagesToSummarize = [
+					...historyChunks.map((chunk, index) =>
+						createCompactionSummaryMessage(
+							index === 0 ? (preparation.previousSummary ?? "") : "",
+							preparation.tokensBefore,
+							preparation.previousSummaryTimestamp ?? new Date(0).toISOString(),
+							{ blocks: chunk, archiveKind: "messages" },
+						),
+					),
+					...preparation.messagesToSummarize,
+				];
+				preparation.previousSummary = undefined;
+			}
+		}
+		preparation.previousPreserveData = stripCompactMergeArchive(preparation.previousPreserveData);
 
 		return { kind: "needsLlm", hookContext, hookPrompt, preserveData };
 	}
@@ -4958,7 +4996,7 @@ export class SessionMaintenance {
 				turnPrefixMessages: [],
 				tokensBefore: entry.tokensBefore,
 				previousSummary: entry.summary,
-				previousPreserveData: entry.preserveData,
+				previousPreserveData: stripCompactMergeArchive(entry.preserveData),
 				fileOps,
 			},
 			{

@@ -980,15 +980,15 @@ async function findRpcModel(session: RpcModelLookupSession, provider: string, mo
 	return find();
 }
 
-/** The optional `provider`/`modelId` pair of `open_session` or `switch_session`, validated like `set_model`. */
-async function resolveRequestedRpcModel(
-	session: RpcModelLookupSession,
+/** Resolve transition metadata; the destination session owns provider and credential checks. */
+export async function resolveRequestedRpcModel(
+	session: Pick<AgentSession, "findModelForSessionSwitch">,
 	command: { provider?: string; modelId?: string },
 ): Promise<Model | undefined> {
 	const { provider, modelId } = command;
 	if (provider === undefined && modelId === undefined) return undefined;
 	if (provider === undefined || modelId === undefined) throw new Error("provider and modelId must be given together");
-	const model = await findRpcModel(session, provider, modelId);
+	const model = await session.findModelForSessionSwitch(provider, modelId);
 	if (!model) throw new Error(`Model not found: ${provider}/${modelId}`);
 	return model;
 }

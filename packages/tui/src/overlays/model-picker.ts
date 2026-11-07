@@ -122,6 +122,7 @@ export class ModelPickerComponent implements Component {
 	#scopedModels: ReadonlyArray<ScopedModelItem>;
 	#browser: ModelBrowser;
 	#configError: string | undefined;
+	#disabledProviders: readonly string[] = [];
 	#currentSelector: string | undefined;
 	#currentQuickRoleSelector: string | undefined;
 	#modelItems: ModelBrowserItem[] = [];
@@ -216,15 +217,29 @@ export class ModelPickerComponent implements Component {
 		}
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		this.#refreshSource();
+	}
+
+	#refreshSource(): void {
+		const disabled = this.#settings.disabledProviders ?? [];
+		if (
+			disabled.length !== this.#disabledProviders.length ||
+			disabled.some((id, index) => id !== this.#disabledProviders[index])
+		)
+			this.#syncFromRegistryState();
+	}
 
 	/** Rebuild model items and role chips from the registry's in-memory state. */
 	#syncFromRegistryState(): void {
+		this.#disabledProviders = [...(this.#settings.disabledProviders ?? [])];
 		const scope = buildSessionModelScope(
 			this.#settings,
 			this.#registry,
 			this.#scopedModels.map(s => s.model),
 		);
+		const disabled = new Set(this.#settings.disabledProviders ?? []);
+		scope.items = scope.items.filter(item => !disabled.has(item.model.provider));
 		this.#configError = scope.error;
 		this.#modelItems = scope.items;
 		this.#browser.setRoles(scope.roles);
@@ -270,13 +285,17 @@ export class ModelPickerComponent implements Component {
 				? this.#taskSelector
 				: this.#currentSelector;
 		this.#browser.setCurrentSelector(currentSelector);
-		this.#browser.setItems(roleMode ? this.#quickRoleItems : this.#modelItems);
+		const disabled = new Set(this.#settings.disabledProviders ?? []);
+		this.#browser.setItems(
+			roleMode ? this.#quickRoleItems.filter(item => !disabled.has(item.model.provider)) : this.#modelItems,
+		);
 		if (modeChanged && currentSelector) {
 			this.#browser.selectSelector(currentSelector);
 		}
 	}
 
 	handleInput(data: string): void {
+		this.#refreshSource();
 		// Mouse tracking is off outside fullscreen overlays; drop any stray SGR
 		// reports instead of feeding them to the search input.
 		if (data.startsWith("\x1b[<")) return;
@@ -300,6 +319,7 @@ export class ModelPickerComponent implements Component {
 	}
 
 	render(width: number): string[] {
+		this.#refreshSource();
 		const termRows = Math.max(16, this.#tui.terminal?.rows || process.stdout.rows || 40);
 		const listBudget = Math.floor(termRows * HEIGHT_FRACTION) - CHROME_ROWS - BROWSER_FRAME_ROWS;
 		this.#browser.setMaxVisible(Math.max(MIN_VISIBLE, listBudget));
@@ -347,6 +367,7 @@ export class ModelPickerComponent implements Component {
 
 	/** Picker pointer events, each on the path of the key it stands for. */
 	handleNativeEvent(event: NativeUiEvent): void {
+		this.#refreshSource();
 		const picked = pickerEvent(event);
 		if (!picked) return;
 		if (picked.kind !== "action") {
@@ -373,6 +394,7 @@ export class ModelPickerComponent implements Component {
 
 	/** The `md` picker sheet, or the fallback card when the terminal lacks the kind. */
 	describe(cx?: DescribeContext): NativeNode {
+		this.#refreshSource();
 		return cx?.supports("picker") ? this.#describePicker() : this.#describeCard();
 	}
 

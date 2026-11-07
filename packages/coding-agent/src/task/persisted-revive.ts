@@ -347,7 +347,8 @@ export function createPersistedSubagentReviverFactory(
 					// Revived agents join the root session tree, so their observability
 					// frames ride the same bus the RPC/collab surfaces subscribed to.
 					subagentEventBus: ctx.subagentEventBus,
-					modelRegistry: ctx.modelRegistry,
+					modelRegistry: ctx.session.modelRegistry,
+					forbiddenProviders: ctx.session.getForbiddenProviders(),
 					...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 					...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
 					modelPatternAuthFallback: restoredSeance || init.perCallModel ? undefined : init.resolvedModel,

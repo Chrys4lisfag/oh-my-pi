@@ -47,6 +47,7 @@ import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycl
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { ProviderForbiddenError } from "./provider-policy";
 
 import {
 	cfgDefaultThinkingLevel,
@@ -62,6 +63,7 @@ export interface ModelControlsHost {
 	agent: Agent;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
+	isProviderForbidden?(provider: string): boolean;
 	sessionManager: SessionManager;
 	providerSessionState: Map<string, ProviderSessionState>;
 	model(): Model | undefined;
@@ -152,8 +154,11 @@ export class ModelControls {
 	/** Models explicitly scoped to the session's cycle command, minus currently disabled providers. */
 	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
 		const disabledProviders = cfgDisabledProviders.get(this.#host.settings);
-		if (disabledProviders.length === 0) return this.#scopedModels;
-		return this.#scopedModels.filter(scoped => !disabledProviders.includes(scoped.model.provider));
+		return this.#scopedModels.filter(
+			scoped =>
+				!disabledProviders.includes(scoped.model.provider) &&
+				!this.#host.isProviderForbidden?.(scoped.model.provider),
+		);
 	}
 
 	/**
@@ -239,6 +244,7 @@ export class ModelControls {
 			persist?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
+		if (this.#host.isProviderForbidden?.(model.provider)) throw new ProviderForbiddenError(model.provider);
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -285,6 +291,7 @@ export class ModelControls {
 		options?: { ephemeral?: boolean; prewalk?: boolean },
 		selection: "explicit" | "automatic" = "explicit",
 	): Promise<void> {
+		if (this.#host.isProviderForbidden?.(model.provider)) throw new ProviderForbiddenError(model.provider);
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -318,7 +325,7 @@ export class ModelControls {
 	 * @returns The new model info, or undefined if only one model available
 	 */
 	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
-		if (this.scopedModels.length > 0) {
+		if (this.#scopedModels.length > 0) {
 			return this.#cycleScopedModel(direction);
 		}
 		return this.#cycleAvailableModel(direction);

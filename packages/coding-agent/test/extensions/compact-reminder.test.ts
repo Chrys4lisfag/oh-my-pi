@@ -19,6 +19,7 @@ type TestContext = {
 		getSessionDir: () => string;
 		getSessionFile: () => string;
 	};
+	hasPendingMessages: () => boolean;
 	ui: { notify: (message: string, level: string) => void };
 };
 type Handler = (event: unknown, context: TestContext) => Promise<void> | void;
@@ -35,6 +36,7 @@ function createHarness(
 	const handlers = new Map<string, Handler[]>();
 	const commands = new Map<string, { handler: (args: string, context: TestContext) => Promise<void> }>();
 	const messages: Array<{ message: unknown; options: unknown }> = [];
+	const pendingMessages: unknown[] = [];
 	const operations: string[] = [];
 	const notifications: Array<{ message: string; level: string }> = [];
 	let sessionId = options.sessionId ?? "session-a";
@@ -48,6 +50,7 @@ function createHarness(
 	};
 	const context = {
 		sessionManager,
+		hasPendingMessages: () => pendingMessages.length > 0,
 		ui: { notify: (message: string, level: string) => notifications.push({ message, level }) },
 	};
 	const pi = {
@@ -66,6 +69,7 @@ function createHarness(
 		},
 		sendMessage(message: unknown, sendOptions: unknown) {
 			messages.push({ message, options: sendOptions });
+			pendingMessages.push(message);
 			operations.push("send");
 		},
 		exec:
@@ -81,6 +85,12 @@ function createHarness(
 		emit,
 		entries,
 		messages,
+		async deliverReminder() {
+			const message = pendingMessages.shift();
+			if (message === undefined) throw new Error("No pending reminder");
+			await emit("message_start", { message });
+			await emit("message_end", { message });
+		},
 		operations,
 		notifications,
 		sessionDir,
@@ -190,14 +200,16 @@ describe("try-compact extension", () => {
 				attribution: "user",
 				content: `[Compact reminder sent]\n${DEFAULT_COMPACT_REMINDER_CONFIG.instructions}`,
 			},
-			options: { triggerTurn: true, deliverAs: "followUp" },
+			options: { triggerTurn: true, deliverAs: "steer" },
 		});
 
+		await harness.deliverReminder();
 		await harness.emit("agent_end", { messages: [assistantAt(275_000)], willContinue: false });
 		expect(harness.messages).toHaveLength(1);
 		await harness.emit("agent_end", { messages: [assistantAt(550_000)], willContinue: false });
 		expect(harness.messages).toHaveLength(2);
 
+		await harness.deliverReminder();
 		await harness.emit("session_compact");
 		expect(harness.entries.at(-1)).toMatchObject({
 			customType: MID_REMINDER_STATE_ENTRY,
@@ -205,6 +217,7 @@ describe("try-compact extension", () => {
 		});
 		expect(harness.messages).toHaveLength(3);
 		// Manual compaction has no original agent-end; suppress only its reminder-generated turn.
+		await harness.deliverReminder();
 		await harness.emit("agent_end", { messages: [assistantAt(275_000)], willContinue: false });
 		expect(harness.messages).toHaveLength(3);
 		// Next ordinary turn proves reset rearmed the first checkpoint.
@@ -273,6 +286,7 @@ describe("try-compact extension", () => {
 		expect(harness.entries.filter(entry => entry.customType === MID_REMINDER_STATE_ENTRY)).toHaveLength(1);
 		await harness.emit("agent_end", { messages: [assistantAt(275_000)], willContinue: false });
 		expect(harness.messages).toHaveLength(1);
+		await harness.deliverReminder();
 		await harness.emit("agent_end", { messages: [assistantAt(275_000)], willContinue: false });
 		expect(harness.messages).toHaveLength(1);
 		await harness.emit("agent_end", { messages: [assistantAt(275_000)], willContinue: false });
@@ -332,20 +346,11 @@ describe("try-compact extension", () => {
 		await harness.emit("session_compact");
 		await harness.emit("auto_compaction_end", { result: { summary: "done" }, aborted: false });
 		expect(harness.messages).toHaveLength(1);
+		await harness.deliverReminder();
 		await harness.emit("agent_end", { messages: [assistantAt(275_000)], willContinue: false });
 		expect(harness.messages).toHaveLength(1);
 		await harness.emit("agent_end", { messages: [assistantAt(275_000)], willContinue: false });
 		expect(harness.messages).toHaveLength(2);
-	});
-
-	it("does not suppress two distinct rapid manual compactions", async () => {
-		const harness = createHarness();
-		tempDirs.push(harness.sessionDir);
-		await harness.emit("session_start");
-		await harness.emit("session_compact", { compactionEntry: { id: "one" } });
-		await harness.emit("session_compact", { compactionEntry: { id: "two" } });
-		expect(harness.messages).toHaveLength(2);
-		expect(harness.entries.filter(entry => entry.customType === MID_REMINDER_STATE_ENTRY)).toHaveLength(2);
 	});
 
 	it("does not leak compaction suppression across session ids", async () => {

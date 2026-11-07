@@ -16,6 +16,18 @@ code and behavioral verification take precedence over their patch shapes.
 - Mandatory runtime/build floor is Bun 1.4.4. Generate export-viewer metadata
   with that toolchain; its bytes differ from the former Bun 1.3 build.
 
+### Relay control alongside managed Chromium
+
+- Explicit/configured relay opens control the user's browser. Managed opens
+  alone force headed/global/persistent flags and invoke managed window helpers.
+- Relay targets listed by `browser.targets` can be adopted without navigation;
+  `app.relay:false` opts out, and explicit relay requests fail if the environment
+  disables them. Never silently replace failed relay control with a fresh profile.
+- Borrowed pages detach on close; owned relay tabs close normally. Preserve
+  relay background-tab semantics rather than invoking managed-window activation.
+- Verify public-open relay detach/isolation suites, both Eval facades, and
+  managed global-state/open-options/lease regressions.
+
 ### Post-merge selected-message mutation
 
 - `session-edit-codec.ts` exposes readable Markdown / strict multipart YAML while
@@ -46,6 +58,10 @@ code and behavioral verification take precedence over their patch shapes.
 - Local merge uses the standard post-commit maintenance lifecycle, including
   atomic eval-state snapshots, try-shake/native-failure resets and extension
   events. Do not reintroduce a partial hand-written cache-reset sequence.
+- Replacement compaction must consume the preceding packed history as input,
+  then retire its `compactMergeArchive` output metadata so a fresh summary or
+  native replay wins. Keep archives on genuine `/compact-merge` entries and
+  retain historical records for recovery; never strip them globally at load.
 - Verify planner, recovery and slash-command compact-merge suites plus a real
   local wire-count/reopen smoke, never a live inference request.
 

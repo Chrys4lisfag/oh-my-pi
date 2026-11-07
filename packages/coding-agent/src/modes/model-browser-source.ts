@@ -27,14 +27,30 @@ import {
  * @param sessionServiceTier - The live session's effective tier for a model
  *   (`/fast`, `/fast ultra`, `/slow`, resumed tiers). Omit only where no session
  *   exists; the configured `tier.*` settings stand in then.
+ * @param sessionForbiddenProviders - Live session policy, without changing global provider settings
  */
 export function createModelBrowserSource(
 	settings: Settings,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	sessionForbiddenProviders?: () => readonly string[],
 ): ModelHubSource {
+	let revision = 0;
+	let settingsRevision: number | undefined;
+	let forbiddenProviders: readonly string[] = [];
 	return {
 		get revision() {
-			return settings.revision;
+			if (!sessionForbiddenProviders) return settings.revision;
+			const current = sessionForbiddenProviders();
+			if (
+				settingsRevision !== settings.revision ||
+				current.length !== forbiddenProviders.length ||
+				current.some((provider, index) => provider !== forbiddenProviders[index])
+			) {
+				settingsRevision = settings.revision;
+				forbiddenProviders = [...current];
+				revision++;
+			}
+			return revision;
 		},
 		get defaultThinkingLevel() {
 			return cfgDefaultThinkingLevel.get(settings);
@@ -67,7 +83,9 @@ export function createModelBrowserSource(
 			return shouldSendServiceTier(tier, model) ? tier : undefined;
 		},
 		get disabledProviders() {
-			return cfgDisabledProviders.get(settings);
+			const disabled = cfgDisabledProviders.get(settings);
+			const forbidden = sessionForbiddenProviders?.() ?? [];
+			return forbidden.length > 0 ? [...new Set([...disabled, ...forbidden])] : disabled;
 		},
 		get fallbackChains() {
 			return cfgRetryFallbackChains.get(settings);

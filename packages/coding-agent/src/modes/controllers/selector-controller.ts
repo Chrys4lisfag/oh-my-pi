@@ -523,8 +523,10 @@ export class SelectorController {
 			const defaultAdvisorModel = advisorRoleSel?.model;
 			const deps: AdvisorConfigDeps = {
 				getAvailableModels: () => this.ctx.session.modelRegistry.getAvailable(),
-				browserSource: createModelBrowserSource(this.ctx.settings, model =>
-					this.ctx.session.effectiveServiceTier(model),
+				browserSource: createModelBrowserSource(
+					this.ctx.settings,
+					model => this.ctx.session.effectiveServiceTier(model),
+					() => this.ctx.session.getForbiddenProviders(),
 				),
 				defaultToolNames: ADVISOR_DEFAULT_TOOL_NAMES,
 				externalEditor: text => {
@@ -703,6 +705,7 @@ export class SelectorController {
 					activeModelPattern,
 					defaultModelPattern,
 					model => this.ctx.session.effectiveServiceTier(model),
+					() => this.ctx.session.getForbiddenProviders(),
 				),
 				{ onCancel: () => done() },
 			);
@@ -853,9 +856,13 @@ export class SelectorController {
 		const isCurrent = () => this.#openMenus.get(menuKind) === menu;
 		const picker = new ModelPickerComponent(
 			this.ctx.ui,
-			createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
-			this.ctx.session.modelRegistry,
-			this.ctx.session.scopedModels,
+			createModelBrowserSource(
+				this.ctx.settings,
+				model => viewed.effectiveServiceTier(model),
+				() => viewed.getForbiddenProviders(),
+			),
+			viewed.modelRegistry,
+			viewed.scopedModels,
 			{
 				onPick: async (model, selector, { overContext }) => {
 					if (!isCurrent()) return;
@@ -952,7 +959,11 @@ export class SelectorController {
 		};
 		const hub = new ModelHubComponent(
 			this.ctx.ui,
-			createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
+			createModelBrowserSource(
+				this.ctx.settings,
+				model => this.ctx.session.effectiveServiceTier(model),
+				() => this.ctx.session.getForbiddenProviders(),
+			),
 			this.ctx.session.modelRegistry,
 			this.ctx.session.scopedModels,
 			{
