@@ -29,6 +29,7 @@ import {
 	getTab,
 	listTabs,
 	releaseAllTabs,
+	releaseTabsForOwner,
 	releaseIdleTabsForOwner,
 	releaseTab,
 	retainManagedTab,
@@ -37,7 +38,7 @@ import {
 	type TabSession,
 	ternBlocksTaken,
 } from "./browser/tab-supervisor";
-import { renderTabCall } from "./browser/tab-call";
+import { renderTabCall, tabCallBudgetSeconds } from "./browser/tab-call";
 import { resolveToCwd } from "./path-utils";
 import { renderCallChain, renderFunctionRun } from "./run-code";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
@@ -136,9 +137,11 @@ const browserSchema = type({
 	"args?": type("unknown[]").describe("arguments passed to a serialized function"),
 	"chain?": tabCallStepSchema.array(),
 	"timeout?": type("number").describe("timeout in seconds"),
-	"all?": type("boolean").describe("release every managed tab"),
+	"all?": type("boolean").describe("release every managed tab this agent opened"),
 	"kill?": type("boolean").describe("also kill spawned-app browsers"),
-	"persist?": type("boolean").describe("managed opens always persist; borrowed relay pages are never closed"),
+	"persist?": type("boolean").describe(
+		"managed opens always persist; on a relay tab omp opened, keep it open after the session ends; borrowed pages are never closed",
+	),
 });
 
 type BrowserParams = typeof browserSchema.infer;
@@ -320,12 +323,22 @@ function describeBrowserCall(parameters: unknown, result: AgentToolResult<unknow
 }
 
 /**
+ * Owner key for tabs this session opens: the agent's stable kernel owner id,
+ * which survives `/new`, `/resume`, fork, and branch (unlike the conversation
+ * session id) and is shared with its advisors, like eval kernels and computer
+ * sessions. Subagents get their own.
+ */
+function tabOwnerId(session: ToolSession): string | undefined {
+	return session.getEvalKernelOwnerId?.() ?? undefined;
+}
+
+/**
  * Best-effort idle-close sweep for the calling session's owned headless
  * tabs. Never throws — callers detach it (`void`) so a slow reap cannot
  * delay the open it follows.
  */
 function sweepIdleOwnedTabs(session: ToolSession): Promise<number> {
-	const ownerId = session.getSessionId?.() ?? undefined;
+	const ownerId = tabOwnerId(session);
 	if (!ownerId) return Promise.resolve(0);
 	const idleSec = cfgBrowserIdleCloseSec.get(session.settings);
 	if (!(idleSec > 0)) {
@@ -352,7 +365,8 @@ async function invokeBrowser(
 
 	try {
 		throwIfAborted(context.signal);
-		const timeoutSeconds = clampTimeout("browser", parsed.timeout, cfgToolsMaxTimeout.get(session.settings));
+		const requested = parsed.timeout ?? (parsed.action === "call" ? tabCallBudgetSeconds(parsed.chain) : undefined);
+		const timeoutSeconds = clampTimeout("browser", requested, cfgToolsMaxTimeout.get(session.settings));
 		const timeoutMs = timeoutSeconds * 1000;
 		const name = parsed.name ?? DEFAULT_TAB_NAME;
 		const details: BrowserPreludeDetails = { action: parsed.action, name };
@@ -361,7 +375,7 @@ async function invokeBrowser(
 			case "open":
 				return await openBrowser(session, name, parsed, details, timeoutMs, context.signal);
 			case "close":
-				return await closeBrowser(name, parsed, details, timeoutMs, context.signal);
+				return await closeBrowser(session, name, parsed, details, timeoutMs, context.signal);
 			case "tabs":
 				details.value = listTabs();
 				return toolResult(details).done();
@@ -401,6 +415,18 @@ async function openBrowser(
 			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}). Close it first.`,
 		);
 	}
+	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
+	if (params.ignore_https_errors && kind.kind === "relay") {
+		throw new ToolError(
+			"ignore_https_errors is not supported through the Chrome relay: the extension debugger API does not expose the CDP Security domain. Pass app.relay:false to use omp's Chromium instead.",
+		);
+	}
+	// Chrome never lets an extension choose where downloads go. Refused here, before an existing tab is closed to reopen.
+	if (params.downloads !== undefined && kind.kind === "relay") {
+		throw new ToolError(
+			"The omp browser relay cannot choose where Chrome saves downloads: open the tab without `downloads`, and tab.waitForDownload() and tab.downloads() report where Chrome saved each file.",
+		);
+	}
 
 	// First browser use may have to download Chrome for Testing (~180 MB).
 	// That is a one-time install, not part of the open, so it runs before the
@@ -429,10 +455,10 @@ async function openBrowser(
 				cwd: session.cwd,
 				viewport: params.viewport
 					? {
-							width: params.viewport.width,
-							height: params.viewport.height,
-							deviceScaleFactor: params.viewport.scale,
-						}
+						width: params.viewport.width,
+						height: params.viewport.height,
+						deviceScaleFactor: params.viewport.scale,
+					}
 					: undefined,
 				signal: openSignal,
 			}),
@@ -472,10 +498,10 @@ async function openBrowser(
 					waitUntil: params.wait_until,
 					viewport: params.viewport
 						? {
-								width: params.viewport.width,
-								height: params.viewport.height,
-								deviceScaleFactor: params.viewport.scale,
-							}
+							width: params.viewport.width,
+							height: params.viewport.height,
+							deviceScaleFactor: params.viewport.scale,
+						}
 						: undefined,
 					target: params.app?.target,
 					timeoutMs,
@@ -487,8 +513,8 @@ async function openBrowser(
 					userAgent: params.user_agent,
 					ignoreHttpsErrors: params.ignore_https_errors,
 					signal: openSignal,
-					ownerSessionId: session.getSessionId?.() ?? undefined,
-					// Reopening also restores persistence on an existing tab.
+					ownerSessionId: tabOwnerId(session),
+					// Managed opens force persistence; omitted relay persistence preserves the owner's choice.
 					persist: params.persist,
 				}),
 			);
@@ -585,6 +611,7 @@ async function listTargets(
 }
 
 async function closeBrowser(
+	session: ToolSession,
 	name: string,
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
@@ -593,7 +620,13 @@ async function closeBrowser(
 ): Promise<AgentToolResult<unknown>> {
 	const kill = !!params.kill;
 	if (params.all) {
-		const count = await untilAborted(signal, () => releaseAllTabs({ kill, timeoutMs }));
+		// Only the caller's own tabs: another agent's tabs (a parent's, a sibling's)
+		// are reaped when that agent disposes. No owner (SDK callers) keeps the
+		// process-wide release.
+		const ownerId = tabOwnerId(session);
+		const count = await untilAborted(signal, () =>
+			ownerId ? releaseTabsForOwner(ownerId, { kill, timeoutMs, keepPage: false }) : releaseAllTabs({ kill, timeoutMs }),
+		);
 		const text = `Released ${count} managed tab${count === 1 ? "" : "s"}`;
 		return toolResult(details).text(text).done();
 	}
@@ -635,6 +668,7 @@ async function runBrowser(
 		timeoutMs,
 		signal,
 		session,
+		waitsForDownload: params.action === "call" && params.chain?.[0]?.method === "waitForDownload",
 	});
 
 	if (screenshots.length) details.screenshots = screenshots;

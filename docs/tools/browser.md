@@ -44,7 +44,7 @@ await tab.close();
 - `browser.open(options?) -> Promise<BrowserTab>` opens or reuses a named tab and returns its handle.
 - `browser.tab(name = "main") -> BrowserTab` creates a proxy for that name; it does not open a tab or check that one exists.
 - `browser.tabs() -> Promise<ManagedTabInfo[]>` lists live managed tabs with `name`, `url`, `title`, `targetId`, `kind`, and `persist`.
-- `browser.targets({ app?, timeout? })` inspects the user's Tern or relay pages without opening or adopting them; external targets cannot be passed to `open` under the managed-browser policy.
+- `browser.targets({ app?, timeout? })` inspects the user's Tern or relay pages without opening or adopting them; relay targets can be passed to `open`, while Tern targets remain inspection-only under the managed-browser policy.
 - `browser.close({ name?, all?, kill?, timeout? }) -> Promise<void>` releases one or all managed tabs.
 - `tab.close({ kill?, timeout? }) -> Promise<void>` releases that handle's tab.
 
@@ -62,14 +62,17 @@ await tab.close();
 | `dialogs` | `"accept"` or `"dismiss"` automatic policy. Without one, alerts and beforeunload prompts are accepted; confirms and prompts remain pending. |
 | `allowed_domains` | Exact hostnames or `*.example.com` patterns (including the bare domain). The network manager aborts intercepted HTTP(S)/WS(S) requests to other hosts; an empty list leaves requests unrestricted. This is not a sandbox. |
 | `init_scripts` | Document-start JavaScript sources or cwd-relative source-file paths. |
-| `downloads` | Absolute or cwd-relative directory for this tab's downloads; defaults to a temporary folder per tab. Managed Chromium tabs keep separate folders while sharing a browser, including downloads started by their iframes. A download no tab tracks keeps Chromium's GUID file name. |
+| `downloads` | Absolute or cwd-relative directory; defaults to a temporary folder per tab. Managed Chromium tabs keep separate folders while sharing a browser, including iframe downloads. A download no tab tracks keeps Chromium's GUID file name. The relay refuses this option because it cannot choose Chrome's folder; it tracks downloads from open and reports where Chrome saved them. |
 | `user_agent` | Per-tab user-agent override. |
-| `ignore_https_errors` | Ignore invalid HTTPS certificates for the tab. |
+| `ignore_https_errors` | Ignore invalid HTTPS certificates for the tab. Refused through the relay, whose extension debugger API exposes no CDP Security domain. |
 | `allow_file_access` | `true` is rejected because this process-level launch flag is incompatible with the shared global profile. |
 | `headed` | Managed opens always normalize to `true`; each open/reuse activates the tab and restores a minimized window. Relay visibility belongs to the existing browser. |
 | `globalState` | Managed opens always normalize to `true`. Relay uses the user's actual profile, not OMP's profile; this flag does not migrate or copy state. |
-| `persist` | Managed opens always normalize to `true` and survive session/process disposal. Relay preserves its existing ownership semantics: borrowed tabs detach rather than close. |
+| `persist` | Managed opens always normalize to `true` and survive session/process disposal. Relay defaults to `false`; `true` leaves a page omp opened in the user's Chrome after owner disposal. Only its owner changes it on reuse. Borrowed pages always detach rather than close. |
 | `timeout` | Seconds; default 30, capped by positive `tools.maxTimeout`, then clamped to 1–300. First-use Chromium installation is outside the open deadline. An open that runs out names the step it stalled in: launching or connecting to the browser, closing a tab to reopen it, opening the tab, or showing the tab. |
+
+If Chrome detaches the relay during an open's navigation and omp reattaches to the same page, the open returns that tab with a recovery notice instead of closing it. Check its current page before repeating the navigation; reattachment does not reload it or retry input that may already have landed.
+If reattachment uses up the budget before navigation starts, the open still fails but keeps the recovered tab available through `browser.tab(name)`.
 
 Reopening with init scripts, a download directory, a user-agent override, or `ignore_https_errors: true` recycles an existing tab so those worker-init options can take effect.
 
@@ -79,14 +82,14 @@ Direct helpers cross the host bridge and return real structured values.
 
 - Navigation: `url`, `title`, `goto`, `back`, `forward`, `reload`, `pushState` (SPA navigation without a document load).
 - Inspection: `observe({ includeAll?, viewportOnly?, selector?, compact? })`, `ariaSnapshot(selector?, { depth?, boxes?, interactive?, compact?, urls?, diff? })`, `a11y`, `screenshot`, `diffScreenshot`, `pdf`, `extract(format?, { selector?, outline?, filter? })`, `text`, `html`, `value`, `attr`, `count`, `box`, `styles`, `isVisible`, `isEnabled`, `isChecked`.
-- Interaction: `click`, `dblclick`, `hover`, `focus`, `check`, `uncheck`, `type`, `fill`, `press`, `keyDown`, `keyUp`, `mouseMove`, `mouseDown`, `mouseUp`, `clickAt`, `wheel`, `scroll`, `drag`, `highlight`, `scrollIntoView`, `select`, `uploadFile`.
+- Interaction: `click`, `dblclick`, `hover`, `focus`, `check`, `uncheck`, `type`, `fill`, `press`, `keyDown`, `keyUp`, `mouseMove`, `mouseDown`, `mouseUp`, `clickAt`, `wheel`, `scroll`, `drag`, `highlight`, `scrollIntoView`, `select`, `uploadFile`. `click(selector, { button?, count? })`, on a tab or a frame, presses another mouse button or clicks more than once, like `BrowserElement.click` below.
 - Waiting: `waitFor(selector, { timeout? })`, `waitForSelector(selector, { timeout?, visible?, hidden? })`, `waitForUrl(stringOrRegExp, { timeout? })`, `waitForText(text, { timeout?, selector?, exact? })`.
 - Frames: `frames()` lists the frame tree; `frame(selectorOrNameOrUrl)` returns a scoped proxy with `click`, `fill`, `type`, `press`, `text`, `html`, `value`, `attr`, `count`, `isVisible`, `ariaSnapshot`, `evaluate`, `waitFor`, `waitForSelector`, and `screenshot`.
 - Dialogs: `dialog`, `handleDialog`, `setDialogs`.
 - Emulation: `emulate`, `devices`.
 - Clipboard: `clipboardRead`, `clipboardWrite`, `clipboardCopy`, `clipboardPaste`.
 - Storage: `cookies`, `setCookies`, `clearCookies`, `storage`, `setStorage`, `clearStorage`, `saveState`, `loadState`.
-- Initialization/downloads: `addInitScript`, `removeInitScript`, `initScripts`, `waitForDownload`, `downloads`.
+- Initialization/downloads: `addInitScript`, `removeInitScript`, `initScripts`, `waitForDownload`, `downloads`. `waitForDownload` holds the tab until a download finishes, so another call on the tab fails as busy while it waits, and on a tab opened without `downloads` a download started before the first wait is not tracked. Start the wait and the step that downloads in one run: `tab.run("const download = tab.waitForDownload(); await tab.click('#export'); return await download;")`.
 - Diagnostics: `console`, `errors`, `clearConsole`, `traceStart`, `traceStop`, `profileStart`, `profileStop`, `metrics`.
 - Recording: `recordStart`, `recordStop`, `recordRestart`, `recording`.
 - Web Vitals/React: `vitals`, `reactEnable`, `reactTree`, `reactInspect`, `reactRenders`, `reactSuspense`; call `reactEnable` before other `react*` helpers (it installs the hook and reloads).
@@ -179,7 +182,9 @@ Existing project-scoped and headless profiles remain separate and untouched; the
 
 `persist: true` is enforced independently of storage selection, including when reopening a tab another session created. It keeps the page live across turn settle, idle close, session disposal, and process exit. Disposal disconnects the worker and releases this process's browser connection without closing the page or global daemon. Persistent global targets are excluded from dead-owner orphan reaping, including after reuse promotes a previously transient tab. Explicit close still closes the page without clearing global data. Reusing a name bound to another profile or hidden browser is rejected: close it first or use a different name.
 
-Incompatible explicit app/attach options, configured CDP or an enabled relay, and `allow_file_access: true` fail before launch. Automatic Tern/cmux selection never overrides the policy. A failed persistent-browser acquisition never falls back to a temporary or project-scoped profile.
+Incompatible explicit app/attach options, configured CDP for managed opens, and `allow_file_access: true` fail before launch. Explicit or enabled relay selection uses the user's existing browser instead. Automatic Tern/cmux selection never overrides the policy. A failed persistent-browser acquisition never falls back to a temporary or project-scoped profile.
+
+On Linux under X11, Chrome 150 and later activates its window when a mouse button or touch goes down in the tab that window shows while the window is inactive, omp's CDP input included (`ContentsWebView::DidGetUserInteraction` requests focus for the page's view on such a press). In the relay, a connected browser or any other headed Chrome, `click`, `dblclick`, `tap`, `drag`, `mouseDown`, `clickAt`, a `check` or `uncheck` unless the element already has the requested state (one that refuses the change still presses; unchecking a native radio does not press), and `uploadFile` on anything but an `<input type=file>` therefore bring Chrome to the front when they target a shown tab while the user is in another window, and what the user types next goes to the page; omp does not put their app back. A control that opens a new tab or popup may still bring Chrome forward, however it is activated. The agent's browser guide carries this note on Linux hosts, and elsewhere when `browser.cdpUrl` or `browser.relayUrl` points at another machine. Keys (`type`, `fill`, `press`), `focus`, `select`, `hover`, wheel scrolling and screenshots leave the user's app in front, as does input to a tab its window is not showing; native-Wayland Chrome under GNOME does not activate either.
 
 ## Screenshots and output
 
@@ -195,9 +200,13 @@ Host result details preserve structured `value` separately from displayed conten
 
 Global browser state can contain real signed-in sessions shared with other projects. Sites attribute actions to the account holder. Never log out, clear state, or take a consequential action without direct authorization. Target inspection alone never authorizes driving the user's personal pages.
 
-Each named tab permits one active run; Chromium-backed tabs have one worker, while Tern/cmux use their own backend. A timed-out or aborted run can recycle the worker and invalidate handles. A call on a Chromium tab whose renderer crashed (under it, or earlier while idle) fails at once and recycles the worker before returning, which reloads the page; its error says so. A page that does not come back (it crashes again as it loads, or a relay tab, which reattaching leaves crashed) closes the tab, as does any crash on a tab whose worker runs inline in the omp process. An open that navigates or resizes such a tab reloads it first and reports it. `browser.close({ all: true })` releases all managed tabs; `kill` never closes or kills relay/CDP-attached browsers.
+On macOS, when omp's input to a relay tab opens a new tab or popup while the user is in another app, Chrome makes itself the active app; the relay puts the user's app back in front for the next half second, unless the user clicks, holds ⌘/⌃, picks an app from Spotlight or a launcher, or switches to another app, or the computer tool owns the desktop. `PI_BROWSER_RELAY_KEEP_FRONT=0` in the relay's environment turns this off.
 
 Every agent-managed open enforces `persist: true`, so its tab is excluded from settle-freeze and idle-close management regardless of `browser.freezeOnTurnEnd` or `browser.idleCloseSec`. Changing `browser.headless` does not close persistent global tabs. Session disposal stops the worker and disconnects its connections, leaving the actual page in Chromium; process exit and later opens do not reap it. Explicit close still closes the page without clearing the global profile.
+
+Each named tab permits one active run; Chromium-backed tabs have one worker, while Tern/cmux use their own backend. A timed-out or aborted run can recycle the worker and invalidate handles. A call on a Chromium tab whose renderer crashed (under it, or earlier while idle) fails at once and recycles the worker before returning, which reloads the page; its error says so. A page that does not come back (it crashes again as it loads, or a relay tab, which reattaching leaves crashed) closes the tab, as does any crash on a tab whose worker runs inline in the omp process. An open that navigates or resizes such a tab reloads it first and reports it. Tabs belong to the agent that opened them (its advisors included) for that agent's lifetime, across `/new`, `/resume`, fork, and branch; `browser.close({ all: true })` releases the calling agent's tabs and leaves other agents' tabs (a parent's, a subagent's) alone, and each agent's tab workers release when it ends. `kill` never closes or kills relay/CDP-attached browsers.
+
+Relay, connected, spawned, and cmux tabs are not auto-frozen or idle-closed. On owner disposal, relay pages omp opened close unless `persist: true`; persistent ones remain in the user's Chrome. Borrowed pages are only detached. Explicit close still closes omp-owned pages, including persistent ones.
 
 ## Common recovery
 

@@ -44,6 +44,7 @@ export class SessionProviderPolicy {
 	readonly #sourceRegistry: ModelRegistry;
 	readonly #scope: ProviderPolicyScope;
 	readonly #parent: ProviderPolicyScope | undefined;
+	readonly #parentForbiddenProviders: (() => readonly string[]) | undefined;
 	readonly #inherited: readonly string[];
 	#local: readonly string[] = [];
 	#branchInherited: readonly string[] = [];
@@ -52,17 +53,23 @@ export class SessionProviderPolicy {
 	#forbidden = new Set<string>();
 	readonly #registries = new WeakMap<ModelRegistry, ModelRegistry>();
 
-	constructor(sessionManager: SessionManager, registry: ModelRegistry, inherited: readonly string[] = []) {
+	constructor(
+		sessionManager: SessionManager,
+		registry: ModelRegistry,
+		inherited: readonly string[] = [],
+		parentForbiddenProviders?: () => readonly string[],
+	) {
 		this.#sessionManager = sessionManager;
 		this.#sourceRegistry = registry;
 		const parent = getSessionProviderPolicy(registry);
 		this.#parent = parent ? parent.#scope : undefined;
+		this.#parentForbiddenProviders = parentForbiddenProviders;
 		const previousScope = policyScopes.get(sessionManager);
 		this.#scope = previousScope ?? { current: this };
 		this.syncFromBranch();
 		this.#inherited = previousScope
 			? previousScope.current.#inherited
-			: providerIds([...inherited, ...(this.#parent?.current.getForbiddenProviders() ?? [])]);
+			: providerIds([...inherited, ...(this.#getParentForbiddenProviders() ?? [])]);
 		this.persistInheritance();
 		this.#scope.current = this;
 		policyScopes.set(sessionManager, this.#scope);
@@ -94,15 +101,26 @@ export class SessionProviderPolicy {
 
 	persistInheritance(): void {
 		if (
-			[...this.#inherited, ...(this.#parent?.current.getForbiddenProviders() ?? [])].some(
+			[...this.#inherited, ...(this.#getParentForbiddenProviders() ?? [])].some(
 				provider => !this.#branchInherited.includes(provider),
 			)
 		)
 			this.#persist();
 	}
 
-	getForbiddenProviders(): readonly string[] {
+	#getParentForbiddenProviders(): readonly string[] | undefined {
 		const parent = this.#parent?.current.getForbiddenProviders();
+		const external = this.#parentForbiddenProviders?.();
+		if (!external) return parent;
+		const providers = providerIds([...(parent ?? []), ...external]);
+		return this.#parentSnapshot?.length === providers.length &&
+			providers.every((provider, index) => provider === this.#parentSnapshot?.[index])
+			? this.#parentSnapshot
+			: providers;
+	}
+
+	getForbiddenProviders(): readonly string[] {
+		const parent = this.#getParentForbiddenProviders();
 		if (!this.#snapshot || parent !== this.#parentSnapshot) {
 			this.#parentSnapshot = parent;
 			this.#snapshot = Object.freeze(
@@ -141,7 +159,7 @@ export class SessionProviderPolicy {
 		const inherited = new Set([
 			...this.#inherited,
 			...this.#branchInherited,
-			...(this.#parent?.current.getForbiddenProviders() ?? []),
+			...(this.#getParentForbiddenProviders() ?? []),
 		]);
 		const next = requested.filter(provider => !inherited.has(provider));
 		if (next.length === this.#local.length && next.every((provider, index) => provider === this.#local[index]))
@@ -155,7 +173,7 @@ export class SessionProviderPolicy {
 		this.#branchInherited = providerIds([
 			...this.#inherited,
 			...this.#branchInherited,
-			...(this.#parent?.current.getForbiddenProviders() ?? []),
+			...(this.#getParentForbiddenProviders() ?? []),
 		]);
 		this.#sessionManager.appendCustomEntry(PROVIDER_POLICY_ENTRY_TYPE, {
 			forbiddenProviders: [...this.#local],

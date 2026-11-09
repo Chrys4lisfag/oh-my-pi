@@ -172,6 +172,10 @@ export interface ModelHubCallbacks {
 	onFallbackChainChange?: (role: string, chain: string[], previousRole?: string) => void;
 	/** Locked provider activation: forward to the /login flow. */
 	onLoginRequest?: (providerId: string) => void;
+	/** Returns the rebuilt `--models` scope for the hub to list; `undefined` keeps the current one. */
+	onCatalogRefreshed?: (
+		providerId?: string,
+	) => ReadonlyArray<ScopedModelItem> | undefined | Promise<ReadonlyArray<ScopedModelItem> | undefined>;
 	/** Save the current role assignments and default thinking level as a named model preset. */
 	onSavePreset?: (name: string) => void;
 	/**
@@ -618,12 +622,13 @@ export class ModelHubComponent implements Component {
 		if (this.#scopedModels.length === 0) {
 			this.#catalogRefreshing = true;
 			this.#initialRegistrySync = (async () => {
-				await registry.awaitBackgroundRefresh?.();
+				const backgroundRefresh = registry.awaitBackgroundRefresh?.();
+				if (backgroundRefresh) await backgroundRefresh;
 				// Let the overlay paint and queued input run before catalog work.
 				await Bun.sleep(0);
 				if (this.#disposed) return;
 				await registry.refresh("online");
-				this.#scheduleRegistrySync();
+				await this.#afterRegistryRefresh();
 			})()
 				.then(() => this.#reprobeHiddenOptionalProviders())
 				.catch(error => {
@@ -1503,6 +1508,15 @@ export class ModelHubComponent implements Component {
 		this.#scheduledProviderRefreshes.set(providerId, timer);
 	}
 
+	async #afterRegistryRefresh(providerId?: string): Promise<void> {
+		if (this.#disposed) return;
+		const scope = await this.#callbacks.onCatalogRefreshed?.(providerId);
+		if (this.#disposed) return;
+		if (scope) this.#scopedModels = scope;
+		if (scope?.length) this.#syncFromRegistryState();
+		else this.#scheduleRegistrySync();
+	}
+
 	async #refreshProviderInBackground(
 		providerId: string,
 		force: boolean,
@@ -1544,7 +1558,7 @@ export class ModelHubComponent implements Component {
 			} else {
 				await this.#registry.refreshProvider(providerId, "online");
 			}
-			this.#scheduleRegistrySync();
+			await this.#afterRegistryRefresh(providerId);
 		} catch (error) {
 			this.#configError = error instanceof Error ? error.message : String(error);
 		} finally {
@@ -1567,7 +1581,7 @@ export class ModelHubComponent implements Component {
 
 	/**
 	 * Background-probe optional discoverable providers hidden from the
-	 * sidebar (#2761). Runs once per provider per hub open, after the offline
+	 * sidebar (#2761). Runs once per provider per hub open, after the online
 	 * hydration settles: when a previously dead local endpoint (ollama,
 	 * llama.cpp, lm-studio) is now serving models, the online refresh
 	 * repopulates the registry and the sync resurfaces its tab. Endpoints

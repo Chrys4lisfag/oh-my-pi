@@ -83,6 +83,19 @@ describe("session provider policy", () => {
 		expect(view.find("anthropic", model.id)).toBeDefined();
 	});
 
+	it("keeps cross-thread parent snapshots stable and the inherited baseline immutable", () => {
+		let parent: readonly string[] = ["anthropic"];
+		const child = new SessionProviderPolicy(SessionManager.inMemory(dir.path()), registry, [], () => [...parent]);
+		const baseline = child.getForbiddenProviders();
+		expect(child.getForbiddenProviders()).toBe(baseline);
+		parent = ["openai"];
+		expect(child.getForbiddenProviders()).toEqual(["anthropic", "openai"]);
+		parent = [];
+		child.setForbiddenProviders([]);
+		expect(child.getForbiddenProviders()).toEqual(["anthropic"]);
+		expect(policy().getForbiddenProviders()).toEqual([]);
+	});
+
 	it("denies every credential path and resolvers captured before a provider was blocked", async () => {
 		const scope = policy();
 		const view = scope.registry(registry);

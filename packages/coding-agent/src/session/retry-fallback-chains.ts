@@ -568,10 +568,11 @@ export function resolveRetryFallbackChainKey(
 	) {
 		return roleHint;
 	}
+	// Kind-role chains belong only to an explicit matching hint, never a shared model assignment.
 	let matchedRole: string | undefined;
 	let effortRole: string | undefined;
 	for (const key in context.chains) {
-		if (isRetryFallbackModelKey(key)) continue;
+		if (isRetryFallbackModelKey(key) || isKindRole(key)) continue;
 		const kind = selectorMatchKind(
 			getRetryFallbackPrimarySelector(context, key),
 			parsedCurrent,

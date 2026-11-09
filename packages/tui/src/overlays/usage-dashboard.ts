@@ -650,8 +650,8 @@ export interface UsageDashboardOptions {
 export function formatActivityErrorDetail(error: string, homeDir = os.homedir()): string {
 	let text = replaceTabs(sanitizeText(error)).replace(/\s+/g, " ").trim();
 	if (homeDir) {
-		const escaped = homeDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		const forward = homeDir.replaceAll("\\", "/").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const escaped = RegExp.escape(homeDir);
+		const forward = RegExp.escape(homeDir.replaceAll("\\", "/"));
 		text = text.replace(new RegExp(`${escaped}|${forward}`, "gi"), "~");
 	}
 	return text.replace(/\.+$/, "");
@@ -1100,7 +1100,7 @@ export class UsageDashboardComponent implements Component {
 		const refreshHint = this.#options.refresh ? "r refresh · " : "";
 		const hint =
 			this.#view === "detail"
-				? `${scrollHint}${refreshHint}a accounts · o overview · ${cancel} back`
+				? `${scrollHint}${refreshHint}a accounts · o overview · ${formatKeyHint("tab")} overview · ${cancel} back`
 				: `${scrollHint}${refreshHint}a accounts · o overview · ${formatKeyHint("enter")} details · ${cancel} ${this.#view === "overview" ? "close" : "back"}`;
 		this.#panel.title = title;
 		this.#header.setLines([checkedText ? theme.fg("dim", checkedText) : ""]);
@@ -1850,7 +1850,11 @@ export class UsageDashboardComponent implements Component {
 			void this.#refresh();
 			return;
 		}
-		if (this.#view !== "detail" && (matchesKey(data, "return") || matchesKey(data, "tab") || matchesKey(data, "d"))) {
+		if (matchesKey(data, "tab")) {
+			this.#setView(this.#view === "detail" ? "overview" : "detail");
+			return;
+		}
+		if (this.#view !== "detail" && (matchesKey(data, "return") || matchesKey(data, "d"))) {
 			this.#setView("detail");
 			return;
 		}

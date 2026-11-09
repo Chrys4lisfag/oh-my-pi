@@ -43,69 +43,72 @@ export interface SessionSnapshot {
 }
 
 /**
- * The page an attach worker drives. `create`: open a background tab and own it, in the browser of
- * `nearTargetId` (another tab omp drives on the relay) when given. `owned`: a tab omp created, adopted
- * again after a recycle. `borrowed`: a page the user has open; never closed, never focus-emulated.
+ * The page an attach worker drives. `create`: open and own a background tab in a
+ * spawned browser or relay; `nearTargetId` selects the relay browser when given.
+ * `owned`: an omp tab adopted after recycle. `borrowed`: a user's page, never closed.
  */
 export type AttachPage = { kind: "create"; nearTargetId?: string } | { kind: "owned" | "borrowed"; targetId: string };
 
-/** omp created the payload's page (headless, or a relay tab of its own): closing the tab closes the page. */
+/** omp created the payload's page: closing the tab closes the page. */
 export function ownsPage(payload: WorkerInitPayload): boolean {
 	return payload.mode === "headless" || payload.page.kind !== "borrowed";
 }
 
 export type WorkerInitPayload =
 	| {
-			mode: "headless";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
-			/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
-			emulateViewport?: boolean;
-			viewport?: { width: number; height: number; deviceScaleFactor?: number };
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			ignoreHttpsErrors?: boolean;
-	  }
+		mode: "headless";
+		browserWSEndpoint: string;
+		safeDir: string;
+		/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
+		uploadDir: string;
+		/** Keep the page tied to an OMP-owned worker without pinning a visible window's layout viewport. */
+		emulateViewport?: boolean;
+		viewport?: { width: number; height: number; deviceScaleFactor?: number };
+		dialogs?: "accept" | "dismiss";
+		/** Hostname patterns allowed for every page request. */
+		allowedDomains?: string[];
+		/** Document-start JavaScript sources registered before navigation. */
+		initScripts?: string[];
+		/** Absolute directory enabled for completed downloads. */
+		downloadsPath?: string;
+		/** Explicit tab user agent applied during worker initialization. */
+		userAgent?: string;
+		/** Ignore invalid HTTPS certificates for this page. */
+		ignoreHttpsErrors?: boolean;
+	}
 	| {
-			mode: "attach";
-			browserWSEndpoint: string;
-			safeDir: string;
-			/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
-			uploadDir: string;
-			page: AttachPage;
-			dialogs?: "accept" | "dismiss";
-			/** Hostname patterns allowed for every page request. */
-			allowedDomains?: string[];
-			/** Document-start JavaScript sources registered before navigation. */
-			initScripts?: string[];
-			/** Absolute directory enabled for completed downloads. */
-			downloadsPath?: string;
-			/** Explicit tab user agent applied during worker initialization. */
-			userAgent?: string;
-			/** Ignore invalid HTTPS certificates for this page. */
-			ignoreHttpsErrors?: boolean;
-			/**
-			 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
-			 * stop a pending navigation so a blocked target cannot stall worker init (which
-			 * previously force-killed the tab). Never set for first-time Electron attach.
-			 */
-			recover?: boolean;
-			/**
-			 * The user drives this browser (connected, relay): downloads keep its one browser-wide folder and real file
-			 * names, since the user's own downloads land there too. Unset means an OMP-launched browser.
-			 */
-			userDriven?: boolean;
-	  };
+		mode: "attach";
+		browserWSEndpoint: string;
+		safeDir: string;
+		/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
+		uploadDir: string;
+		page: AttachPage;
+		viewport?: { width: number; height: number; deviceScaleFactor?: number };
+		dialogs?: "accept" | "dismiss";
+		/** Hostname patterns allowed for every page request. */
+		allowedDomains?: string[];
+		/** Document-start JavaScript sources registered before navigation. */
+		initScripts?: string[];
+		/** Absolute directory enabled for completed downloads. */
+		downloadsPath?: string;
+		/** Explicit tab user agent applied during worker initialization. */
+		userAgent?: string;
+		/** Ignore invalid HTTPS certificates for this page. */
+		ignoreHttpsErrors?: boolean;
+		/**
+		 * Post-timeout recycle: before adopting the page, dismiss any open JS dialog and
+		 * stop a pending navigation so a blocked target cannot stall worker init (which
+		 * previously force-killed the tab). Never set for first-time Electron attach.
+		 */
+		recover?: boolean;
+		/**
+		 * The user drives this browser (connected, relay): downloads keep its one browser-wide folder and real file
+		 * names, since the user's own downloads land there too. Unset means an OMP-launched browser.
+		 */
+		userDriven?: boolean;
+		/** The browser is the omp relay: downloads arrive as page events, and the relay names where Chrome saved them. */
+		relay?: boolean;
+	};
 
 /** Result of one host tool requested by browser-run JavaScript. */
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
@@ -115,8 +118,8 @@ export type WorkerInbound =
 	| { type: "run"; id: string; name: string; code: string; timeoutMs: number; session: SessionSnapshot }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
-	| { type: "close" }
-	| { type: "disconnect" };
+	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */
+	| { type: "close"; keepPage?: boolean };
 
 export interface ReadyInfo {
 	url: string;
@@ -155,21 +158,21 @@ export interface RunErrorPayload {
 
 export type WorkerOutbound =
 	| {
-			/**
-			 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
-			 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
-			 */
-			type: "setup";
-	  }
+		/**
+		 * Puppeteer loaded, browser connected. Sent before page acquisition so the supervisor's cold-start budget
+		 * bounds only the realm setup (cold import + connect); page creation runs under the ready wait.
+		 */
+		type: "setup";
+	}
 	| {
-			/**
-			 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
-			 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
-			 * worker can't clean up after itself.
-			 */
-			type: "page-created";
-			targetId: string;
-	  }
+		/**
+		 * The headless page was created (before the potentially slow post-creation CDP work such as stealth and
+		 * viewport). Lets the supervisor close exactly this target if it kills the worker during init — a killed
+		 * worker can't clean up after itself.
+		 */
+		type: "page-created";
+		targetId: string;
+	}
 	| { type: "ready"; info: ReadyInfo }
 	| { type: "init-failed"; error: RunErrorPayload }
 	| { type: "result"; id: string; ok: true; payload: RunResultOk }

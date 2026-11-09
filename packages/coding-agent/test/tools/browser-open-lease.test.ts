@@ -43,7 +43,7 @@ function makeSession(): ToolSession {
 			"browser.relay": false,
 			"tools.maxTimeout": 0,
 		}),
-		getSessionId: () => "session-open-lease",
+		getEvalKernelOwnerId: () => "session-open-lease",
 	};
 }
 
@@ -94,8 +94,8 @@ class ManagedWorker extends EventTarget {
 					info: { targetId: this.targetId, url: "about:blank", title: "", viewport: launch.DEFAULT_VIEWPORT },
 				});
 			});
-		} else if (message.type === "close" || message.type === "disconnect") {
-			if (message.type === "close") this.pages.delete(this.targetId);
+		} else if (message.type === "close") {
+			if (!message.keepPage) this.pages.delete(this.targetId);
 			queueMicrotask(() => this.#emit({ type: "closed" }));
 		}
 	}
@@ -458,7 +458,11 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 			process.kill(pid, "SIGKILL");
 			events.push("kill-end");
 		});
-		const browser = { connected: true, disconnect: () => undefined } as unknown as Browser;
+		const browser = {
+			connected: true,
+			disconnect: () => undefined,
+			wsEndpoint: () => "ws://127.0.0.1/devtools/browser/test",
+		} as unknown as Browser;
 
 		const owner = new AbortController();
 		const first = rejectionOf(registry.acquireBrowser(kind, { cwd, signal: owner.signal }));
@@ -484,6 +488,7 @@ describe("spawned-app acquisition reaps its owned process (#9537)", () => {
 			key: registry.browserKey(kind),
 			kind,
 			refCount: 0,
+			wsEndpoint: "ws://127.0.0.1/devtools/browser/test",
 			browser: {
 				connected: true,
 				disconnect,

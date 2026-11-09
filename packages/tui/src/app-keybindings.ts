@@ -45,6 +45,7 @@ interface AppKeybindings {
 	"app.message.delete": true;
 	"app.retry": true;
 	"app.message.dequeue": true;
+	"app.btw.inject": true;
 	"app.clipboard.pasteImage": true;
 	"app.clipboard.pasteTextRaw": true;
 	"app.clipboard.copyLine": true;
@@ -187,6 +188,10 @@ export const KEYBINDINGS = {
 	"app.message.delete": {
 		defaultKeys: "ctrl+delete",
 		description: "Delete selected message in tree or rewind selector",
+	},
+	"app.btw.inject": {
+		defaultKeys: "alt+i",
+		description: "Send a /btw answer's steering prompt to the main session",
 	},
 	"app.clipboard.pasteImage": {
 		defaultKeys: getDefaultPasteImageKeys(),

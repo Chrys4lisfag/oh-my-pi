@@ -12,10 +12,10 @@ export function isolateBrowserOpens(): void {
 	const install = () => {
 		spyOn(shared, "ensureSharedBrowser").mockImplementation(async () => {
 			fixture ??= launchHeadlessBrowser({ headless: true });
-			const { browser, userDataDir } = await fixture;
+			const { wsEndpoint, userDataDir } = await fixture;
 			if (!userDataDir) throw new Error("Isolated Chromium requires a disposable profile");
 			return {
-				wsEndpoint: browser.wsEndpoint(),
+				wsEndpoint,
 				daemonName: "isolated-browser",
 				projectDir: userDataDir,
 				runtimeDir: path.join(userDataDir, "test-runtime"),

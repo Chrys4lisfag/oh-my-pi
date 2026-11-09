@@ -53,6 +53,9 @@ function transportIdentity(model: Model<Api>): string {
  * lands beside `tls.ca` rather than replacing it: a private gateway can carry
  * a custom CA and still skip hostname/expiry verification.
  *
+ * `beforeDispatch` runs for every HTTP attempt, including retries, before
+ * dispatch bookkeeping; a thrown refusal prevents that attempt.
+ *
  * Idempotent PER MODEL: the built fetch is stamped with its model identity and
  * returned as-is when re-entered for the SAME model. `streamSimple` re-enters
  * `stream`, and `streamSimpleRequest` re-enters itself on auth retries, so
@@ -64,7 +67,11 @@ function transportIdentity(model: Model<Api>): string {
  * model's TLS/proxy/User-Agent) or wrapping it again (which would double-layer
  * those concerns).
  */
-export function transportFetch(model: Model<Api>, fetchImpl: FetchImpl | undefined): FetchImpl {
+export function transportFetch(
+	model: Model<Api>,
+	fetchImpl: FetchImpl | undefined,
+	beforeDispatch?: () => void,
+): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
 	const identity = transportIdentity(model);
 	const givenIdentity = given?.[TRANSPORT_FETCH];
@@ -82,6 +89,7 @@ export function transportFetch(model: Model<Api>, fetchImpl: FetchImpl | undefin
 
 	const fetch: TransportFetch = async (input, init) => {
 		await assertConfiguredNoLogRequest(input, init, configuredExtraBody);
+		beforeDispatch?.();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
 		}

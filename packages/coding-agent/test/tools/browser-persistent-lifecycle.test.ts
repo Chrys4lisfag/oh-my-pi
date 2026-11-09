@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import {
 	collectOrphanTargets,
 	recordSharedTarget,
@@ -48,8 +51,8 @@ class LifecycleWorker extends EventTarget {
 					type: "ready",
 					info: { targetId: this.targetId, url: "about:blank", viewport: { width: 1280, height: 720 } },
 				});
-			} else if (message.type === "close" || message.type === "disconnect") {
-				if (message.type === "close") this.targets.delete(this.targetId);
+			} else if (message.type === "close") {
+				if (!message.keepPage) this.targets.delete(this.targetId);
 				const closed = (): void => {
 					this.emit({ type: "closed" });
 					this.dispatchEvent(new CloseEvent("close", { code: 0 }));
@@ -136,6 +139,7 @@ async function fixture(globalState = true) {
 		key: `persistent-lifecycle-${crypto.randomUUID()}`,
 		kind: { kind: "headless", headless: false, globalState },
 		browser,
+		wsEndpoint: "ws://127.0.0.1/persistent-lifecycle-test",
 		refCount: 0,
 		sharedDaemon: { name: scope.daemonName, projectDir: root, runtimeDir: root },
 		stealth: { browserSession: null, override: null },
@@ -162,10 +166,10 @@ async function fixture(globalState = true) {
 		workers,
 		disconnects: () => disconnects,
 		ownerFile: path.join(root, `${scope.daemonName}.targets`, `${process.pid}.json`),
-		async open(persist: boolean) {
+		async open(persist: boolean, ownerSessionId = "owner") {
 			const name = `persistent-${crypto.randomUUID()}`;
 			names.push(name);
-			const { tab } = await acquireTab(name, handle, { timeoutMs: 1_000, ownerSessionId: "owner", persist });
+			const { tab } = await acquireTab(name, handle, { timeoutMs: 1_000, ownerSessionId, persist });
 			if (tab.backend !== "worker") throw new Error("Expected a worker tab");
 			return tab;
 		},
@@ -181,7 +185,8 @@ describe("persistent global browser tabs", () => {
 		expect(await releaseTabsForOwner("owner", { kill: true })).toBe(1);
 		expect(f.targets.has(tab.targetId)).toBe(true);
 		expect(f.closedTargets).toEqual([]);
-		expect(f.workers[0]?.sent.map(message => message.type)).toEqual(["init", "disconnect"]);
+		expect(f.workers[0]?.sent.map(message => message.type)).toEqual(["init", "close"]);
+		expect(f.workers[0]?.sent.at(-1)).toEqual({ type: "close", keepPage: true });
 		expect(f.workers[0]?.terminated).toBe(1);
 		expect(f.workers).toHaveLength(1);
 		expect(getTab(tab.name)).toBeUndefined();
@@ -228,6 +233,29 @@ describe("persistent global browser tabs", () => {
 		expect(f.targets.has(tab.targetId)).toBe(false);
 		expect(f.closedTargets).toEqual([tab.targetId]);
 		expect(f.workers[0]?.sent.map(message => message.type)).toEqual(["init", "close"]);
+	});
+
+	it("explicit close-all closes retained pages owned by the calling agent", async () => {
+		const f = await fixture();
+		const ownerId = `persistent-close-all:${crypto.randomUUID()}`;
+		const session: ToolSession = {
+			cwd: process.cwd(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getEvalKernelOwnerId: () => ownerId,
+			settings: Settings.isolated({ "browser.enabled": true }),
+		};
+		const tab = await f.open(true, session.getEvalKernelOwnerId!()!);
+		const result = await createBrowserPrelude(session).invoke(
+			{ action: "close", all: true },
+			{ session, toolCallId: "persistent-close-all" },
+		);
+		expect(result.content).toEqual([{ type: "text", text: "Released 1 managed tab" }]);
+		expect(f.targets.has(tab.targetId)).toBe(false);
+		expect(f.closedTargets).toEqual([tab.targetId]);
+		expect(f.workers[0]?.sent.at(-1)).toEqual({ type: "close", keepPage: false });
+		expect(getTab(tab.name)).toBeUndefined();
 	});
 
 	it("explicit close racing owner detach closes the target and releases both holds", async () => {
