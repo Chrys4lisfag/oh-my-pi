@@ -1,3 +1,4 @@
+import { isMcpServerAllowed } from "../mcp/model-policy";
 /**
  * AgentSession - Core abstraction for agent lifecycle and session management.
  *
@@ -131,6 +132,7 @@ import { SessionProviderPolicy } from "./provider-policy";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
 	disabledProviderIds,
+	formatModelString,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
@@ -177,6 +179,7 @@ import { createExtensionModelQuery } from "../extensibility/extensions/model-api
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
+import { isSkillAdvertisementVisible, isSkillAvailable } from "../extensibility/skill-visibility";
 import {
 	type BuiltSkillPromptMessage,
 	loadSkillPrompt,
@@ -587,7 +590,7 @@ import { cfgFollowUpMode } from "../modes/settings";
 import { cfgSteeringMode } from "../modes/settings";
 import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
 import { cfgEvalJs, cfgEvalPy, cfgEvalToolsEnabled, cfgEvalWorkpoolFreshAgents } from "../eval/settings";
-import { cfgExtensions, type SkillsSettings } from "../extensibility/settings";
+import { cfgExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import {
 	cfgImagesAutoResize,
 	cfgMagicKeyword,
@@ -1163,7 +1166,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	>();
 	readonly #messageDeleteSnapshots = new WeakMap<
 		MessageDeleteSnapshot,
-		{ plan: MessageDeletePlan; fingerprint: string; generation: number }
+		{ plan: MessageDeletePlan; journalMatches: () => boolean; generation: number }
 	>();
 	#messageEditInFlight = false;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
@@ -7777,11 +7780,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	skillRediscoveryHost(): SkillRediscoveryHost {
 		const reloadable = this.#tools.skillsReloadable;
 		return {
-			skills: this.skills,
+			skills: this.discoveredSkills,
 			refreshSkills: reloadable
 				? async () => {
 						await this.refreshSkills();
-						return this.skills;
+						return this.discoveredSkills;
 					}
 				: undefined,
 			replaceSkills: reloadable ? undefined : skills => this.#tools.replaceSkills(skills),
@@ -8085,7 +8088,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#messageDeleteSnapshots.set(snapshot, {
 			plan,
-			fingerprint: this.sessionManager.getJournalFingerprint(),
+			journalMatches: this.sessionManager.createJournalGuard(),
 			generation: this.#sessionGeneration,
 		});
 		return snapshot;
@@ -8100,7 +8103,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				snapshot.sessionId !== this.sessionId ||
 				snapshot.sessionFile !== this.sessionManager.getSessionFile() ||
 				state.generation !== this.#sessionGeneration ||
-				this.sessionManager.getJournalFingerprint() !== state.fingerprint
+				!state.journalMatches()
 			)
 				throw new Error("Message deletion snapshot is stale. Select the message again.");
 			if (
@@ -8975,12 +8978,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Custom commands (TypeScript slash commands and MCP prompts) */
 	get customCommands(): ReadonlyArray<LoadedCustomCommand> {
 		if (this.#mcpPromptCommands.length === 0) return this.#customCommands;
-		return [...this.#customCommands, ...this.#mcpPromptCommands];
+		return [...this.#customCommands, ...this.mcpPromptCommands];
 	}
 
 	/** MCP prompt commands only, for command-list metadata. */
 	get mcpPromptCommands(): ReadonlyArray<LoadedCustomCommand> {
-		return this.#mcpPromptCommands;
+		return this.#mcpPromptCommands.filter(command =>
+			isMcpServerAllowed(
+				this.settings,
+				this.model ? formatModelString(this.model) : undefined,
+				command.command.name.split(":")[0],
+			),
+		);
 	}
 
 	/** Update the MCP prompt commands list. Called when server prompts are (re)loaded. */
@@ -10461,7 +10470,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Find matching command
 		const loaded =
 			this.#customCommands.find(c => c.command.name === commandName) ??
-			this.#mcpPromptCommands.find(c => c.command.name === commandName);
+			this.mcpPromptCommands.find(c => c.command.name === commandName);
 		if (!loaded) return null;
 
 		// Get command context from extension runner (includes session control methods)
@@ -11966,9 +11975,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.skillsSettings;
 	}
 
-	/** Skills loaded by SDK (empty if --no-skills or skills: [] was passed) */
+	#availableSkillsCache?: {
+		source: readonly Skill[];
+		model: string | undefined;
+		models: readonly string[] | undefined;
+		keywords: readonly string[] | undefined;
+		value: readonly Skill[];
+	};
+
+	/** Skills available to this session's current model. */
 	get skills(): readonly Skill[] {
+		const source = this.#tools.skills;
+		const model = this.model ? formatModelString(this.model) : undefined;
+		const settings = cfgSkills.get(this.settings);
+		const cached = this.#availableSkillsCache;
+		if (
+			cached &&
+			cached.source === source &&
+			cached.model === model &&
+			cached.models === settings.hideForModels &&
+			cached.keywords === settings.hideKeywords
+		)
+			return cached.value;
+		const filtered = source.filter(skill => isSkillAvailable(skill, settings, model));
+		const value = filtered.length === source.length ? source : filtered;
+		this.#availableSkillsCache = {
+			source,
+			model,
+			models: settings.hideForModels,
+			keywords: settings.hideKeywords,
+			value,
+		};
+		return value;
+	}
+
+	/** Unfiltered discovery snapshot, inherited by children under their own model policy. */
+	get discoveredSkills(): readonly Skill[] {
 		return this.#tools.skills;
+	}
+
+	isSkillAvailable(skill: Pick<Skill, "name" | "description">): boolean {
+		return isSkillAvailable(
+			skill,
+			cfgSkills.get(this.settings),
+			this.model ? formatModelString(this.model) : undefined,
+		);
 	}
 
 	/** Skills the system prompt lists; behind {@link skills} after {@link reloadSkills}. */
@@ -11984,6 +12035,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		skill: Pick<Skill, "name" | "filePath" | "baseDir">,
 		input: SkillPromptInput,
 	): Promise<BuiltSkillPromptMessage> {
+		this.#assertSkillAvailable(skill);
 		const loaded = await loadSkillPrompt(skill, this);
 		return this.renderUserSkillPrompt(loaded.skill, input, loaded.body);
 	}
@@ -11994,9 +12046,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		input: SkillPromptInput,
 		body: string,
 	): BuiltSkillPromptMessage {
+		this.#assertSkillAvailable(skill);
 		return renderSkillPromptMessage(skill, input, body, "user", {
 			expandUserArgs: args => this.#modelMentions.expandMentions(args),
 		});
+	}
+
+	#assertSkillAvailable(skill: Pick<Skill, "name" | "filePath">): void {
+		const discovered = this.#tools.skills.find(
+			candidate => candidate.name === skill.name && candidate.filePath === skill.filePath,
+		);
+		if (!this.isSkillAvailable(discovered ?? { name: skill.name, description: "" })) {
+			throw new Error("Skill unavailable for the active model");
+		}
 	}
 
 	/** Descriptions frozen when this session's system prompt was built. */
@@ -13353,7 +13415,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// which the model can still reach a reader.
 			const hasSkillReader = this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)));
 			const renderedSkills = this.#skillDescriptions.render(
-				hasSkillReader ? this.skills.filter(skill => skill.hide !== true) : [],
+				hasSkillReader
+					? this.skills.filter(skill =>
+							isSkillAdvertisementVisible(
+								skill,
+								cfgSkills.get(this.settings),
+								this.model ? formatModelString(this.model) : undefined,
+							),
+						)
+					: [],
 			);
 			// Hidden-only sessions have no catalog rows, but the notice template
 			// still carries the `skill://<name>` syntax the model needs: hidden
@@ -13900,6 +13970,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether auto-retry is currently in progress. */
 	get isRetrying(): boolean {
 		return this.#recovery.isRetrying;
+	}
+
+	/** Restore the active retry fallback's primary model for this session. */
+	clearRetryFallback(): Promise<string | undefined> {
+		return this.#recovery.clearRetryFallbackToPrimary();
 	}
 
 	/** Whether auto-retry is enabled. */

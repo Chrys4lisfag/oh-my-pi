@@ -3,6 +3,7 @@ import {
 	AGGRESSIVE_SHAKE_CONFIG,
 	applyShakeRegions,
 	collectShakeRegions,
+	getAnthropicCompactionPayload,
 	escapeSummaryBoundaryTags,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Message, TextContent } from "@oh-my-pi/pi-ai";
@@ -10,10 +11,15 @@ import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import archivePreamble from "../prompts/system/compact-merge-archive.md" with { type: "text" };
+import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
 import { compactMergeHistoryBlocks, getCompactMergeArchive, isCompactMergeArchiveBlock } from "./compact-merge-archive";
 import { type CompactMergeResult, resolveCompactMergeTarget } from "./compact-merge-types";
 import { convertToLlm, createCompactionSummaryMessage } from "./messages";
-import { buildSessionContext, type BuildSessionContextOptions } from "./session-context";
+import {
+	buildSessionContext,
+	getOpenAiRemoteCompactionPayload,
+	type BuildSessionContextOptions,
+} from "./session-context";
 import type { SessionEntry } from "./session-entries";
 
 export interface CompactMergePlan {
@@ -29,8 +35,9 @@ export function countCompactMergeMessages(messages: AgentMessage[], systemMessag
 	for (const message of convertToLlm(messages)) {
 		const blocks = typeof message.content === "string" ? 1 : Math.max(1, message.content.length);
 		const native =
-			message.role === "assistant"
-				? (getOpenAIResponsesHistoryItems(message.providerPayload, message.provider)?.length ?? 0)
+			message.role !== "toolResult" && message.providerPayload?.type === "openaiResponsesHistory"
+				? (getOpenAIResponsesHistoryItems(message.providerPayload, message.providerPayload.provider ?? "")
+						?.length ?? 0)
 				: 0;
 		count += Math.max(blocks + (message.role === "assistant" ? 1 : message.role === "toolResult" ? 2 : 0), native);
 	}
@@ -153,9 +160,23 @@ export function planCompactMerge(options: {
 	const resetIndex = branch.findLastIndex(entry => entry.type === "reset_boundary");
 	const compactIndex = branch.findLastIndex(entry => entry.type === "compaction");
 	const previous = compactIndex > resetIndex ? branch[compactIndex] : undefined;
+	const previousArchive = previous?.type === "compaction" ? getCompactMergeArchive(previous.preserveData) : undefined;
+	const nativePayload =
+		previous?.type === "compaction" &&
+		(getOpenAiRemoteCompactionPayload(previous) ?? getAnthropicCompactionPayload(previous.preserveData));
+	let nativePrefix = previousArchive?.nativePrefix;
+	let nativeMessages: AgentMessage[] = [];
 	let active: SessionEntry[];
 	if (previous?.type === "compaction") {
-		const kept = branch.findIndex(entry => entry.id === previous.firstKeptEntryId);
+		const replayThrough = branch.findIndex(entry => entry.id === previous.providerReplayThroughEntryId);
+		const kept =
+			nativePayload && !nativePrefix && getOpenAiRemoteCompactionPayload(previous)
+				? replayThrough >= 0 && replayThrough < compactIndex
+					? replayThrough + 1
+					: compactIndex
+				: previous.firstKeptEntryId === "" && replayThrough >= 0 && replayThrough < compactIndex
+					? replayThrough + 1
+					: branch.findIndex(entry => entry.id === previous.firstKeptEntryId);
 		active = [
 			...(kept >= 0 && kept < compactIndex ? branch.slice(kept, compactIndex) : []),
 			...branch.slice(compactIndex + 1),
@@ -164,6 +185,32 @@ export function planCompactMerge(options: {
 		active = branch.slice(resetIndex + 1);
 	}
 	active = active.filter(entry => entry.type !== "compaction" && entry.type !== "reset_boundary");
+	if (nativePayload && !nativePrefix && previous?.type === "compaction") {
+		const firstUser = active.findIndex(isUserTurn);
+		const protectedEntries = firstUser >= 0 ? firstUser : active.length;
+		const protectedEntry = active[protectedEntries - 1];
+		const prefixEntryId =
+			protectedEntry && branch.indexOf(protectedEntry) > compactIndex ? protectedEntry.id : previous.id;
+		active = active.slice(protectedEntries);
+		const messageCount =
+			originalMessages.filter(
+				message => message.role !== "custom" || message.customType !== CONTEXT_NOTES_ENTRY_TYPE,
+			).length - contextMessages(active).length;
+		nativePrefix = { entryId: prefixEntryId, messageCount };
+	}
+	if (nativePrefix) {
+		const anchorIndex = branch.findIndex(entry => entry.id === nativePrefix.entryId);
+		if (anchorIndex < 0 || (anchorIndex >= compactIndex && previousArchive?.nativePrefix)) {
+			throw new Error("Compact merge native replay anchor is unavailable; no history was changed.");
+		}
+		const anchored = branch.slice(0, anchorIndex + 1);
+		nativeMessages = buildSessionContext(anchored, nativePrefix.entryId, undefined, {
+			resolveFrameData: options.resolveFrameData,
+		})
+			.messages.filter(message => message.role !== "custom" || message.customType !== CONTEXT_NOTES_ENTRY_TYPE)
+			.slice(0, nativePrefix.messageCount);
+	}
+	const nativeMessageCost = countCompactMergeMessages(nativeMessages, 0) - 1;
 	const turns = active.flatMap((entry, index) => (isUserTurn(entry) ? [index] : []));
 	if (turns.length === 0) {
 		if (beforeMessages > targetMessages)
@@ -172,7 +219,6 @@ export function planCompactMerge(options: {
 			);
 		return { result };
 	}
-	const previousArchive = previous?.type === "compaction" ? getCompactMergeArchive(previous.preserveData) : undefined;
 	const prefixImageCounts = [0];
 	for (const entry of active) {
 		const converted = convertToLlm(contextMessages([entry]));
@@ -186,6 +232,8 @@ export function planCompactMerge(options: {
 	}
 	const archiveMessageCost = (end: number): number => {
 		const imageCount = prefixImageCounts[end];
+		if (nativePrefix)
+			return nativeMessageCost + 2 + (previousArchive?.blocks.length ?? 0) + (end > 0 ? 2 * imageCount + 1 : 0);
 		if (previousArchive) return 1 + previousArchive.blocks.length + (end > 0 ? 2 * imageCount + 1 : 0);
 		return imageCount > 0 ? 2 + 2 * imageCount + (previous ? 1 : 0) : 1;
 	};
@@ -268,23 +316,14 @@ export function planCompactMerge(options: {
 	if (previous?.type === "compaction") {
 		previousBlocks = getCompactMergeArchive(previous.preserveData)?.blocks;
 		const archive = snapcompact.getPreservedArchive(previous.preserveData);
-		if (previousBlocks) {
-			if (previous.providerReplayThroughEntryId || previous.method === "remote") {
-				throw new Error("Compact merge cannot safely replace provider-native compacted history.");
-			}
-		} else if (archive) {
+		if (!previousBlocks && !nativePrefix && archive) {
 			if (archive.frames.length > 0 && !archive.text) {
 				throw new Error(
 					"Compact merge cannot recover the complete Snapcompact image archive from text edges. Restore its source text or use a vision-capable /compact; no history was changed.",
 				);
 			}
 			previousText = snapcompact.archiveSourceText(archive) ?? previous.summary;
-		} else {
-			if (previous.providerReplayThroughEntryId || previous.method === "remote") {
-				throw new Error(
-					"Compact merge cannot safely replace provider-native compacted history. Use /compact with a compatible provider first.",
-				);
-			}
+		} else if (!previousBlocks && !nativePrefix) {
 			previousText = previous.summary;
 		}
 	}
@@ -329,13 +368,16 @@ export function planCompactMerge(options: {
 	const lead = `${archivePreamble.trim()}\n\nRecovery: ${recovery}`;
 	let summary: string;
 	let preserveData: Record<string, unknown> | undefined;
-	if (previousBlocks || hasImages) {
+	if (previousBlocks || hasImages || nativePrefix) {
 		const blocks: (TextContent | ImageContent)[] = [
 			...(previousBlocks ??
 				(previousText ? [{ type: "text" as const, text: escapeArchiveText(previousText) }] : [])),
 			...serializeArchiveBlocks(serializedMessages),
 		];
-		preserveData = { compactMergeArchive: { version: 1, blocks } };
+		preserveData = {
+			...(nativePrefix && previous?.type === "compaction" ? previous.preserveData : {}),
+			compactMergeArchive: { version: 1, blocks, ...(nativePrefix ? { nativePrefix } : {}) },
+		};
 		summary = lead;
 	} else {
 		const serialized = snapcompact.serializeConversation(serializedMessages, serializeOptions);
@@ -345,7 +387,7 @@ export function planCompactMerge(options: {
 		blocks: compactMergeHistoryBlocks(preserveData, options.resolveFrameData),
 		archiveKind: preserveData ? "messages" : undefined,
 	});
-	const projectedMessages = [archiveMessage, ...tailMessages];
+	const projectedMessages = [...nativeMessages, archiveMessage, ...tailMessages];
 	const packedMessages = countCompactMergeMessages(projectedMessages, options.systemMessageCount);
 	if (packedMessages > targetMessages) {
 		throw new Error(

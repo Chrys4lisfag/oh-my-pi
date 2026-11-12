@@ -94,8 +94,10 @@ import {
 	COMPACT_MERGE_ARCHIVE_KEY,
 	compactMergeHistoryBlocks,
 	splitCompactMergeTextBlocks,
+	getCompactMergeArchive,
 	stripCompactMergeArchive,
 } from "./compact-merge-archive";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
 import { findCompactMode } from "./compact-modes";
 import {
 	type CompactionMethod,
@@ -4187,7 +4189,13 @@ export class SessionMaintenance {
 
 		preserveData ??= hookCompaction?.preserveData;
 		if (preserveData?.[COMPACT_MERGE_ARCHIVE_KEY] === preparation.previousPreserveData?.[COMPACT_MERGE_ARCHIVE_KEY]) {
-			preserveData = stripCompactMergeArchive(preserveData);
+			const supplied = preserveData;
+			preserveData = stripCompactMergeArchive(supplied);
+			for (const key of ["openaiRemoteCompaction", "anthropicCompaction"] as const) {
+				if (supplied?.[key] !== undefined && supplied[key] !== preparation.previousPreserveData?.[key]) {
+					preserveData = { ...preserveData, [key]: supplied[key] };
+				}
+			}
 		}
 		if (hookCompaction) {
 			return {
@@ -4202,9 +4210,23 @@ export class SessionMaintenance {
 			};
 		}
 		const previousPreserveData = preparation.previousPreserveData;
+		const nativePrefix = getCompactMergeArchive(previousPreserveData)?.nativePrefix;
+		if (nativePrefix) {
+			const branch = this.#host.sessionManager.getBranch();
+			const anchorIndex = branch.findIndex(entry => entry.id === nativePrefix.entryId);
+			if (anchorIndex < 0) throw new Error("Compact merge native replay anchor is unavailable.");
+			const prefix = buildSessionContext(branch.slice(0, anchorIndex + 1), nativePrefix.entryId, undefined, {
+				...this.#contextBuildOptions,
+				model: undefined,
+			})
+				.messages.filter(message => message.role !== "custom" || message.customType !== CONTEXT_NOTES_ENTRY_TYPE)
+				.slice(0, nativePrefix.messageCount);
+			preparation.messagesToSummarize = [...prefix, ...preparation.messagesToSummarize];
+		}
 		if (
-			!getOpenAiRemoteCompactionPayload({ preserveData: previousPreserveData }) &&
-			!getPreservedAnthropicCompactionData(previousPreserveData)
+			nativePrefix ||
+			(!getOpenAiRemoteCompactionPayload({ preserveData: previousPreserveData }) &&
+				!getPreservedAnthropicCompactionData(previousPreserveData))
 		) {
 			const blocks = compactMergeHistoryBlocks(previousPreserveData, data =>
 				this.#host.sessionManager.resolveImageDataForContext(data),
@@ -4214,7 +4236,10 @@ export class SessionMaintenance {
 					preparation.settings.remoteEnabled === false
 						? splitCompactMergeTextBlocks(blocks).map(block => [block])
 						: [blocks];
+				const prefix = nativePrefix ? preparation.messagesToSummarize.slice(0, nativePrefix.messageCount) : [];
+				const remaining = preparation.messagesToSummarize.slice(prefix.length);
 				preparation.messagesToSummarize = [
+					...prefix,
 					...historyChunks.map((chunk, index) =>
 						createCompactionSummaryMessage(
 							index === 0 ? (preparation.previousSummary ?? "") : "",
@@ -4223,7 +4248,7 @@ export class SessionMaintenance {
 							{ blocks: chunk, archiveKind: "messages" },
 						),
 					),
-					...preparation.messagesToSummarize,
+					...remaining,
 				];
 				preparation.previousSummary = undefined;
 			}

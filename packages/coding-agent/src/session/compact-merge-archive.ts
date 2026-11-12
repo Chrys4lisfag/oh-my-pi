@@ -10,6 +10,7 @@ const COMPACT_MERGE_SUMMARY_CHUNK_CHARS = 512;
 export interface CompactMergeArchive {
 	version: 1;
 	blocks: (TextContent | ImageContent)[];
+	nativePrefix?: { entryId: string; messageCount: number };
 }
 
 export function isCompactMergeArchiveBlock(block: unknown): block is TextContent | ImageContent {
@@ -40,7 +41,21 @@ export function getCompactMergeArchive(preserveData: unknown): CompactMergeArchi
 	) {
 		throw new Error("Compact merge archive contains unsupported or invalid content; no history was changed.");
 	}
-	return { version: 1, blocks: archive.blocks };
+	if (
+		archive.nativePrefix !== undefined &&
+		(!isRecord(archive.nativePrefix) ||
+			typeof archive.nativePrefix.entryId !== "string" ||
+			archive.nativePrefix.entryId.length === 0 ||
+			!Number.isSafeInteger(archive.nativePrefix.messageCount) ||
+			Number(archive.nativePrefix.messageCount) < 1)
+	) {
+		throw new Error("Compact merge archive contains an invalid native replay anchor; no history was changed.");
+	}
+	return {
+		version: 1,
+		blocks: archive.blocks,
+		nativePrefix: archive.nativePrefix as CompactMergeArchive["nativePrefix"],
+	};
 }
 
 export function stripCompactMergeArchive(
@@ -48,6 +63,10 @@ export function stripCompactMergeArchive(
 ): Record<string, unknown> | undefined {
 	if (!preserveData || !Object.hasOwn(preserveData, COMPACT_MERGE_ARCHIVE_KEY)) return preserveData;
 	const { [COMPACT_MERGE_ARCHIVE_KEY]: _archive, ...remaining } = preserveData;
+	if (getCompactMergeArchive(preserveData)?.nativePrefix) {
+		delete remaining.openaiRemoteCompaction;
+		delete remaining.anthropicCompaction;
+	}
 	return Object.keys(remaining).length > 0 ? remaining : undefined;
 }
 

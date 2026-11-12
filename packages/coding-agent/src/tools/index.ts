@@ -254,6 +254,8 @@ export interface ToolSession {
 	workspaceTree?: WorkspaceTree;
 	/** Pre-loaded skills */
 	skills?: readonly Skill[];
+	/** Model-local skill access policy; manual-only skills remain readable. */
+	isSkillAvailable?: (skill: Pick<Skill, "name" | "description">) => boolean;
 	/**
 	 * Frozen skill-URI hint visibility: snapshot taken at the last system-prompt
 	 * rebuild. Tools with a provider-side `skill://` hint read this instead of

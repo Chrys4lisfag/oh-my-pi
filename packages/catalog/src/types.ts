@@ -607,6 +607,8 @@ export interface OpenAICompat {
  * that proxy gateways (Vertex AI, AWS Bedrock-style fronts, etc.) reject.
  */
 export interface AnthropicCompat {
+	/** Request a complete JSON message instead of SSE. Default: false. */
+	nonStreaming?: boolean;
 	/** Whether thinking requests may include `context_management` and its beta header. Default: true. */
 	supportsContextManagement?: boolean;
 	/** Extra top-level request-body fields for compatible gateways (e.g. LiteLLM `no-log`). */
@@ -1214,6 +1216,7 @@ export type ResolvedOpenRouterCompat = ResolvedOpenAICompat & ResolvedOpenAIResp
 export type ResolvedAnthropicCompat = Required<
 	Omit<
 		AnthropicCompat,
+		| "nonStreaming"
 		| "streamIdleTimeoutMs"
 		| "extraBody"
 		| "bedrockMessagesApi"
@@ -1227,6 +1230,7 @@ export type ResolvedAnthropicCompat = Required<
 		| "maxImagePayloadBytes"
 	>
 > & {
+	nonStreaming?: boolean;
 	/** Gateway-specific top-level request-body fields. */
 	extraBody?: AnthropicCompat["extraBody"];
 	/** Effort-beta override; undefined keeps the transport's legacy heuristic. */

@@ -262,6 +262,12 @@ Ordinary source images are preserved in order inside the archive, including
 blob-backed images after restarting or packing again; they still require vision
 support. A Snapcompact archive can be restored as text only when its retained
 source is available. Unsupported opaque media causes an actionable refusal.
+Provider-native compaction is retained as an anchored replay prefix. Packing
+merges eligible later turns without flattening opaque provider payloads or
+duplicating turns already covered by the native snapshot. Repeated packing
+keeps that prefix; a later `/compact` consumes both the prefix and packed
+history, then replaces their metadata. The immutable native prefix and recent
+tail still count toward the target, so an unattainable target is rejected.
 Changing automatic compaction preferences is separate from this one-off command.
 
 When a later soft, remote, handoff, or Snapcompact pass replaces a packed

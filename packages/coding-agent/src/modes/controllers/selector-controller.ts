@@ -142,6 +142,7 @@ import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
 import {
+	cfgDisplayCollapseCompacted,
 	cfgStatusLineCompactThinkingLevel,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
@@ -1790,9 +1791,12 @@ export class SelectorController {
 				manager.getSessionFile() !== sessionFile
 			)
 				throw new Error("Session changed while confirming deletion.");
+			const previousTranscript = session.buildTranscriptSessionContext({
+				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			});
 			const result = await session.commitMessageDelete(snapshot);
 			selectedEntryId = result.selectedEntryId ?? undefined;
-			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true, previousTranscript });
 			this.ctx.showStatus("Message deleted from the session and saved history.");
 		} catch (error) {
 			this.ctx.showError(sanitizeErrorLine(error instanceof Error ? error.message : String(error)));
@@ -1849,6 +1853,9 @@ export class SelectorController {
 				) {
 					throw new Error("Session changed while the message editor was open.");
 				}
+				const previousTranscript = session.buildTranscriptSessionContext({
+					collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+				});
 				let changed: boolean;
 				try {
 					changed = await session.commitMessageEdit(snapshot, edited);
@@ -1863,7 +1870,7 @@ export class SelectorController {
 					continue;
 				}
 				if (changed) {
-					await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+					await this.ctx.renderInitialMessages({ clearTerminalHistory: true, previousTranscript });
 					this.ctx.showStatus("Message updated in the session and saved history.");
 				} else {
 					this.ctx.showStatus("Message unchanged.");

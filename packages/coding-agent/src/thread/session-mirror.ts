@@ -276,6 +276,7 @@ export type SessionHostProtocol = {
 	resume: RpcMethod<[], void>;
 	retry: RpcMethod<[], boolean>;
 	abortRetry: RpcMethod<[], void>;
+	clearRetryFallback: RpcMethod<[], string | undefined>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	abortHandoff: RpcMethod<[], void>;
 	setModelTemporary: RpcMethod<

@@ -21,7 +21,8 @@ import {
 import { contextFileCapability } from "./capability/context-file";
 import { systemPromptCapability } from "./capability/system-prompt";
 import { findConfigFile } from "./config";
-import type { SkillsSettings } from "./extensibility/settings";
+import { cfgSkillVisibility, type SkillsSettings } from "./extensibility/settings";
+import { isSkillAdvertisementVisible } from "./extensibility/skill-visibility";
 import type { Personality } from "./session/settings";
 import { type ContextFile, loadCapability, type SystemPrompt as SystemPromptFile } from "./discovery";
 import { expandAtImports } from "./discovery/at-imports";
@@ -75,6 +76,7 @@ import {
  */
 export const cfgSystemPromptInputs = combine({
 	personality: cfgPersonality,
+	skillVisibility: cfgSkillVisibility,
 	includeModelInPrompt: cfgIncludeModelInPrompt,
 	includeWorkspaceTree: cfgIncludeWorkspaceTree,
 	inlineToolDescriptors: cfgInlineToolDescriptors,
@@ -979,7 +981,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		subagent,
 	};
 	const filteredSkills = (options.skillDescriptions ?? new SkillDescriptionCatalog()).render(
-		hasSkillReader ? skills.filter(skill => skill.hide !== true) : [],
+		hasSkillReader ? skills.filter(skill => isSkillAdvertisementVisible(skill, skillsSettings, model)) : [],
 	);
 
 	const effectiveSystemPromptCustomization = dedupePromptSource(systemPromptCustomization, [

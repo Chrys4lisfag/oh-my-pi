@@ -5,6 +5,32 @@
 import { setMcpRenderMarkdownResults } from "@oh-my-pi/pi-tui/tools/mcp";
 import { effect, register } from "../config/registry";
 
+const EMPTY_STRING_ARRAY: string[] = [];
+
+export const cfgMcpDisableForModels = register({
+	id: "mcp.disableForModels",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Restrict MCP for Models",
+		description: "Model id or provider/id substrings activating MCP server exclusions (case-insensitive)",
+	},
+});
+
+export const cfgMcpDisabledForMatchingModels = register({
+	id: "mcp.disabledForMatchingModels",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Excluded MCP Servers",
+		description: "Exact configured server names unavailable to models matching mcp.disableForModels",
+	},
+});
+
 // MCP
 export const cfgMcpEnableProjectConfig = register({
 	id: "mcp.enableProjectConfig",

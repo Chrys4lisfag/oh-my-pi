@@ -542,11 +542,28 @@ export function buildSessionContext(
 		}
 	} else if (compaction) {
 		const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
-		const remoteReplacementHistory = remotePayload?.items;
+		const mergeArchive = getCompactMergeArchive(compaction.preserveData);
+		const nativePrefix = mergeArchive?.nativePrefix;
+		if (nativePrefix && !options?.transcript) {
+			const anchorIndex = path.findIndex(entry => entry.id === nativePrefix.entryId);
+			const mergeIndex = path.findIndex(entry => entry.id === compaction.id);
+			if (anchorIndex < 0 || anchorIndex >= mergeIndex) {
+				throw new Error("Compact merge native replay anchor is unavailable; restore the original session journal.");
+			}
+			const anchored = buildSessionContext(path.slice(0, anchorIndex + 1), nativePrefix.entryId, undefined, options);
+			const prefixMessages = anchored.messages.filter(
+				message => message.role !== "custom" || message.customType !== CONTEXT_NOTES_ENTRY_TYPE,
+			);
+			if (prefixMessages.length < nativePrefix.messageCount) {
+				throw new Error("Compact merge native replay prefix is incomplete; restore the original session journal.");
+			}
+			for (const message of prefixMessages.slice(0, nativePrefix.messageCount)) pushMessage(message);
+		}
+		const remoteReplacementHistory = nativePrefix ? undefined : remotePayload?.items;
 		// Anthropic server compaction persists a plain-text summary plus its
 		// native replay; the kept tail still comes from entries below.
 		const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
-		const providerPayload = remotePayload ?? anthropicPayload;
+		const providerPayload = nativePrefix ? undefined : (remotePayload ?? anthropicPayload);
 
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
@@ -558,7 +575,7 @@ export function buildSessionContext(
 		// commit timestamp). The summary itself keeps the commit timestamp, which
 		// still retires the tail's pre-compaction usage reports.
 		let historyRewriteAt: number | undefined;
-		if (anthropicPayload !== undefined) {
+		if (anthropicPayload !== undefined && !nativePrefix) {
 			const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
 			const snapshotIdx =
 				compaction.firstKeptEntryId === "" && compaction.providerReplayThroughEntryId

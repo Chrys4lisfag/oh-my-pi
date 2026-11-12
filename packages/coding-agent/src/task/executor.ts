@@ -5331,6 +5331,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
 			if (options.autoloadSkills?.length) {
 				for (const skill of options.autoloadSkills) {
+					if (!session.isSkillAvailable(skill)) continue;
 					const { message, details } = await buildSkillPromptMessage(skill, { args: "" }, "autoload", session);
 					await session.sendCustomMessage(
 						{

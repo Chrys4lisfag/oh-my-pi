@@ -29,6 +29,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { isSkillAdvertisementVisible } from "@oh-my-pi/pi-coding-agent/extensibility/skill-visibility";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -463,6 +464,39 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("restores the primary immediately when the active fallback is cleared", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallbackModel = getBundledModel("openai", "gpt-4o");
+		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+		const requestedModels: string[] = [];
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		session = new AgentSession({
+			agent: createFallbackAgent(primaryModel, requestedModels),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		await session.prompt("Use fallback");
+		await session.waitForIdle();
+		expect(session.model?.id).toBe(fallbackModel.id);
+		expect(await session.clearRetryFallback()).toBe(`${primaryModel.provider}/${primaryModel.id}`);
+		expect(session.model?.id).toBe(primaryModel.id);
+		expect(await session.clearRetryFallback()).toBeUndefined();
+
+		await session.prompt("Use primary");
+		await session.waitForIdle();
+		expect(requestedModels.at(-1)).toBe(`${primaryModel.provider}/${primaryModel.id}`);
+		expect(getLastAssistantMessage(session).content).toEqual([
+			{ type: "text", text: `ok:${primaryModel.provider}/${primaryModel.id}` },
+		]);
+	});
+
 	it("walks the fallback chain when the primary provider has no credential, then restores it once one returns", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o");
@@ -654,6 +688,74 @@ describe("AgentSession retry fallback", () => {
 		await session.setModel(fallbackModel);
 		expect(rebuilds).toBe(1);
 		expect(session.agent.state.systemPrompt).toEqual([`model:${fallbackModel.provider}/${fallbackModel.id}`]);
+	});
+
+	it("rebuilds hidden-model skill advertisements when a retry fallback changes visibility", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+		const skill = {
+			name: "restricted-helper",
+			description: "Restricted workflow",
+			filePath: "/skill.md",
+			baseDir: "/",
+			source: "test",
+		};
+		const visibility = { hideForModels: [fallbackModel.id], hideKeywords: ["restricted"] };
+		const mock = createMockModel();
+		const sentPrompts: string[][] = [];
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryModel, systemPrompt: [skill.name], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				sentPrompts.push([...(context.systemPrompt ?? [])]);
+				mock.push(
+					model.id === primaryModel.id
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { content: ["Recovered"] },
+				);
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			includeModelInPrompt: false,
+			"retry.baseDelayMs": 5,
+			"skills.hideForModels": visibility.hideForModels,
+			"skills.hideKeywords": visibility.hideKeywords,
+			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			skills: [skill],
+			toolRegistry: new Map(),
+			rebuildSystemPrompt: async () => ({
+				systemPrompt: [
+					isSkillAdvertisementVisible(skill, visibility, session?.model?.id) ? skill.name : "No advertised skills",
+				],
+			}),
+		});
+		expect(session.skills.map(entry => entry.name)).toEqual([skill.name]);
+		expect(session.skills).toBe(session.skills);
+		await session.prompt("Trigger fallback");
+		await session.waitForIdle();
+		expect(session.model?.id).toBe(fallbackModel.id);
+		expect(sentPrompts).toEqual([[skill.name], ["No advertised skills"]]);
+		expect(session.skills).toEqual([]);
+		expect(session.skills).toBe(session.skills);
+		expect(session.discoveredSkills.map(entry => entry.name)).toEqual([skill.name]);
+		expect(() => session!.renderUserSkillPrompt(skill, { args: "" }, "instructions")).toThrow(
+			"Skill unavailable for the active model",
+		);
+		await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(
+			"Skill unavailable for the active model",
+		);
+		await session.setModel(primaryModel);
+		expect(session.systemPrompt).toEqual([skill.name]);
+		expect(session.skills.map(entry => entry.name)).toEqual([skill.name]);
 	});
 
 	// The hop kept the primary's prompt, but a rebuild while on the fallback (memory recall, a tool

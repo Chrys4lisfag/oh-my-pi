@@ -80,6 +80,35 @@ export const cfgSkillsManualSkills = register({
 	default: EMPTY_STRING_ARRAY,
 });
 
+export const cfgSkillsHideForModels = register({
+	id: "skills.hideForModels",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "tasks",
+		group: "Commands & Skills",
+		label: "Hide Skills for Models",
+		description: "Model id or provider/id substrings that activate skill keyword hiding (case-insensitive)",
+	},
+});
+
+export const cfgSkillsHideKeywords = register({
+	id: "skills.hideKeywords",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "tasks",
+		group: "Commands & Skills",
+		label: "Hidden Skill Keywords",
+		description: "Literal name or description substrings unavailable to matching models (case-insensitive)",
+	},
+});
+
+export const cfgSkillVisibility = combine({
+	hideForModels: cfgSkillsHideForModels,
+	hideKeywords: cfgSkillsHideKeywords,
+});
+
 export const cfgSkillsIncludeSkills = register({
 	id: "skills.includeSkills",
 	type: "array",
@@ -101,6 +130,8 @@ export const cfgSkills = combine({
 	ignoredSkills: cfgSkillsIgnoredSkills,
 	manualSkills: cfgSkillsManualSkills,
 	includeSkills: cfgSkillsIncludeSkills,
+	hideForModels: cfgSkillsHideForModels,
+	hideKeywords: cfgSkillsHideKeywords,
 });
 
 /** Skill discovery options ({@link cfgSkills}); omitted fields fall back to the setting defaults. */

@@ -1481,6 +1481,7 @@ export function prepareCompaction(
 	// A trailing boundary this preparation re-expands covers nothing yet.
 	if (
 		lastEntry?.type === "compaction" &&
+		!isRecord(lastEntry.preserveData?.compactMergeArchive) &&
 		!lastEntry.providerReplayThroughEntryId &&
 		(!activeModel || remotePreserveReusable(lastEntry.preserveData, activeModel, settings))
 	) {
@@ -1506,6 +1507,10 @@ export function prepareCompaction(
 	let boundaryStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;
 	if (
 		previousCompaction &&
+		!(
+			isRecord(previousCompaction.preserveData?.compactMergeArchive) &&
+			isRecord(previousCompaction.preserveData.compactMergeArchive.nativePrefix)
+		) &&
 		(getCompactionV2PreserveData(previousCompaction.preserveData) ||
 			getPreservedOpenAiRemoteCompactionData(previousCompaction.preserveData))
 	) {
@@ -1597,7 +1602,11 @@ export function prepareCompaction(
 		: [];
 	const recentMessages = compactionMessages.slice(cutPoint.firstKeptEntryIndex);
 	// Nothing to summarize means compaction would be a no-op.
-	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
+	if (
+		messagesToSummarize.length === 0 &&
+		turnPrefixMessages.length === 0 &&
+		!isRecord(previousCompaction?.preserveData?.compactMergeArchive)
+	) {
 		return undefined;
 	}
 

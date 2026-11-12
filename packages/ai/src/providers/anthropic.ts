@@ -131,6 +131,9 @@ import {
 	type OutputConfig,
 	parseAnthropicInputTransformations,
 	type RawMessageStreamEvent,
+	type ResponseMessage,
+	type ResponseContentBlock,
+	type StopDetails,
 	THINKING_BINDING_CONTROLS_BETA,
 	type TextBlockParam,
 	type ThinkingConfigParam,
@@ -1153,6 +1156,111 @@ async function getAnthropicStreamResponse(
 	throw new AIError.AnthropicStreamEnvelopeError("Anthropic SDK request did not expose a stream response");
 }
 
+async function readAnthropicJsonResponse(response: Response, signal?: AbortSignal): Promise<unknown> {
+	signal?.throwIfAborted();
+	const reader = response.body?.getReader();
+	if (!reader) throw new AIError.ProviderResponseError("Anthropic non-streaming response has no body");
+	const onAbort = () => {
+		void reader.cancel().catch(() => {});
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		const decoder = new TextDecoder();
+		let body = "";
+		while (true) {
+			const { done, value } = await reader.read();
+			signal?.throwIfAborted();
+			if (done) break;
+			body += decoder.decode(value, { stream: true });
+		}
+		body += decoder.decode();
+		return JSON.parse(body);
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+		reader.releaseLock();
+	}
+}
+
+async function getAnthropicCompleteResponse(
+	request: unknown,
+	signal?: AbortSignal,
+): Promise<{
+	events: AsyncIterable<AnthropicStreamEvent>;
+	response: Response;
+	requestId: string | null;
+	recordsRawSseEvents: boolean;
+}> {
+	let response: Response;
+	let message: unknown;
+	let requestId: string | null;
+	if (hasAnthropicRawResponseRequest(request)) {
+		response = await request.asResponse();
+		requestId = response.headers.get("request-id");
+		message = await readAnthropicJsonResponse(response, signal);
+	} else if (hasAnthropicStreamWithResponseRequest(request)) {
+		const result = await request.withResponse();
+		response = result.response;
+		requestId = result.request_id;
+		message = result.data;
+	} else {
+		throw new AIError.ConfigurationError("Anthropic client does not expose a non-streaming response");
+	}
+	signal?.throwIfAborted();
+	if (isRecord(message) && message.type === "error") {
+		throw new AIError.ProviderResponseError(`Anthropic non-streaming error: ${JSON.stringify(message.error)}`);
+	}
+	if (
+		!isRecord(message) ||
+		message.type !== "message" ||
+		typeof message.id !== "string" ||
+		!Array.isArray(message.content) ||
+		!isRecord(message.usage) ||
+		typeof message.stop_reason !== "string"
+	) {
+		throw new AIError.ProviderResponseError("Invalid Anthropic non-streaming message envelope");
+	}
+	const content = message.content;
+	for (const block of content) {
+		if (
+			!isRecord(block) ||
+			typeof block.type !== "string" ||
+			(block.type === "text" && typeof block.text !== "string") ||
+			(block.type === "thinking" &&
+				(typeof block.thinking !== "string" ||
+					(block.signature !== undefined && typeof block.signature !== "string"))) ||
+			(block.type === "redacted_thinking" && typeof block.data !== "string") ||
+			(block.type === "tool_use" &&
+				(typeof block.id !== "string" || typeof block.name !== "string" || !isRecord(block.input)))
+		) {
+			throw new AIError.ProviderResponseError("Invalid Anthropic non-streaming content block");
+		}
+	}
+	const complete = message as unknown as ResponseMessage & { stop_details?: StopDetails };
+	async function* events(): AsyncGenerator<AnthropicStreamEvent> {
+		yield { type: "message_start", message: { ...complete, content: [], stop_reason: null } };
+		for (let index = 0; index < content.length; index++) {
+			signal?.throwIfAborted();
+			const block = content[index] as ResponseContentBlock;
+			yield { type: "content_block_start", index, content_block: block };
+			if (block.type === "text")
+				yield { type: "content_block_delta", index, delta: { type: "text_delta", text: block.text } };
+			yield { type: "content_block_stop", index };
+		}
+		yield {
+			type: "message_delta",
+			delta: {
+				stop_reason: complete.stop_reason,
+				stop_sequence: complete.stop_sequence,
+				stop_details: complete.stop_details,
+			},
+			usage: complete.usage,
+		};
+		yield { type: "message_stop" };
+	}
+	// These are internal normalization events, never SSE received from the endpoint.
+	return { events: events(), response, requestId, recordsRawSseEvents: true };
+}
+
 async function* observeDecodedAnthropicEvents(
 	events: AsyncIterable<AnthropicStreamEvent>,
 	observer: (event: RawSseEvent) => void,
@@ -1929,6 +2037,17 @@ const streamAnthropicOnce = (
 			// an error event instead of an unhandled rejection that leaves the stream
 			// (and any consumer awaiting `result()`) hanging forever.
 			if (transport) options = transport.prepareOptions(options ?? {});
+			const nonStreaming = model.compat.nonStreaming === true;
+			if (
+				nonStreaming &&
+				(transport ||
+					model.compat.bedrockMessagesApi ||
+					isVertexRawPredictUrl(
+						options?.client ? (injectedClientBaseUrl(options.client) ?? model.baseUrl) : model.baseUrl,
+					))
+			) {
+				throw new AIError.ConfigurationError("Anthropic non-streaming transport is not supported by this endpoint");
+			}
 			const apiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? "";
 			const copilotApiKey = model.provider === "github-copilot" ? parseGitHubCopilotApiKey(apiKey) : undefined;
 			const copilotBaseUrl =
@@ -2225,7 +2344,7 @@ const streamAnthropicOnce = (
 					model,
 					apiKey,
 					extraBetas,
-					stream: true,
+					stream: !nonStreaming,
 					interleavedThinking: options?.interleavedThinking ?? true,
 					headers: options?.headers,
 					dynamicHeaders: copilotDynamicHeaders?.headers,
@@ -2322,6 +2441,7 @@ const streamAnthropicOnce = (
 				if (dropFastMode) {
 					dropAnthropicFastMode(nextParams);
 				}
+				if (nonStreaming) (nextParams as MessageCreateParams).stream = false;
 				const replacementPayload = transport ? undefined : await options?.onPayload?.(nextParams, model);
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
@@ -2349,6 +2469,7 @@ const streamAnthropicOnce = (
 					];
 				}
 				nextParams = toWellFormedDeep(nextParams) as typeof nextParams;
+				if (nonStreaming) (nextParams as MessageCreateParams).stream = false;
 				assertConfiguredNoLog(nextParams, model.compat.extraBody);
 				if (transport) {
 					const preparedRequest = await transport.prepareRequest(nextParams, requestExtraBetas);
@@ -2674,8 +2795,10 @@ const streamAnthropicOnce = (
 				// `params` stays the full body every retry rung and the refusal credit
 				// read; only the wire sees the thread shape, with its beta.
 				const threadRequest = threadTurn?.plan(params, sentBetaHeader);
-				const wireParams = threadRequest?.body ?? params;
-				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
+				const wireParams = nonStreaming
+					? { ...(threadRequest?.body ?? params), stream: false as const }
+					: { ...(threadRequest?.body ?? params), stream: true as const };
+				if ((threadTurn || nonStreaming) && rawRequestDump) rawRequestDump.body = wireParams;
 				const requestHeaders = threadRequest
 					? {
 							...perRequestHeaders,
@@ -2694,8 +2817,8 @@ const streamAnthropicOnce = (
 				};
 				const anthropicRequest: unknown =
 					isOAuthToken && client.beta
-						? client.beta.messages.create({ ...wireParams, stream: true }, requestOptions)
-						: client.messages.create({ ...wireParams, stream: true }, requestOptions);
+						? client.beta.messages.create(wireParams, requestOptions)
+						: client.messages.create(wireParams, requestOptions);
 				let streamedReplayUnsafeContent = false;
 
 				try {
@@ -2716,7 +2839,9 @@ const streamAnthropicOnce = (
 							response,
 							requestId,
 							recordsRawSseEvents,
-						} = await getAnthropicStreamResponse(anthropicRequest, requestSignal, rawSseObserver));
+						} = await (nonStreaming
+							? getAnthropicCompleteResponse(anthropicRequest, requestSignal)
+							: getAnthropicStreamResponse(anthropicRequest, requestSignal, rawSseObserver)));
 					} catch (error) {
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;

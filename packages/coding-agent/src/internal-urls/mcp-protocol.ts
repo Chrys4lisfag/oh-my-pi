@@ -1,6 +1,7 @@
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import type { MCPResourceReadResult } from "../mcp/types";
+import { isMcpServerAllowed } from "../mcp/model-policy";
 import mcpDoc from "../prompts/internal-urls/mcp.md" with { type: "text" };
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
@@ -13,6 +14,7 @@ export interface McpResourceReadOptions {
 	 */
 	waitMs?: number;
 	signal?: AbortSignal;
+	isServerAllowed?: (name: string) => boolean;
 }
 
 function getUriTemplateMatchScore(
@@ -102,9 +104,10 @@ function resolveTargetServer(mcpManager: MCPManagerApi, uri: string, exact: bool
 	return bestTemplateMatch?.serverName;
 }
 
-function formatAvailableResources(mcpManager: MCPManagerApi): string {
+function formatAvailableResources(mcpManager: MCPManagerApi, allowed?: (name: string) => boolean): string {
 	const available = mcpManager
 		.getConnectedServers()
+		.filter(name => !allowed || allowed(name))
 		.flatMap(name => {
 			const serverResources = mcpManager.getServerResources(name);
 			if (!serverResources) return [];
@@ -138,6 +141,17 @@ export async function readMcpResource(
 ): Promise<InternalResource | undefined> {
 	const { exact = false, waitMs, signal } = options ?? {};
 	const uri = extractResourceUri(url);
+	const originalManager = mcpManager;
+	const allowed = options?.isServerAllowed;
+	if (allowed) {
+		mcpManager = new Proxy(originalManager, {
+			get(target, property) {
+				if (property === "getConnectedServers") return () => target.getConnectedServers().filter(allowed);
+				const value = Reflect.get(target, property);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+	}
 	let targetServer = resolveTargetServer(mcpManager, uri, exact);
 	if (!targetServer) {
 		// A server may already be connected but have an unloaded catalog, while another is still
@@ -151,7 +165,12 @@ export async function readMcpResource(
 		);
 		targetServer = resolveTargetServer(mcpManager, uri, exact);
 	}
-	if (!targetServer) return undefined;
+	if (!targetServer) {
+		const deniedTarget = allowed && resolveTargetServer(originalManager, uri, exact);
+		if (deniedTarget && !allowed!(deniedTarget))
+			throw new Error(`MCP server "${deniedTarget}" is unavailable for the current model.`);
+		return undefined;
+	}
 
 	let result: MCPResourceReadResult | undefined;
 	try {
@@ -161,6 +180,8 @@ export async function readMcpResource(
 		const message = error instanceof Error ? error.message : String(error);
 		throw new Error(`MCP resource read error: ${message}`);
 	}
+	if (allowed && !allowed(targetServer))
+		throw new Error(`MCP server "${targetServer}" is unavailable for the current model.`);
 
 	if (!result) {
 		throw new Error(`Server "${targetServer}" returned no content for "${uri}".`);
@@ -214,14 +235,24 @@ export class McpProtocolHandler implements ProtocolHandler {
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-		const mcpManager = await MCPManager.load();
+		const mcpManager = context?.session?.mcpManager ?? (await MCPManager.load());
 		if (!mcpManager) {
 			throw new Error("No MCP manager available. MCP servers may not be configured.");
 		}
-		const resource = await readMcpResource(mcpManager, url, { signal: context?.signal });
+		const resource = await readMcpResource(mcpManager, url, {
+			signal: context?.signal,
+			isServerAllowed: context?.settings
+				? name => isMcpServerAllowed(context.settings!, context.session?.getActiveModelString?.(), name)
+				: undefined,
+		});
 		if (resource) return resource;
 		throw new McpResourceNotFoundError(
-			`No MCP server has resource "${extractResourceUri(url)}".\n\nAvailable resources:\n${formatAvailableResources(mcpManager)}`,
+			`No MCP server has resource "${extractResourceUri(url)}".\n\nAvailable resources:\n${formatAvailableResources(
+				mcpManager,
+				context?.settings
+					? name => isMcpServerAllowed(context.settings!, context.session?.getActiveModelString?.(), name)
+					: undefined,
+			)}`,
 		);
 	}
 }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in `nonStreaming` compatibility setting for Anthropic-compatible gateways.
+
 ## [18.18.3] - 2026-11-09
 
 ### Changed

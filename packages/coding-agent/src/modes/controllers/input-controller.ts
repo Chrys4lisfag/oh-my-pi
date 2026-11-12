@@ -3018,6 +3018,7 @@ export class InputController {
 					sessionId: manager.getSessionId(),
 					sessionFile: manager.getSessionFile(),
 					seanceSourceArtifactsDir: manager.getSeanceSourceArtifactsDir() ?? undefined,
+					skillCompletions: this.ctx.viewSession.skills,
 				};
 			},
 			keybindings: this.ctx.keybindings,

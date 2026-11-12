@@ -72,6 +72,36 @@ Current runtime behavior:
 - the claude/codex/agents/opencode/claude-plugins providers can load skills without description
 - `agent-plugins` validates required `name` and `description` against the Agent Skills specification
 
+## Model-specific skill availability
+
+`skills.hideForModels` and `skills.hideKeywords` are configurable string lists.
+When the active model matches a model substring, skills whose name or original
+description contains any keyword are unavailable to that session's current model.
+Matching is case-insensitive and literal, not a regular expression or glob; blank
+entries are ignored. Both lists default to empty (disabled).
+
+```yaml
+skills:
+  hideForModels:
+    - claude
+  hideKeywords:
+    - credential theft
+    - key-exfil
+    - syswhisper
+```
+
+The filter affects system-prompt inventories, live skill notices, command listings,
+manual `/skill:name` resolution, `skill://` reads and completions, and unknown-skill
+available-name lists. Explicit reads of matching skills are denied, including their
+relative files; they cannot fall through to an MCP resource with the same URI.
+Discovery and files remain unchanged, so other sessions and fallback models apply
+their own policy. `hide: true` and `skills.manualSkills` alone still only hide
+advertisements and do not deny explicit access.
+
+This does not redact already-delivered conversation history, custom prompts, or
+previously read skill contents. Start a fresh session when old advertisements remain
+in history. It is context selection, not a guarantee of provider acceptance.
+
 ## Discovery pipeline
 
 `loadSkills()` in `packages/coding-agent/src/extensibility/skills.ts` does three passes:

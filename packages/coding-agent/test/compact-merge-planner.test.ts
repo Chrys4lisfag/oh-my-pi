@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { prepareCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { countCompactMergeMessages, planCompactMerge } from "../src/session/compact-merge";
 import { detectMessageCountLimit, resolveCompactMergeTarget } from "../src/session/compact-merge-types";
-import { getCompactMergeArchive } from "../src/session/compact-merge-archive";
+import { getCompactMergeArchive, stripCompactMergeArchive } from "../src/session/compact-merge-archive";
 import { buildSessionContext } from "../src/session/session-context";
+import { convertToLlm } from "../src/session/messages";
 import { SessionManager } from "../src/session/session-manager";
 
 const usage = {
@@ -238,11 +240,109 @@ describe("compact merge pure planning", () => {
 		expect(() => plan(manager)).toThrow("Restore its source text");
 	});
 
-	it("refuses replacing opaque native compaction history", () => {
+	it("allows remote-method text summaries without treating them as opaque payloads", () => {
 		const { manager } = seed();
-		manager.appendCompaction("Remote", undefined, manager.getBranch()[0].id, 1, { method: "remote" });
-		expect(() => plan(manager)).toThrow("provider-native compacted history");
+		manager.appendCompaction("Remote text summary", undefined, manager.getBranch()[0].id, 1, { method: "remote" });
+		expect(plan(manager).summary).toContain("Remote text summary");
 	});
+
+	it.each(["openai", "openai-codex", "anthropic"])(
+		"preserves %s native prefix through merge, merge, and replacement",
+		provider => {
+			const manager = SessionManager.inMemory();
+			const snapshot = appendToolTurn(manager, "covered-by-native");
+			const coveredThrough = manager.getLeafId()!;
+			const preserveData =
+				provider === "anthropic"
+					? {
+							anthropicCompaction: {
+								provider,
+								content: "Native summary",
+								signature: "opaque-signature",
+								exactTail: true,
+							},
+						}
+					: {
+							openaiRemoteCompaction: {
+								provider,
+								replacementHistory: [
+									{ type: "compaction", encrypted_content: "opaque-native-state" },
+									{
+										type: "message",
+										role: "user",
+										content: [{ type: "input_text", text: "Native covered request" }],
+									},
+								],
+							},
+						};
+			manager.appendCompaction("Native placeholder", undefined, provider === "anthropic" ? "" : snapshot, 1, {
+				method: "remote",
+				preserveData,
+				providerReplayThroughEntryId: coveredThrough,
+			});
+			const nativeMessages = manager.buildSessionContext().messages;
+			appendToolTurn(manager, "post-native-old");
+			manager.appendMessage({ role: "user", content: tailText, timestamp: 4 });
+			const commit = () => {
+				const planned = plan(manager, 40);
+				expect(planned.result.changed).toBe(true);
+				manager.appendCompaction(
+					planned.summary!,
+					undefined,
+					planned.firstKeptEntryId!,
+					planned.result.tokensBefore,
+					{
+						preserveData: planned.preserveData,
+					},
+				);
+				const rebuilt = manager.buildSessionContext().messages;
+				expect(rebuilt.slice(0, nativeMessages.length)).toEqual(nativeMessages);
+				expect(planned.result.afterMessages).toBe(countCompactMergeMessages(rebuilt));
+				const summaries = rebuilt.filter(message => message.role === "compactionSummary");
+				expect(summaries).toHaveLength(2);
+				expect(summaries[1]).toMatchObject({ providerPayload: undefined });
+				const wire = convertToLlm(rebuilt);
+				expect(
+					wire.filter(message => message.role !== "toolResult" && message.providerPayload !== undefined),
+				).toHaveLength(1);
+				expect(JSON.stringify(wire)).not.toContain("User request covered-by-native");
+				return planned;
+			};
+			commit();
+			appendToolTurn(manager, "second-merge-old");
+			const latest = manager.appendMessage({ role: "user", content: tailText, timestamp: 5 });
+			const merged = commit();
+			const archive = getCompactMergeArchive(merged.preserveData)!;
+			const archiveText = archive.blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+			expect(archiveText.match(/User request post-native-old/g)).toHaveLength(1);
+			expect(archiveText).not.toContain("opaque-native-state");
+			expect(archiveText).not.toContain("opaque-signature");
+			const preparation = prepareCompaction(
+				manager.getBranch(),
+				{
+					enabled: true,
+					reserveTokens: 100,
+					keepRecentTokens: 1,
+					remoteEnabled: false,
+				},
+				undefined,
+				tokenizer,
+			);
+			expect(preparation?.recentMessages.at(-1)).toMatchObject({ role: "user", content: tailText });
+			expect(stripCompactMergeArchive(merged.preserveData)).toBeUndefined();
+			manager.appendCompaction("Replacement standard summary", undefined, latest, 1, {
+				preserveData: stripCompactMergeArchive(merged.preserveData),
+			});
+			const replaced = manager.buildSessionContext().messages;
+			expect(replaced).toHaveLength(2);
+			expect(replaced[0]).toMatchObject({
+				role: "compactionSummary",
+				summary: "Replacement standard summary",
+				providerPayload: undefined,
+			});
+			expect(JSON.stringify(convertToLlm(replaced))).not.toContain("opaque-native-state");
+		},
+	);
 
 	it("escapes archive boundary injection without dropping narrative", () => {
 		const { manager } = seed();

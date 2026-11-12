@@ -654,6 +654,7 @@ export interface SkillRediscoveryHost {
  */
 export interface SkillRediscoverySource {
 	skillRediscoveryHost?(): SkillRediscoveryHost;
+	isSkillAvailable?(skill: Pick<Skill, "name" | "description">): boolean;
 }
 
 /**
@@ -879,6 +880,15 @@ export async function loadSkillPrompt(
 	source?: SkillRediscoverySource,
 ): Promise<LoadedSkillPrompt> {
 	const host = source?.skillRediscoveryHost?.();
+	const assertAvailable = (entry: Pick<Skill, "name" | "filePath">) => {
+		const metadata = host?.skills.find(
+			candidate => candidate.name === entry.name && candidate.filePath === entry.filePath,
+		);
+		if (source?.isSkillAvailable?.(metadata ?? { name: entry.name, description: "" }) === false) {
+			throw new Error("Skill unavailable for the active model");
+		}
+	};
+	assertAvailable(skill);
 	if (host && (await isSkillSuperseded(skill, host))) {
 		// The registries install the skill's plugin elsewhere: read what they expose for it now. A
 		// new version that dropped the skill, or renamed it and moved its file, leaves nothing to read,
@@ -886,6 +896,7 @@ export async function loadSkillPrompt(
 		const current = await findRediscoveredSkill(skill, host);
 		if (!current) throw new Error(`Unknown skill: ${skill.name}`);
 		skill = current;
+		assertAvailable(skill);
 	}
 	try {
 		return { skill, body: await loadSkillPromptBody(skill) };
@@ -893,6 +904,7 @@ export async function loadSkillPrompt(
 		if (!host || !isEnoent(error)) throw error;
 		const fresh = await findRediscoveredSkill(skill, host);
 		if (!fresh || fresh.filePath === skill.filePath) throw error;
+		assertAvailable(fresh);
 		return { skill: fresh, body: await loadSkillPromptBody(fresh) };
 	}
 }

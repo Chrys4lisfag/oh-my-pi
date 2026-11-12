@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed immediate compaction after history packing skipping the packed archive or its retained recent turns.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

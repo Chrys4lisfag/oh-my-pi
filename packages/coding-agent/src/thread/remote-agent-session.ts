@@ -800,6 +800,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("retry");
 	}
 
+	clearRetryFallback(): Promise<string | undefined> {
+		return this.#command("clearRetryFallback");
+	}
+
 	abortRetry(): void {
 		this.#notify("abortRetry");
 	}

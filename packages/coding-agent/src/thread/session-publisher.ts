@@ -605,6 +605,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.abortRetry();
 		publisher.schedule();
 	},
+	clearRetryFallback: async publisher => settle(publisher, publisher.session.clearRetryFallback()),
 	abortCompaction: (publisher, reason) => {
 		publisher.session.abortCompaction(reason);
 		publisher.schedule();

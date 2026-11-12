@@ -44,6 +44,24 @@ providers:
 
 `providers` is the only root key the registry consumes. Unknown root keys are not rejected by the current schema, but do not configure model behavior.
 
+## Non-streaming Anthropic gateways
+
+For an Anthropic-compatible gateway whose SSE transport is incompatible, set
+`compat.nonStreaming: true` on the affected model override alongside
+`api: anthropic-messages`. OMP requests a complete JSON message and preserves
+normal tool calls and tool-result continuation. Text and thinking appear only
+after the response completes; other models continue streaming by default.
+
+```yaml
+providers:
+   my-provider:
+      modelOverrides:
+         my-model:
+            api: anthropic-messages
+            compat:
+               nonStreaming: true
+```
+
 ## Provider-level fields
 
 ```yaml

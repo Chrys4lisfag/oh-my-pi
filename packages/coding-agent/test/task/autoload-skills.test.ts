@@ -40,6 +40,8 @@ function createMockSession(
 		state,
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
+		modelRegistry: {},
+		isSkillAvailable: () => true,
 		extensionRunner: undefined,
 		sessionManager: {
 			appendSessionInit: () => {},
@@ -175,6 +177,41 @@ describe("autoloadSkills in executor", () => {
 			},
 			{ triggerTurn: false },
 		);
+	});
+
+	it("skips denied child-model autoload skills without preventing the task prompt", async () => {
+		let prompted = false;
+		const session = createMockSession(({ emit }) => {
+			prompted = true;
+			emit({
+				type: "tool_execution_end",
+				toolCallId: "yield-allowed",
+				toolName: "yield",
+				result: {
+					content: [{ type: "text", text: "Result submitted." }],
+					details: { status: "success", data: { ok: true } },
+				},
+				isError: false,
+			});
+		});
+		session.isSkillAvailable = skill => skill.name !== "denied";
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const build = vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
+			message: `Instructions for ${skill.name}`,
+			details: { name: skill.name, path: skill.filePath, lineCount: 1 },
+		}));
+		const skills: Skill[] = ["denied", "allowed"].map(name => ({
+			name,
+			description: name,
+			filePath: `/skills/${name}/SKILL.md`,
+			baseDir: `/skills/${name}`,
+			source: "user",
+		}));
+		await runSubprocess({ ...baseOptions, skills, autoloadSkills: skills });
+		expect(prompted).toBe(true);
+		expect(build).toHaveBeenCalledTimes(1);
+		expect(build.mock.calls[0]?.[0].name).toBe("allowed");
+		expect(session.sendCustomMessage).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not call sendCustomMessage when autoloadSkills is empty", async () => {
@@ -318,13 +355,14 @@ describe("autoloadSkills through task spawn", () => {
 			});
 			vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(child));
 
-			await runStructuredSubagent({
+			const diagnosticResult = await runStructuredSubagent({
 				session: parent,
 				invocationKind: "task",
 				assignment: "do work",
 				agent: "late-agent",
 			});
 
+			expect(diagnosticResult.result.exitCode, diagnosticResult.result.error).toBe(0);
 			expect(refreshSkills).toHaveBeenCalledTimes(1);
 			expect(child.sendCustomMessage).toHaveBeenCalledWith(
 				expect.objectContaining({

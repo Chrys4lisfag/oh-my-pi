@@ -266,6 +266,14 @@ Explicit count errors are switch-only fallback failures, not token-overflow
 vetoes; try the next usable route before suggesting `/compact-merge` on chain
 exhaustion. Preserve genuine usage-backed overflow and replay-safety checks;
 do not automatically invoke LLM compaction for a count-only failure.
+Preserve nativePrefix replay anchoring across packing: keep opaque native state
+separate from packed turns and protect leading Anthropic assistant/tool groups.
+Replacement compaction consumes both regions, retires inherited native keys,
+and preserves fresh hook payloads. Core prepareCompaction must retain the packed
+tail and allow immediate replacement. Do not restore the blanket remote refusal.
+Survival check: search nativePrefix in compact-merge.ts, compact-merge-archive.ts,
+session-context.ts, session-maintenance.ts and packages/agent/src/compaction/compaction.ts.
+
 Keep lifecycle TUI/ACP/RPC registration and the print-mode local-command allowlist.
 
 ```sh

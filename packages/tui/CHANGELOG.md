@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Prevented a second history replay when an external-editor update is followed by a delayed terminal resize.
 - Fixed open model pickers retaining providers after session restrictions change.
 - Distinguish retained source images from Snapcompact frames in expanded compaction details.
 - Fixed external-editor return replaying the entire transcript after host layout changes, including when typing precedes delayed resize restoration.

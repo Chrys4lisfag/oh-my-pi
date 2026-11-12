@@ -4,6 +4,10 @@
 
 ### Added
 
+- Added configurable model-specific keyword filters that exclude matching skills from prompts, listings, direct skill access, and child autoloads without deleting skill files.
+- Added configured model-scoped MCP server exclusions across tool dispatch, Eval, mounted devices, instructions, and resource reads without disconnecting shared servers.
+- Added `/fallback clear` to restore the current session's primary model from an active retry fallback.
+
 - Added `/provider forbid` with an Apply/Cancel checkbox picker and exact-ID text commands for persisted session-local provider blocks, inherited by child agents and excluded from model choices without changing global settings.
 - Added Ctrl+G external editing for selected tree/rewind messages, saving readable edits to live context and session history without branching.
 - Added confirmed Ctrl+Delete removal of selected tree/rewind messages from memory and saved history, preserving later branches and tool-call consistency.
@@ -20,6 +24,10 @@
 
 ### Fixed
 
+- Fixed editing or deleting recent tree/rewind messages replaying the entire conversation when the affected turn is still on screen; older changes still rewrite native history exactly.
+- Reduced large-session message deletion stalls without weakening concurrent-change checks or atomic persistence.
+- Fixed excluded MCP tools leaking through queued device notices after starting a new session or changing models.
+- Fixed `/compact-merge` after native OpenAI, Codex, and Anthropic compaction: native replay stays intact while later older turns are packed, including repeated merges and subsequent standard compaction.
 - Fixed multiple compactions accumulating duplicate pending compact reminders.
 - Fixed fresh summaries retaining stale `/compact-merge` archives that kept old history in the prompt after compaction.
 - Restored relay control of existing Chrome tabs while keeping visible, global, persistent defaults for OMP-managed browsers.

@@ -91,6 +91,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsSteering?": "boolean",
 		"stripImageInput?": "boolean",
 		// anthropic-messages compat flags (same `compat` slot, per-api interpretation)
+		"nonStreaming?": "boolean",
 		"supportsContextManagement?": "boolean",
 		"supportsEagerToolInputStreaming?": "boolean",
 		"allowAnthropicHeaderOverrides?": "boolean",

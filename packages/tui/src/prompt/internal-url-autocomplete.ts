@@ -77,6 +77,8 @@ export interface InternalUrlCallerContext {
 	sessionFile?: string;
 	sessionId?: string;
 	seanceSourceArtifactsDir?: string;
+	/** Focused session's model-filtered skill completion snapshot. */
+	skillCompletions?: readonly { name: string; description: string }[];
 }
 
 /**

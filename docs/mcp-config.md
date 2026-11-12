@@ -58,6 +58,20 @@ Project-scoped MCP config (`.omp/mcp.json`) is keyed to the working directory, n
 
 MCP follows the same profile rules as the rest of OMP-native config; see [Configuration Discovery → Profiles](./config-usage.md#profiles).
 
+## Model-scoped server exclusions
+
+Session settings in `config.yml` can exclude exact configured MCP server names for selected models:
+
+```yaml
+mcp:
+  disableForModels: [restricted-model]
+  disabledForMatchingModels: [debugger-server, game-server]
+```
+
+Model selectors are case-insensitive literal substrings of the active `provider/id`; blank selectors are ignored. Server names are exact and case-sensitive. Both lists default to empty.
+
+Excluded servers are removed from the session's callable tool registry, Eval bridge, `xd://` routes, server instructions, and MCP resource reads (including `skill://` MCP fallback). Switching models, retry fallback, and live settings changes reapply the policy; switching back restores previously enabled tools. Child sessions apply their own active model to inherited settings. Shared connections remain connected for other sessions and models; this is a session capability policy, not a process sandbox or a change to server configuration.
+
 ## Add a schema reference
 
 Add this line at the top of the file for editor autocomplete and validation:

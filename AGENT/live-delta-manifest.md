@@ -62,6 +62,14 @@ code and behavioral verification take precedence over their patch shapes.
   then retire its `compactMergeArchive` output metadata so a fresh summary or
   native replay wins. Keep archives on genuine `/compact-merge` entries and
   retain historical records for recovery; never strip them globally at load.
+Preserve nativePrefix replay anchoring across packing: keep opaque native state
+separate from packed turns and protect leading Anthropic assistant/tool groups.
+Replacement compaction consumes both regions, retires inherited native keys,
+and preserves fresh hook payloads. Core prepareCompaction must retain the packed
+tail and allow immediate replacement. Do not restore the blanket remote refusal.
+Survival check: search nativePrefix in compact-merge.ts, compact-merge-archive.ts,
+session-context.ts, session-maintenance.ts and packages/agent/src/compaction/compaction.ts.
+
 - Verify planner, recovery and slash-command compact-merge suites plus a real
   local wire-count/reopen smoke, never a live inference request.
 

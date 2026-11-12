@@ -43,6 +43,7 @@ describe("selected message external editing", () => {
 		setKeybindings(KeybindingsManager.inMemory());
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-selector-edit-"));
 		setAgentDir(root);
+		await Settings.init({ inMemory: true });
 		auth = createInMemoryAuthStorage();
 		const manager = SessionManager.create(root, root);
 		entryId = manager.appendMessage({ role: "user", content: "# Original\n\nMessage body", timestamp: 1 });
@@ -94,6 +95,7 @@ describe("selected message external editing", () => {
 	});
 
 	it("saves readable Markdown to live agent and reopened JSONL, retaining the selected id", async () => {
+		const replay = spyOn(context, "renderInitialMessages");
 		const editor = spyOn(externalEditor, "openInEditor").mockResolvedValue("# Edited\n\n**Formatted** body\n");
 		selector.handleInput("\x07");
 		await finished.promise;
@@ -112,6 +114,15 @@ describe("selected message external editing", () => {
 			await reopened.close();
 		}
 		expect(errors).toEqual([]);
+		const before = replay.mock.calls[0]?.[0]?.previousTranscript;
+		expect(
+			before?.messages.some(message => message.role === "user" && message.content === "# Original\n\nMessage body"),
+		).toBe(true);
+		expect(
+			before?.messages.some(
+				message => message.role === "user" && message.content === "# Edited\n\n**Formatted** body\n",
+			),
+		).toBe(false);
 	});
 
 	it("keeps memory and file byte-identical when the editor cancels", async () => {
@@ -174,6 +185,7 @@ describe("selected message external editing", () => {
 	});
 
 	it("deletes only after confirmation and retains later messages in memory and the file", async () => {
+		const replay = spyOn(context, "renderInitialMessages");
 		const later = session.sessionManager.appendMessage({ role: "user", content: "Later message", timestamp: 2 });
 		await session.sessionManager.flush();
 		session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
@@ -201,6 +213,13 @@ describe("selected message external editing", () => {
 			await reopened.close();
 		}
 		expect(errors).toEqual([]);
+		const before = replay.mock.calls[0]?.[0]?.previousTranscript;
+		expect(
+			before?.messages.some(message => message.role === "user" && message.content === "# Original\n\nMessage body"),
+		).toBe(true);
+		expect(before?.messages.some(message => message.role === "user" && message.content === "Later message")).toBe(
+			true,
+		);
 	});
 
 	it("does not delete anything when confirmation is cancelled", async () => {

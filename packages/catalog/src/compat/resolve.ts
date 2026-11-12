@@ -938,6 +938,7 @@ function resolveAnthropicPolicy(
 		maxImageDimension: undefined,
 		maxImagePayloadBytes: undefined,
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
+		nonStreaming: undefined,
 		stripThinkingHistory: undefined,
 		fastMode: undefined,
 		disabledThinking: undefined,

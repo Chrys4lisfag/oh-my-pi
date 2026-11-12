@@ -167,6 +167,7 @@ import { parseMCPToolName } from "@oh-my-pi/pi-tui/tools/mcp";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
+import { guardMcpTool, isMcpServerAllowed, isMcpToolAllowed } from "./mcp/model-policy";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -424,6 +425,8 @@ import {
 	cfgMcpNotificationDebounceMs,
 	cfgMcpNotifications,
 	cfgMcpStartupTimeoutMs,
+	cfgMcpDisableForModels,
+	cfgMcpDisabledForMatchingModels,
 } from "./mcp/settings";
 import { cfgPlanEnabled } from "./plan-mode/settings";
 import { cfgSecretsEnabled } from "./secrets/settings";
@@ -449,7 +452,7 @@ const cfgToolCallSwitches = combine({
 
 /** Settings skill and file slash-command discovery reads (foreign sources gated by the provider lists). */
 const cfgSkillsAndCommandsDiscovery = combine({
-	skills: cfgSkills,
+	skills: cfgSkills.map(({ hideForModels: _models, hideKeywords: _keywords, ...discovery }) => discovery),
 	commandsClaudeUser: cfgCommandsEnableClaudeUser,
 	commandsClaudeProject: cfgCommandsEnableClaudeProject,
 	commandsOpencodeUser: cfgCommandsEnableOpencodeUser,
@@ -1420,6 +1423,9 @@ export async function discoverMCPServers(cwd?: string): Promise<MCPToolsLoadResu
 export interface BuildSystemPromptOptions {
 	tools?: Tool[];
 	skills?: Skill[];
+	skillsSettings?: SkillsSettings;
+	model?: string;
+	includeModelInPrompt?: boolean;
 	contextFiles?: Array<{ path: string; content: string }>;
 	cwd?: string;
 	customPrompt?: string;
@@ -1454,6 +1460,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		customPrompt: options.customPrompt,
 		systemPromptTemplate: options.systemPromptTemplate,
 		skills: options.skills,
+		skillsSettings: options.skillsSettings,
+		model: options.model,
+		includeModelInPrompt: options.includeModelInPrompt,
 		contextFiles: options.contextFiles,
 		appendSystemPrompt: options.appendPrompt,
 		inlineToolDescriptors: options.inlineToolDescriptors,
@@ -1663,7 +1672,7 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
  * Build LoadedCustomCommand entries for all MCP prompts across connected servers.
  * These are re-created whenever prompts change (setOnPromptsChanged callback).
  */
-function buildMCPPromptCommands(manager: MCPManager): LoadedCustomCommand[] {
+function buildMCPPromptCommands(manager: MCPManager, allowed: (name: string) => boolean): LoadedCustomCommand[] {
 	const commands: LoadedCustomCommand[] = [];
 	for (const serverName of manager.getConnectedServers()) {
 		const prompts = manager.getServerPrompts(serverName);
@@ -1678,6 +1687,8 @@ function buildMCPPromptCommands(manager: MCPManager): LoadedCustomCommand[] {
 					name: commandName,
 					description: prompt.description ?? `MCP prompt from ${serverName}`,
 					async execute(args: string[]) {
+						if (!allowed(serverName))
+							throw new Error(`MCP server "${serverName}" is unavailable for the current model.`);
 						const promptArgs = mapPromptArguments(prompt.arguments, args);
 						const result = await manager.executePrompt(serverName, prompt.name, promptArgs);
 						if (!result) return "";
@@ -2704,8 +2715,9 @@ async function createAgentSessionScopedWithSettings(
 				return lateWorkspaceTree ?? resolvedWorkspaceTree;
 			},
 			get skills() {
-				return session?.skills ?? skills;
+				return session?.discoveredSkills ?? skills;
 			},
+			isSkillAvailable: skill => session.isSkillAvailable(skill),
 			refreshSkills: () => session.reloadSkills(),
 			skillRediscoveryHost: () => session.skillRediscoveryHost(),
 			rules: allRules,
@@ -3970,7 +3982,12 @@ async function createAgentSessionScopedWithSettings(
 		// call site, regardless of whether any user extensions are loaded. See the runner-construction
 		// comment above for the safety invariant this enforces.
 		for (const tool of toolRegistry.values()) {
-			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
+			toolRegistry.set(
+				tool.name,
+				guardMcpTool(new ExtensionToolWrapper(tool, extensionRunner), server =>
+					isMcpServerAllowed(settings, getActiveModelString(), server),
+				),
+			);
 		}
 		// Image and speech generation are optional custom tools gated by live settings.
 		// They install here, not through the custom-tools extension, so the settings
@@ -4209,15 +4226,22 @@ async function createAgentSessionScopedWithSettings(
 		// live connections have any. Built once: the advisor bridges answer from
 		// the same connections the primary does.
 		const cursorMcpResources: CursorMcpResourceAdapter | undefined = mcpManager && {
-			serverNames: () => mcpManager.getConnectedServers(),
+			serverNames: () =>
+				mcpManager.getConnectedServers().filter(name => isMcpServerAllowed(settings, getActiveModelString(), name)),
 			getServerResources: async name => {
 				// The manager registers a server's tools before its background
 				// resource load finishes, so a frame arriving in that window
 				// would read an empty cache and report "advertises nothing".
+				if (!isMcpServerAllowed(settings, getActiveModelString(), name))
+					throw new Error(`MCP server "${name}" is unavailable for the current model.`);
 				await mcpManager.ensureServerResources(name);
 				return mcpManager.getServerResources(name);
 			},
-			readServerResource: (name, uri) => mcpManager.readServerResource(name, uri),
+			readServerResource: (name, uri) => {
+				if (!isMcpServerAllowed(settings, getActiveModelString(), name))
+					throw new Error(`MCP server "${name}" is unavailable for the current model.`);
+				return mcpManager.readServerResource(name, uri);
+			},
 		};
 		const cursorExecHandlers = new CursorExecHandlers({
 			cwd,
@@ -4295,9 +4319,12 @@ async function createAgentSessionScopedWithSettings(
 		const readMcpServerInstructions = (): Map<string, string> | undefined => {
 			const own = mcpManager?.getServerInstructions();
 			const hosted = hostMcpServerInstructions?.();
-			if (!hosted || hosted.size === 0) return own;
-			if (!own || own.size === 0) return hosted;
-			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
+			const combined = new Map([...(own ?? []), ...(hosted ?? [])]);
+			return new Map(
+				[...combined]
+					.filter(([name]) => isMcpServerAllowed(settings, getActiveModelString(), name))
+					.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
+			);
 		};
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
@@ -4569,7 +4596,10 @@ async function createAgentSessionScopedWithSettings(
 			}
 		}
 		const requestedToolNames = explicitlyRequestedToolNames ?? toolNamesFromRegistry;
-		const normalizedRequested = requestedToolNames.filter(name => toolRegistry.has(name));
+		const normalizedRequested = requestedToolNames.filter(name => {
+			const tool = toolRegistry.get(name);
+			return tool && isMcpToolAllowed(settings, getActiveModelString(), tool);
+		});
 		const defaultInactiveToolNames = new Set(
 			toolNamesFromRegistry.filter(name => {
 				const tool = toolRegistry.get(name);
@@ -5907,7 +5937,9 @@ async function createAgentSessionScopedWithSettings(
 			});
 			// Wire prompt refresh → rebuild MCP prompt slash commands
 			ownedMcpManager.setOnPromptsChanged(serverName => {
-				const promptCommands = buildMCPPromptCommands(ownedManager);
+				const promptCommands = buildMCPPromptCommands(ownedManager, name =>
+					isMcpServerAllowed(settings, getActiveModelString(), name),
+				);
 				session.setMCPPromptCommands(promptCommands);
 				logger.debug("MCP prompt commands refreshed", { path: `mcp:${serverName}` });
 			});
@@ -5936,6 +5968,7 @@ async function createAgentSessionScopedWithSettings(
 						notificationDebounceTimers.delete(key);
 						// Re-check: user may have disabled notifications during the debounce window
 						if (!cfgMcpNotifications.get(settings)) return;
+						if (!isMcpServerAllowed(settings, getActiveModelString(), serverName)) return;
 						session.yieldQueue.enqueue<McpNotificationEntry>("mcp-notification", { serverName, uri });
 					}, debounceMs),
 				);
@@ -5943,6 +5976,9 @@ async function createAgentSessionScopedWithSettings(
 			// Live resource subscribe/unsubscribe as `mcp.notifications` flips.
 			cfgMcpNotifications.listen(session, enabled => ownedManager.setNotificationsEnabled(enabled));
 		}
+
+		cfgMcpDisableForModels.listen(session, () => session.refreshBaseSystemPrompt());
+		cfgMcpDisabledForMatchingModels.listen(session, () => session.refreshBaseSystemPrompt());
 
 		if (mcpManager) {
 			// Bridge server-initiated notifications to this session's extension
@@ -5958,6 +5994,7 @@ async function createAgentSessionScopedWithSettings(
 			// buffers frames received before `initialize()` and drains them on
 			// init. Both drop-oldest under pressure at cap 100.
 			unsubscribeMcpNotifications = mcpManager.addNotificationListener((server, method, params) => {
+				if (!isMcpServerAllowed(settings, getActiveModelString(), server)) return;
 				void extensionRunner.emitMcpNotification({ server, method, params });
 			});
 			// postmortem.register returns a cancel function; capture it so explicit

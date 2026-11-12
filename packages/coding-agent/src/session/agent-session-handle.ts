@@ -392,6 +392,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	retry(): Promise<boolean>;
 	/** Cancel a pending retry. */
 	abortRetry(): void;
+	/** Restore the active retry fallback's primary model; undefined when none is active. */
+	clearRetryFallback(): Promise<string | undefined>;
 	/** Cancel an in-progress compaction. */
 	abortCompaction(reason?: unknown): void;
 	/** Cancel an in-progress handoff. */

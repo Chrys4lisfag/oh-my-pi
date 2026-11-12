@@ -282,6 +282,22 @@ describe("AgentSession selected message deletion", () => {
 		await expect(session.commitMessageDelete(last)).rejects.toThrow("stale");
 	});
 
+	it("rejects deletion after an unrelated retained message changes in place", async () => {
+		const manager = session.sessionManager;
+		const root = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+		const reply = manager.appendMessage(createAssistantMessage("original"));
+		await persist();
+		const snapshot = session.beginMessageDelete(root);
+		const entry = manager.getEntry(reply);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Missing reply");
+		const text = entry.message.content[0];
+		if (text?.type !== "text") throw new Error("Missing text");
+		text.text = "concurrently changed";
+		await expect(session.commitMessageDelete(snapshot)).rejects.toThrow("stale");
+		expect(manager.getEntry(root)).toBeDefined();
+		expect(text.text).toBe("concurrently changed");
+	});
+
 	it("rolls back memory, labels, links and file bytes on failure and permits retry", async () => {
 		const manager = session.sessionManager;
 		const root = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });

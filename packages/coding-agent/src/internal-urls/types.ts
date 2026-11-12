@@ -308,6 +308,8 @@ export interface ResolveContext {
 	localProtocolOptions?: LocalProtocolOptions;
 	/** Calling session's loaded skills. Prefer this over process-global skill state. */
 	skills?: readonly Skill[];
+	/** Already model-filtered skill metadata from the focused editor session. */
+	skillCompletions?: readonly { name: string; description: string }[];
 	/** Search walks may follow skill links only within the plugin root (or the local skill root). */
 	containSkillPaths?: boolean;
 	/**

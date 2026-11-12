@@ -829,6 +829,64 @@ export class TurnRecovery {
 		return this.#maybeRestoreRetryFallbackPrimary();
 	}
 
+	/**
+	 * Restore the active fallback's primary immediately at an operator's request.
+	 * Returns the restored selector, or undefined when no fallback is active.
+	 */
+	async clearRetryFallbackToPrimary(): Promise<string | undefined> {
+		const active = this.#activeRetryFallback;
+		if (!active) return undefined;
+		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) {
+			throw new Error("Wait for the current response, retry, or compaction to finish before clearing fallback.");
+		}
+		const originalSelector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		if (!originalSelector) throw new Error(`Could not parse fallback primary ${active.originalSelector}.`);
+		const resolvedPrimary = resolveModelOverride(
+			[originalSelector.raw],
+			this.#host.modelRegistry,
+			this.#host.settings,
+		);
+		const primaryModel =
+			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
+		if (!primaryModel) throw new Error(`Fallback primary ${originalSelector.raw} is unavailable.`);
+		const sessionId = this.#host.sessionId();
+		const currentModel = this.#host.model();
+		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, sessionId);
+		if (!apiKey) throw new Error(`No API key for ${formatModelStringWithRouting(primaryModel)}.`);
+		if (
+			this.#activeRetryFallback !== active ||
+			this.#host.sessionId() !== sessionId ||
+			this.#host.model() !== currentModel ||
+			this.#host.isDisposed() ||
+			this.#host.isStreaming() ||
+			this.#host.isCompacting() ||
+			this.isRetrying
+		) {
+			throw new Error("Session changed while clearing fallback; try again.");
+		}
+		const primarySelector = formatModelStringWithRouting(primaryModel);
+		const currentThinkingLevel = this.#host.configuredThinkingLevel();
+		const thinkingToApply =
+			currentThinkingLevel === active.lastAppliedFallbackThinkingLevel
+				? active.originalThinkingLevel
+				: currentThinkingLevel;
+		const previousEditMode = this.#host.resolveActiveEditMode();
+		const restoreFallback = this.clearActiveRetryFallback();
+		try {
+			await this.#host.setModelWithProviderSessionReset(primaryModel);
+		} catch (error) {
+			restoreFallback();
+			throw error;
+		}
+		this.#host.modelRegistry.clearSuppressedSelector(originalSelector.raw);
+		this.#host.modelRegistry.clearSuppressedSelector(primarySelector);
+		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
+		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
+		this.#host.setThinkingLevel(thinkingToApply);
+		await this.#host.syncAfterModelChange(previousEditMode);
+		return originalSelector.raw;
+	}
+
 	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);

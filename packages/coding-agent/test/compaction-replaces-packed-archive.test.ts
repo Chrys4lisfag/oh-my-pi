@@ -68,7 +68,7 @@ describe("replacement compaction retires packed archives", () => {
 
 	async function seed(options?: {
 		native?: Record<string, unknown>;
-		hook?: "carried" | "fresh";
+		hook?: "carried" | "fresh" | "native";
 		archiveText?: string;
 		contextWindow?: number;
 		remote?: boolean;
@@ -109,14 +109,23 @@ describe("replacement compaction retires packed archives", () => {
 								firstKeptEntryId: event.preparation.firstKeptEntryId,
 								tokensBefore: event.preparation.tokensBefore,
 								preserveData:
-									options.hook === "carried"
-										? { ...event.preparation.previousPreserveData }
-										: {
-												compactMergeArchive: {
-													version: 1,
-													blocks: [{ type: "text", text: "Fresh explicit hook archive" }],
+									options.hook === "native"
+										? {
+												...event.preparation.previousPreserveData,
+												anthropicCompaction: {
+													provider: "anthropic",
+													content: "Fresh hook native summary",
+													signature: "fresh-hook-signature",
 												},
-											},
+											}
+										: options.hook === "carried"
+											? { ...event.preparation.previousPreserveData }
+											: {
+													compactMergeArchive: {
+														version: 1,
+														blocks: [{ type: "text", text: "Fresh explicit hook archive" }],
+													},
+												},
 							},
 						};
 					},
@@ -183,6 +192,50 @@ describe("replacement compaction retires packed archives", () => {
 		} finally {
 			await reopened.close();
 		}
+	});
+
+	it("summarizes packed post-native history immediately after merging without retaining stale replay", async () => {
+		await seed();
+		const snapshot = manager.getLeafId()!;
+		manager.appendCompaction("Native readable summary", undefined, "", 10000, {
+			method: "remote",
+			providerReplayThroughEntryId: snapshot,
+			preserveData: {
+				anthropicCompaction: {
+					provider: "anthropic",
+					content: "Native readable summary",
+					signature: "opaque-native-test",
+					exactTail: true,
+				},
+			},
+		});
+		for (let index = 0; index < 20; index++) {
+			manager.appendMessage({
+				role: "user",
+				content: "POST_NATIVE_PACKED_SENTINEL " + index,
+				timestamp: 1000 + index,
+			});
+			manager.appendMessage(createAssistantMessage("Post-native answer " + index));
+		}
+		manager.appendMessage({
+			role: "user",
+			content: "LATEST_NATIVE_TAIL " + "recent context ".repeat(4000),
+			timestamp: 2000,
+		});
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
+		expect((await session.compactMerge(20)).changed).toBe(true);
+		const packed = latestCompaction(manager);
+		expect(getCompactMergeArchive(packed.preserveData)?.nativePrefix).toBeDefined();
+		await session.compact();
+		const input = JSON.stringify(modelContexts);
+		expect(input).toContain("POST_NATIVE_PACKED_SENTINEL");
+		expect(input).toContain("Native readable summary");
+		const rebuilt = JSON.stringify(convertToLlm(manager.buildSessionContext().messages));
+		expect(rebuilt).toContain(replacementText);
+		expect(rebuilt).toContain("LATEST_NATIVE_TAIL");
+		expect(rebuilt).not.toContain("POST_NATIVE_PACKED_SENTINEL");
+		expect(rebuilt).not.toContain("opaque-native-test");
+		expect(latestCompaction(manager).preserveData?.compactMergeArchive).toBeUndefined();
 	});
 
 	it("folds a packed archive beyond the summarizer window without dropping its beginning or end", async () => {
@@ -293,6 +346,27 @@ describe("replacement compaction retires packed archives", () => {
 			expect(archive?.blocks).toEqual([{ type: "text", text: "Fresh explicit hook archive" }]);
 		}
 		expect(original).toEqual(originalSnapshot);
+	});
+
+	it("retains a fresh hook native payload while dropping its carried anchored archive", async () => {
+		await seed({ hook: "native" });
+		original.preserveData = {
+			...original.preserveData,
+			compactMergeArchive: {
+				...getCompactMergeArchive(original.preserveData)!,
+				nativePrefix: { entryId: original.firstKeptEntryId, messageCount: 1 },
+			},
+			anthropicCompaction: { provider: "anthropic", content: "Old native summary", signature: "old-signature" },
+		};
+		await session.compact();
+		const saved = latestCompaction(manager);
+		expect(saved.preserveData?.compactMergeArchive).toBeUndefined();
+		expect(saved.preserveData?.anthropicCompaction).toEqual({
+			provider: "anthropic",
+			content: "Fresh hook native summary",
+			signature: "fresh-hook-signature",
+		});
+		expect(JSON.stringify(convertToLlm(manager.buildSessionContext().messages))).toContain("fresh-hook-signature");
 	});
 
 	it("keeps fresh compact-merge archives and their images, including after reopen", async () => {

@@ -399,3 +399,12 @@ Resuming with a forbidden saved provider opens the session without selecting a
 replacement model. Use `/model` or `/provider forbid none` to recover. Restrictions
 apply to model requests; shared catalog discovery is not a per-session network
 firewall, and provider credentials remain available to other sessions.
+
+## Clearing a retry fallback
+
+When a retry fallback has replaced the session's primary model, `/fallback clear`
+restores that primary immediately instead of waiting for automatic restoration.
+The change applies only to the current session; fallback chains, model roles,
+and global settings are not modified. If no fallback is active, OMP reports that
+there is nothing to clear. Wait for an active response, retry, or compaction to
+finish before using it.

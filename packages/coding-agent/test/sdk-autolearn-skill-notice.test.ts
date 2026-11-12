@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { cfgSkillsHideForModels, cfgSkillsHideKeywords } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -48,6 +49,7 @@ function noticeCount(body: string): number {
 
 describe("auto-learn skill notice", () => {
 	const sessions: AgentSession[] = [];
+	const authStores: AuthStorage[] = [];
 	let tempHome: string;
 	let tempCwd: string;
 	let originalAgentDir: string;
@@ -77,6 +79,7 @@ describe("auto-learn skill notice", () => {
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
+		for (const store of authStores.splice(0)) store.close();
 		vi.restoreAllMocks();
 		restoreEnvValue("CLAUDE_CONFIG_DIR", originalClaudeConfigDir);
 		setAgentDir(originalAgentDir);
@@ -86,6 +89,7 @@ describe("auto-learn skill notice", () => {
 	async function startSession(sessionManager: SessionManager, toolNames?: string[]): Promise<AgentSession> {
 		const model = getBundledModel("venice", "deepseek-v4-1-flash");
 		const authStorage = await AuthStorage.create(path.join(tempHome, "auth.db"));
+		authStores.push(authStorage);
 		authStorage.keys.setRuntime(model.provider, "test-key");
 		const { session } = await createAgentSession({
 			cwd: tempCwd,
@@ -122,6 +126,41 @@ describe("auto-learn skill notice", () => {
 			body: "# Pickup watch\n\nPoll the endpoint.",
 		});
 	}
+
+	it("hides live skill notices and rebuilds visibility after settings edits without changing discovery", async () => {
+		const session = await startSession(SessionManager.inMemory(tempCwd));
+		cfgSkillsHideForModels.override(session.settings, [session.model!.id]);
+		cfgSkillsHideKeywords.override(session.settings, ["pickup"]);
+		await session.sendUserMessage("first");
+		await createSkill(session);
+		await session.sendUserMessage("second");
+		expect(noticeCount(bodies[1] as string)).toBe(0);
+		expect(session.discoveredSkills.some(skill => skill.name === SKILL)).toBe(true);
+		expect(session.skills.some(skill => skill.name === SKILL)).toBe(false);
+		await session.refreshSkills();
+		expect(session.systemPrompt.join("\n")).not.toContain(SKILL);
+		const applied = Promise.withResolvers<void>();
+		const originalSetPrompt = session.agent.setSystemPrompt.bind(session.agent);
+		const changed = spyOn(session.agent, "setSystemPrompt").mockImplementation(prompt => {
+			originalSetPrompt(prompt);
+			if ((Array.isArray(prompt) ? prompt.join("\n") : prompt).includes(SKILL)) applied.resolve();
+		});
+		cfgSkillsHideKeywords.override(session.settings, []);
+		await applied.promise;
+		changed.mockRestore();
+		expect(session.systemPrompt.join("\n")).toContain(SKILL);
+	});
+
+	it("does not disclose a previously announced name when its updated description becomes hidden", async () => {
+		const session = await startSession(SessionManager.inMemory(tempCwd));
+		cfgSkillsHideForModels.override(session.settings, [session.model!.id]);
+		cfgSkillsHideKeywords.override(session.settings, ["restricted"]);
+		await createSkill(session);
+		await session.sendUserMessage("first");
+		await createSkill(session, "update", "Restricted operations");
+		await session.sendUserMessage("second");
+		expect(noticeCount(bodies[1] as string)).toBe(1);
+	});
 
 	it("announces a changed description of a skill the model already knows", async () => {
 		const session = await startSession(SessionManager.inMemory(tempCwd));

@@ -23,6 +23,7 @@ import {
 	type SkillRediscoveryHost,
 } from "../extensibility/skills";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
+import { isMcpServerAllowed } from "../mcp/model-policy";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
 import {
 	buildDirectoryResource,
@@ -206,6 +207,12 @@ function findKnownUrlSkill(url: InternalUrl, skills: readonly Skill[]): UrlSkill
 	}
 }
 
+function assertSkillAvailable(skill: Skill, context: ResolveContext | undefined): void {
+	if (context?.session?.isSkillAvailable?.(skill) === false) {
+		throw new Error("Skill unavailable for the active model");
+	}
+}
+
 /**
  * The skill a skill:// URL names in `skills` or, when it moved on since `skills` was taken, in the
  * holder's current list, which wins where it names the URL more exactly (a namespaced skill added
@@ -222,7 +229,8 @@ async function findUrlSkillAnew(
 	const current = host.skills !== skills ? findKnownUrlSkill(url, host.skills) : undefined;
 	if (current && (!captured || current.urlPath.length < captured.urlPath.length)) return current;
 	if (captured) return captured;
-	return findUrlSkill(url, (await host.rediscoverForUnknownName?.()) ?? skills);
+	const discovered = (await host.rediscoverForUnknownName?.()) ?? skills;
+	return findUrlSkill(url, discovered);
 }
 
 /**
@@ -242,12 +250,28 @@ async function locateSkillTarget(
 ): Promise<LocatedSkillTarget> {
 	const skills = context?.skills ?? getActiveSkills();
 	const host = contextRediscoveryHost(skills, context);
-	const named = await findUrlSkillAnew(url, skills, host);
+	const available = (entries: readonly Skill[]) =>
+		entries.filter(skill => context?.session?.isSkillAvailable?.(skill) !== false);
+	let named: UrlSkill;
+	try {
+		named = await findUrlSkillAnew(url, skills, host);
+	} catch (error) {
+		if (!(error instanceof UnknownSkillError)) throw error;
+		throw new UnknownSkillError(
+			`Unknown skill: ${url.rawHost || url.hostname}\nAvailable: ${
+				available(host.skills)
+					.map(skill => skill.name)
+					.join(", ") || "none"
+			}`,
+		);
+	}
+	assertSkillAvailable(named.skill, context);
 	let target = await skillTargetPath(url, named, directory, create, contain);
 	let stats = await statIfExists(target.path);
 	if (await isStaleTarget(target, stats, host)) {
 		const held = host.skills !== skills ? findStaleSkillStandIn(named.skill, host.skills) : undefined;
 		if (held) {
+			assertSkillAvailable(held, context);
 			const heldTarget = await skillTargetPath(
 				url,
 				{ skill: held, urlPath: named.urlPath },
@@ -263,6 +287,7 @@ async function locateSkillTarget(
 		// can own its name now, and neither an MCP server nor a second lookup (`resolve` after `locate`
 		// defers) may answer for the dropped one with it.
 		if (!rediscovered) throw new Error(`Unknown skill: ${named.skill.name}`);
+		assertSkillAvailable(rediscovered, context);
 		target = await skillTargetPath(url, { skill: rediscovered, urlPath: named.urlPath }, directory, create, contain);
 		stats = await statIfExists(target.path);
 	}
@@ -325,7 +350,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			let mcpManager: MCPManagerApi | undefined;
 			try {
 				mcpManager = await withTimeout(
-					MCPManager.load(),
+					context?.session?.mcpManager ? Promise.resolve(context.session.mcpManager) : MCPManager.load(),
 					UNKNOWN_SKILL_MCP_WAIT_MS,
 					"MCP startup outlasted the unknown-skill wait",
 					context?.signal,
@@ -341,6 +366,9 @@ export class SkillProtocolHandler implements ProtocolHandler {
 					exact: true,
 					waitMs: Math.max(0, deadline - Date.now()),
 					signal: context?.signal,
+					isServerAllowed: context?.settings
+						? name => isMcpServerAllowed(context.settings!, context.session?.getActiveModelString?.(), name)
+						: undefined,
 				}));
 			if (!resource) throw error;
 			// The server, not a loaded skill, sizes this text: keep `read`'s normal result limits.
@@ -381,8 +409,13 @@ export class SkillProtocolHandler implements ProtocolHandler {
 		return options?.create || target.stats ? target.path : null;
 	}
 
-	async complete(): Promise<UrlCompletion[]> {
-		return getActiveSkills().map(skill => ({
+	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
+		const skills =
+			context?.skillCompletions ??
+			(context?.skills ?? context?.session?.skills ?? getActiveSkills()).filter(
+				skill => context?.session?.isSkillAvailable?.(skill) !== false,
+			);
+		return skills.map(skill => ({
 			value: skill.name,
 			...(skill.description ? { description: skill.description } : {}),
 		}));

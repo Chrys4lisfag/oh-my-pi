@@ -5,6 +5,7 @@
 ### Changed
 
 - Positive account priorities now override automatic quota-balancing preferences until exhaustion; explicit account reserves, session pins, and hard eligibility still apply.
+- Added opt-in Anthropic Messages non-streaming compatibility for JSON-only gateways, preserving tool continuations, signed thinking, usage, cancellation, and existing streaming defaults.
 
 ### Fixed
 

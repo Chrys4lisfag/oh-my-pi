@@ -742,6 +742,7 @@ describe("terminal frame plans", () => {
 		const provider = new WidthReplayProvider();
 		const renderScheduler = new VirtualRenderScheduler();
 		const tui = new TUI(terminal, undefined, { renderScheduler });
+		tui.setResizeScrollback("rebuild");
 		tui.setFrameProvider(provider);
 		tui.start();
 		await renderScheduler.settle(terminal);
@@ -752,6 +753,11 @@ describe("terminal frame plans", () => {
 		tui.resetDisplay();
 		expect(provider.resetCount).toBe(1);
 		expect(terminal.writes.join("")).toContain("\x1b[3J");
+		terminal.writes.length = 0;
+		terminal.resize(38, 8);
+		await renderScheduler.settle(terminal);
+		expect(provider.resetCount).toBe(1);
+		expect(terminal.writes.join("")).not.toContain("\x1b[3J");
 		tui.stop();
 	});
 

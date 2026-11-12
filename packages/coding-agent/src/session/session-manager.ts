@@ -9,6 +9,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import {
+	cloneJsonTree,
 	directoryIsEnterable,
 	directoryIsMissing,
 	getBlobsDir,
@@ -3828,17 +3829,16 @@ export class SessionManager {
 			const sessionId = this.#sessionId;
 			const entries = this.#entries;
 			const undo = apply();
-			const fingerprint = guardJournal ? this.getJournalFingerprint() : undefined;
+			const journalMatches = guardJournal ? this.createJournalGuard() : undefined;
 			this.#bodyRevision++;
 			try {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				await this.#rewriteAtomically(
-					fingerprint === undefined
+					journalMatches === undefined
 						? undefined
 						: () => {
-								if (this.getJournalFingerprint() !== fingerprint)
-									throw new Error("Message deletion snapshot is stale.");
+								if (!journalMatches()) throw new Error("Message deletion snapshot is stale.");
 							},
 				);
 				if (this.#persist && this.#sessionFile && (!this.#fileIsCurrent || this.#rewriteRequired)) {
@@ -3857,6 +3857,12 @@ export class SessionManager {
 
 	getJournalFingerprint(): string {
 		return JSON.stringify([this.#header, this.#index.leafId(), this.#entries]);
+	}
+
+	/** Retain immutable string payloads while detecting nested journal mutations. */
+	createJournalGuard(): () => boolean {
+		const snapshot = cloneJsonTree([this.#header, this.#index.leafId(), this.#entries]);
+		return () => Bun.deepEquals(snapshot, cloneJsonTree([this.#header, this.#index.leafId(), this.#entries]));
 	}
 
 	deleteMessagesAtomically(plan: MessageDeletePlan, assertCurrent: () => void): Promise<void> {

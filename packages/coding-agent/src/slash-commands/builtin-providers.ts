@@ -5,6 +5,7 @@ import { commandConsumed, errorMessage, parseSubcommand } from "./helpers/parse"
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 
 const PROVIDER_USAGE = "Usage: /provider [status|forbid <provider-id>...|forbid none]";
+const FALLBACK_USAGE = "Usage: /fallback clear";
 type ProviderRuntime = Pick<SlashCommandRuntime, "session" | "output" | "notifyConfigChanged">;
 
 function providerStatus(session: AgentSession): string {
@@ -124,6 +125,25 @@ async function showProviderForbidSelector(
 	}
 }
 
+async function handleFallbackCommand(args: string, runtime: ProviderRuntime): Promise<SlashCommandResult> {
+	if (args.trim() !== "clear") {
+		await runtime.output(FALLBACK_USAGE);
+		return commandConsumed({ failed: true });
+	}
+	try {
+		const restored = await runtime.session.clearRetryFallback();
+		if (!restored) {
+			await runtime.output("No active fallback in this session.");
+			return commandConsumed();
+		}
+		await runtime.notifyConfigChanged?.({ handledBySessionEvent: true });
+		await runtime.output(`Fallback cleared. Restored ${restored} for this session.`);
+		return commandConsumed();
+	} catch (error) {
+		await runtime.output(`Could not clear fallback: ${errorMessage(error)}`);
+		return commandConsumed({ failed: true });
+	}
+}
 export const BUILTIN_PROVIDER_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "provider",
@@ -157,6 +177,26 @@ export const BUILTIN_PROVIDER_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = 
 				return;
 			}
 			return handleProviderCommand(command.args, commandRuntime);
+		},
+	},
+	{
+		name: "fallback",
+		description: "Restore this session from its active fallback to the primary model",
+		acpInputHint: "clear",
+		allowArgs: true,
+		subcommands: [{ name: "clear", description: "Restore the primary model now" }],
+		handle: (command, runtime) => handleFallbackCommand(command.args, runtime),
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const { ctx } = runtime;
+			return handleFallbackCommand(command.args, {
+				session: ctx.session,
+				output: text => ctx.showStatus(text),
+				notifyConfigChanged: () => {
+					ctx.statusLine.invalidate();
+					ctx.ui.requestRender();
+				},
+			});
 		},
 	},
 ];

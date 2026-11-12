@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { type Component, Text } from "@oh-my-pi/pi-tui";
+import { type Component, getMarkdownLinkUrls, Text } from "@oh-my-pi/pi-tui";
 import { RecapNotice } from "@oh-my-pi/pi-tui/chat/recap-notice";
 import { StatusNotice } from "@oh-my-pi/pi-tui/chrome/status-notice";
 import { QueuedMessagesBand } from "@oh-my-pi/pi-tui/prompt/queued-messages";
@@ -120,10 +120,12 @@ import { cfgReadToolResultPreview } from "../../tools/settings";
 interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
+	previousTranscript?: SessionContext;
 }
 
 const TRANSCRIPT_RENDER_CHUNK_MESSAGES = 32;
 const TRANSCRIPT_RENDER_CHUNK_MS = 8;
+const TRANSCRIPT_MUTATION_MAX_MESSAGES = 128;
 /**
  * Upper bound on full-transcript replay restarts inside
  * {@link UiHelpers.renderInitialMessages}. Each restart discards the staged
@@ -641,7 +643,15 @@ export class UiHelpers {
 		const backgroundCallIds = new Set<string>();
 		const messages = sessionContext.messages;
 		const count = messages.length;
-		for (let i = 0; i < count; i++) {
+		const startIndex = options.startIndex ?? 0;
+		for (let i = 0; i < startIndex; i++) {
+			const message = messages[i]!;
+			if (message.role !== "assistant") continue;
+			const usage = message.usage;
+			if (usage.cacheRead + usage.cacheWrite + usage.input > 0) this.ctx.lastAssistantUsage = usage;
+			this.ctx.servedModelTracker.check(message);
+		}
+		for (let i = startIndex; i < count; i++) {
 			// Yield BEFORE each message (except the first) rather than after: the
 			// per-message body has several early `continue` paths (preserved live
 			// results, image-only and grouped `read` results), and a trailing yield
@@ -1104,12 +1114,133 @@ export class UiHelpers {
 		return true;
 	}
 
+	#commonTranscriptPrefix(previous: SessionContext, current: SessionContext): number {
+		const count = Math.min(previous.messages.length, current.messages.length);
+		let index = 0;
+		while (
+			index < count &&
+			(previous.messages[index] === current.messages[index] ||
+				Bun.deepEquals(previous.messages[index], current.messages[index])) &&
+			(previous.cacheMissExplainedAt?.[index] ?? false) === (current.cacheMissExplainedAt?.[index] ?? false)
+		) {
+			index++;
+		}
+		return index;
+	}
+
+	#patchTranscriptTail(previous: SessionContext, current: SessionContext): boolean {
+		if (
+			!this.ctx.initialChatRendered ||
+			this.ctx.focusedAgentId ||
+			this.ctx.viewSession.isStreaming ||
+			this.ctx.pendingTools.size > 0 ||
+			this.ctx.pendingBashComponents.length > 0 ||
+			this.ctx.pendingPythonComponents.length > 0 ||
+			(this.ctx.viewSession.getAsyncJobSnapshot?.()?.running.length ?? 0) > 0
+		) {
+			return false;
+		}
+		let start = this.#commonTranscriptPrefix(previous, current);
+		if (start === previous.messages.length && start === current.messages.length) return true;
+		// A human prompt closes grouped reads, poll displacement, reactions and turn timing.
+		while (start >= 0) {
+			const before = previous.messages[start];
+			const after = current.messages[start];
+			if (
+				before?.role === "user" &&
+				before.attribution !== "agent" &&
+				(after === undefined || (after.role === "user" && after.attribution !== "agent"))
+			)
+				break;
+			start--;
+		}
+		if (
+			start < 0 ||
+			Math.max(previous.messages.length, current.messages.length) - start > TRANSCRIPT_MUTATION_MAX_MESSAGES
+		) {
+			return false;
+		}
+		if (
+			[previous, current].some(context => {
+				const calls = new Set<string>();
+				return context.messages.slice(start).some(message => {
+					if (
+						(message.role === "custom" || message.role === "hookMessage") &&
+						message.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE
+					)
+						return true;
+					if (message.role === "assistant") {
+						for (const block of message.content) {
+							if (block.type === "text" && getMarkdownLinkUrls(block.text).length > 0) return true;
+							if (block.type === "toolCall") calls.add(block.id);
+						}
+					}
+					return message.role === "toolResult" && !calls.has(message.toolCallId);
+				});
+			})
+		) {
+			return false;
+		}
+		const visible = this.ctx.chatContainer;
+		const boundary = this.ctx.transcriptMessageComponents.get(previous.messages[start]!);
+		if (!boundary) return false;
+		const cut = visible.children.indexOf(boundary);
+		if (cut < 0 || visible.children.slice(cut).some(component => !visible.canRemoveBlock(component))) return false;
+		const components = this.ctx.transcriptMessageComponents;
+		const pendingTools = this.ctx.pendingTools;
+		const lastAssistantUsage = this.ctx.lastAssistantUsage;
+		const servedModelTracker = this.ctx.servedModelTracker;
+		const staged = new TranscriptContainer();
+		staged.setToolActivityVisible(!this.ctx.hideToolActivity);
+		const retained = new WeakMap<AgentMessage, Component>();
+		for (let i = 0; i < start; i++) {
+			const component = components.get(previous.messages[i]!);
+			if (component) retained.set(current.messages[i]!, component);
+		}
+		let complete = false;
+		try {
+			this.ctx.chatContainer = staged;
+			this.ctx.transcriptMessageComponents = retained;
+			this.ctx.pendingTools = new Map<string, ToolExecutionHandle>();
+			this.ctx.renderSessionContext(current, { startIndex: start });
+			if (this.ctx.pendingTools.size > 0) return false;
+			complete = true;
+		} finally {
+			this.ctx.chatContainer = visible;
+			this.ctx.pendingTools = pendingTools;
+			if (!complete) {
+				this.ctx.transcriptMessageComponents = components;
+				this.ctx.lastAssistantUsage = lastAssistantUsage;
+				this.ctx.servedModelTracker = servedModelTracker;
+				staged.disposeChildren();
+			}
+		}
+		const replacement = [...staged.children];
+		staged.clear();
+		for (let i = visible.children.length - 1; i >= cut; i--) {
+			const component = visible.children[i]!;
+			visible.removeChild(component);
+			component.dispose?.();
+		}
+		for (const component of replacement) visible.addChild(component);
+		this.ctx.statusLine.invalidate();
+		this.ctx.updateEditorBorderColor();
+		this.ctx.ui.requestRender();
+		return true;
+	}
+
 	/**
 	 * Rebuild the transcript from the view session. Calls run one at a time; a call
 	 * superseded by a newer one before or during its replay rolls back without
 	 * committing or clearing terminal history, so only the latest request paints.
 	 */
 	renderInitialMessages(options: RenderInitialMessagesOptions = {}): Promise<void> {
+		if (options.previousTranscript && this.#replaysInFlight === 0) {
+			const current = this.ctx.viewSession.buildTranscriptSessionContext({
+				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			});
+			if (this.#patchTranscriptTail(options.previousTranscript, current)) return Promise.resolve();
+		}
 		const generation = ++this.#replayGeneration;
 		// Close the display gate at request time, not when the queued replay starts:
 		// a display message persisted in between must reach the chat only through

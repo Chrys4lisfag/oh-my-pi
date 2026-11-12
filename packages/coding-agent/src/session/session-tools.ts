@@ -27,6 +27,8 @@ import {
 import { type LocalProtocolOptions } from "../internal-urls";
 import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
+import { guardMcpTool, isMcpToolAllowed } from "../mcp/model-policy";
+import { cfgMcpDisabledForMatchingModels } from "../mcp/settings";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata } from "@oh-my-pi/pi-tui/status-line/context-usage";
@@ -77,6 +79,7 @@ import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
+import { isSkillAdvertisementVisible } from "../extensibility/skill-visibility";
 import { cfgExternalThinking, cfgIncludeModelInPrompt, cfgInlineToolDescriptors, cfgSkillful } from "./settings";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
@@ -411,6 +414,9 @@ export class SessionTools {
 	#rpcHostToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
+	#modelExcludedTools = new Map<string, AgentTool>();
+	#modelExcludedSelections = new Set<string>();
+	#appliedMcpPolicyKey = "";
 	#xdev: XdevState | undefined;
 	#pendingToolRosterDelta: { added: Set<string>; removed: Set<string> } | undefined;
 	#pendingToolRosterDeltaAfterBase: { added: Set<string>; removed: Set<string> } | undefined;
@@ -497,6 +503,7 @@ export class SessionTools {
 	#promptModelKey: string | undefined;
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
+	#promptSkillVisibilityKey: string | undefined;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
@@ -603,10 +610,17 @@ export class SessionTools {
 		// no tools and the prompt rebuild without `read` empties the skill list.
 		for (const tool of host.agent.state.tools) this.#enabledToolNames.add(tool.name);
 		for (const name of this.#xdev?.mountedNames ?? []) this.#enabledToolNames.add(name);
+		this.#reconcileMcpModelPolicy();
+		host.agent.setTools(
+			host.agent.state.tools
+				.filter(tool => this.#toolRegistry.has(tool.name))
+				.map(tool => this.#wrapToolForAcpPermission(tool)),
+		);
 		this.#promptSurface = this.#derivePromptSurface();
 		this.#basePromptRoutedXdevNames = this.#routedSummaryXdevNames();
 		this.#promptModelKey = this.#currentPromptModelKey();
 		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+		this.#promptSkillVisibilityKey = this.#currentSkillVisibilityKey();
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -1114,6 +1128,49 @@ export class SessionTools {
 		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), activeModel.id);
 	}
 
+	#currentSkillVisibilityKey(): string {
+		const model = this.#host.model();
+		const settings = cfgSkills.get(this.#host.settings);
+		return JSON.stringify(
+			this.#promptSkills
+				.filter(skill => isSkillAdvertisementVisible(skill, settings, model ? formatModelString(model) : undefined))
+				.map(skill => skill.name),
+		);
+	}
+
+	#reconcileMcpModelPolicy(): boolean {
+		const model = this.#host.model();
+		const selector = model ? formatModelString(model) : undefined;
+		let changed = false;
+		for (const [name, tool] of this.#modelExcludedTools) {
+			if (!isMcpToolAllowed(this.#host.settings, selector, tool)) continue;
+			if (!this.#toolRegistry.has(name)) this.#toolRegistry.set(name, tool);
+			this.#modelExcludedTools.delete(name);
+			changed = true;
+		}
+		for (const [name, tool] of this.#toolRegistry) {
+			if (isMcpToolAllowed(this.#host.settings, selector, tool)) continue;
+			this.#modelExcludedTools.set(name, tool);
+			if (this.#enabledToolNames.has(name) || this.#mcpManagerToolNames.has(name)) {
+				this.#modelExcludedSelections.add(name);
+			}
+			this.#toolRegistry.delete(name);
+			this.#enabledToolNames.delete(name);
+			this.#xdev?.mountedNames.delete(name);
+			this.#pendingXdevMountDelta?.added.delete(name);
+			this.#pendingXdevMountDelta?.removed.delete(name);
+			changed = true;
+		}
+		const policyKey = JSON.stringify(
+			cfgMcpDisabledForMatchingModels
+				.get(this.#host.settings)
+				.filter(server => !isMcpToolAllowed(this.#host.settings, selector, { mcpServerName: server })),
+		);
+		if (policyKey !== this.#appliedMcpPolicyKey) changed = true;
+		this.#appliedMcpPolicyKey = policyKey;
+		return changed;
+	}
+
 	#currentPromptModelKey(): string | undefined {
 		const activeModel = this.#host.model();
 		if (!activeModel) return undefined;
@@ -1135,16 +1192,24 @@ export class SessionTools {
 	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes.
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
+		const mcpPolicyChanged = this.#reconcileMcpModelPolicy();
+		if (mcpPolicyChanged) {
+			await this.applyActiveToolsByName(this.getEnabledToolNames(), true);
+			return;
+		}
 		const currentEditMode = this.resolveActiveEditMode();
+		const skillVisibilityChanged = this.#currentSkillVisibilityKey() !== this.#promptSkillVisibilityKey;
 		if (options?.retryFallback) {
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) await this.refreshBaseSystemPrompt();
+			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || skillVisibilityChanged) {
+				await this.refreshBaseSystemPrompt();
+			}
 			return;
 		}
 		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
 		// The system prompt selects model-specific policy even when it does not display the model id.
 		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
-		if (editModeChanged || modelChanged) {
+		if (editModeChanged || modelChanged || skillVisibilityChanged) {
 			await this.refreshBaseSystemPrompt();
 		}
 	}
@@ -1167,6 +1232,12 @@ export class SessionTools {
 	 * yolo opts out. Other tools keep their existing ACP gate behavior.
 	 */
 	#wrapToolForAcpPermission<T extends AgentTool>(tool: T): T {
+		tool = guardMcpTool(tool, server => {
+			const model = this.#host.model();
+			return isMcpToolAllowed(this.#host.settings, model ? formatModelString(model) : undefined, {
+				mcpServerName: server,
+			});
+		});
 		const bridge = this.#host.clientBridge();
 		// Match the capability+method gating pattern used by read/write/bash.
 		if (!bridge?.capabilities.requestPermission || !bridge.requestPermission) return tool;
@@ -1421,6 +1492,12 @@ export class SessionTools {
 	async #applyActiveToolsByName(toolNames: string[], forcePromptRefresh = false, signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
 		toolNames = normalizeToolNames(toolNames);
+		this.#reconcileMcpModelPolicy();
+		for (const name of this.#modelExcludedSelections) {
+			if (!this.#toolRegistry.has(name)) continue;
+			if (!toolNames.includes(name)) toolNames.push(name);
+			this.#modelExcludedSelections.delete(name);
+		}
 		let builtInWriteAvailable = this.#builtInToolNames.has("write");
 		const fullWriteSelected =
 			toolNames.includes("write") &&
@@ -1633,6 +1710,7 @@ export class SessionTools {
 				this.#recordPromptRoster(validToolNames);
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#promptSkillVisibilityKey = this.#currentSkillVisibilityKey();
 				this.#setBasePromptXdevNames(rebuiltXdevCatalogNames);
 				// The rebuilt prompt is a fresh roster snapshot. Keep the complete
 				// pending delta for a turn override that hides it, while separately
@@ -2093,7 +2171,11 @@ export class SessionTools {
 	takeSkillNotice(): CustomMessage<SkillNoticeDetails> | undefined {
 		if (cfgSkillful.get(this.#host.settings) !== true) return undefined;
 		if (!this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)))) return undefined;
-		const listed = (skills: readonly Skill[]) => skills.filter(skill => skill.hide !== true);
+		const model = this.#host.model();
+		const settings = cfgSkills.get(this.#host.settings);
+		const visible = (skill: Pick<Skill, "name" | "description" | "hide">) =>
+			isSkillAdvertisementVisible(skill, settings, model ? formatModelString(model) : undefined);
+		const listed = (skills: readonly Skill[]) => skills.filter(visible);
 		const known = new Map(listed(this.#promptSkills).map(skill => [skill.name, skill.description]));
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
@@ -2105,6 +2187,10 @@ export class SessionTools {
 				}
 			}
 			for (const name of details.removed) if (typeof name === "string") known.delete(name);
+		}
+		for (const [name, description] of known) {
+			const skill = this.#skills.find(entry => entry.name === name);
+			if (!visible(skill ?? { name, description })) known.delete(name);
 		}
 		const live = listed(this.#skills);
 		const liveNames = new Set(live.map(skill => skill.name));
@@ -2192,6 +2278,12 @@ export class SessionTools {
 	#projectPendingXdevMountNotice(baseCatalogDelivered: boolean): XdevMountNoticeProjection | undefined {
 		const pending = this.#pendingXdevMountDelta;
 		if (!pending) return undefined;
+		const model = this.#host.model();
+		const selector = model ? formatModelString(model) : undefined;
+		const isAllowed = (name: string): boolean => {
+			const tool = this.#toolRegistry.get(name) ?? this.#modelExcludedTools.get(name);
+			return tool !== undefined && isMcpToolAllowed(this.#host.settings, selector, tool);
+		};
 		this.#ensureAnnouncedMountsSeeded();
 		const announcedMounts = new Set(this.#announcedMounts);
 		// A pending add for a device the outgoing base prompt already lists in its
@@ -2216,7 +2308,7 @@ export class SessionTools {
 			// the notice is what delivers their docs), and ones mounted after the
 			// base prompt was committed (a frozen prompt never shipped their route).
 			for (const name of pending.added) {
-				if (this.#basePromptXdevNames.has(name) || this.#basePromptRoutedXdevNames.has(name)) {
+				if (isAllowed(name) && (this.#basePromptXdevNames.has(name) || this.#basePromptRoutedXdevNames.has(name))) {
 					announcedMounts.add(name);
 				}
 			}
@@ -2226,7 +2318,9 @@ export class SessionTools {
 		// device — the common resume/reconnect case — and an unmount for a device
 		// it was never told about are both suppressed, keeping the provider prompt
 		// cache prefix byte-stable across resumes.
-		const addedNames = [...pending.added].filter(name => !announcedMounts.has(name));
+		const addedNames = [...pending.added].filter(
+			name => isAllowed(name) && this.#xdev?.mountedNames.has(name) && !announcedMounts.has(name),
+		);
 		const removedNames = [...pending.removed].filter(name => announcedMounts.has(name));
 		for (const name of addedNames) announcedMounts.add(name);
 		for (const name of removedNames) announcedMounts.delete(name);
@@ -2499,6 +2593,10 @@ export class SessionTools {
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			if (this.#reconcileMcpModelPolicy()) {
+				await this.#applyActiveToolsByName(this.getEnabledToolNames(), true);
+				return;
+			}
 			const prepared = await this.#prepareBaseSystemPrompt();
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
@@ -2565,6 +2663,7 @@ export class SessionTools {
 				this.#pendingToolRosterDeltaAfterBase = undefined;
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#promptSkillVisibilityKey = this.#currentSkillVisibilityKey();
 				this.#lastAppliedToolSignature = signature;
 				this.#recordPromptRoster(activeToolNames);
 				return true;
@@ -2605,6 +2704,7 @@ export class SessionTools {
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#promptSkillVisibilityKey = this.#currentSkillVisibilityKey();
 				return true;
 			},
 		};
@@ -2778,6 +2878,10 @@ export class SessionTools {
 	}
 
 	async #applyMCPToolRefresh(mcpTools: CustomTool[]): Promise<void> {
+		const previousExcludedTools = new Map(this.#modelExcludedTools);
+		const previousExcludedSelections = new Set(this.#modelExcludedSelections);
+		for (const [name, tool] of this.#modelExcludedTools) this.#toolRegistry.set(name, tool);
+		this.#modelExcludedTools.clear();
 		const previousMcpTools = new Map<string, AgentTool>();
 		for (const [name, tool] of this.#toolRegistry) {
 			if (isMCPToolName(name)) previousMcpTools.set(name, tool);
@@ -2790,6 +2894,9 @@ export class SessionTools {
 			}
 			for (const [name, tool] of previousMcpTools) this.#toolRegistry.set(name, tool);
 			this.#mcpManagerToolNames = previousMcpManagerToolNames;
+			this.#modelExcludedTools = previousExcludedTools;
+			this.#modelExcludedSelections = previousExcludedSelections;
+			for (const name of previousExcludedTools.keys()) this.#toolRegistry.delete(name);
 		};
 
 		const extensionRunner = this.#host.extensionRunner();
@@ -2835,6 +2942,8 @@ export class SessionTools {
 				// The settled mutation promise may retain this async frame; drop
 				// rollback references as soon as the new generation commits.
 				previousMcpTools.clear();
+				previousExcludedTools.clear();
+				previousExcludedSelections.clear();
 			}
 		} catch (error) {
 			restorePreviousMcpTools();

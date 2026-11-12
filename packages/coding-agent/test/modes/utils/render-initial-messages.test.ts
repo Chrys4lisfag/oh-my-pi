@@ -264,6 +264,154 @@ describe("UiHelpers.renderInitialMessages — clearTerminalHistory", () => {
 	});
 });
 
+describe("UiHelpers.renderInitialMessages — saved message mutations", () => {
+	const user = (content: string, timestamp: number): AgentMessage => ({ role: "user", content, timestamp });
+	const answer = (content: string, timestamp: number): AssistantMessage => ({
+		...assistantToolCall(`unused-${timestamp}`, "unused", {}),
+		content: [{ type: "text", text: content }],
+		stopReason: "stop",
+		timestamp,
+	});
+
+	it("replaces an edited live turn without reconstructing the untouched prefix or clearing history", async () => {
+		const previous = transcriptWith([
+			user("retained question", 1),
+			answer("retained answer", 2),
+			user("old question", 3),
+			answer("later answer", 4),
+		]);
+		const { ctx, chatContainer } = makeRenderCtx(previous);
+		const helpers = new UiHelpers(ctx);
+		await helpers.renderInitialMessages();
+		const prefix = chatContainer.children.slice(0, 2);
+		const changed = { ...previous.messages[2]!, content: "edited question" } as AgentMessage;
+		const current = transcriptWith([...previous.messages.slice(0, 2), changed, previous.messages[3]!]);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockReturnValue(current);
+		const render = vi.spyOn(ctx, "addMessageToChat");
+		vi.spyOn(ctx.ui, "requestRender").mockClear();
+
+		await helpers.renderInitialMessages({ clearTerminalHistory: true, previousTranscript: previous });
+
+		expect(chatContainer.children.slice(0, 2)).toEqual(prefix);
+		expect(render.mock.calls.map(([message]) => message)).toEqual(current.messages.slice(2));
+		const text = Bun.stripANSI(chatContainer.render(120).join("\n"));
+		expect(text).toContain("edited question");
+		expect(text).toContain("later answer");
+		expect(text).not.toContain("old question");
+		expect(ctx.ui.requestRender).not.toHaveBeenCalledWith(true, { clearScrollback: true });
+	});
+
+	it("rebuilds from the earliest linked deletion while retaining intervening later messages", async () => {
+		const previous = transcriptWith([
+			user("earlier question", 1),
+			answer("earlier answer", 2),
+			user("tool question", 3),
+			assistantToolCall("deleted-call", "contract_probe", { value: "deleted arguments" }),
+			answer("intervening narration", 5),
+			{
+				role: "toolResult",
+				toolCallId: "deleted-call",
+				toolName: "contract_probe",
+				content: [{ type: "text", text: "deleted result" }],
+				isError: false,
+				timestamp: 6,
+			},
+			answer("surviving final reply", 7),
+		]);
+		const { ctx, chatContainer } = makeRenderCtx(previous);
+		const helpers = new UiHelpers(ctx);
+		await helpers.renderInitialMessages();
+		const current = transcriptWith(previous.messages.filter((_, index) => index !== 3 && index !== 5));
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockReturnValue(current);
+		vi.spyOn(ctx.ui, "requestRender").mockClear();
+
+		await helpers.renderInitialMessages({ clearTerminalHistory: true, previousTranscript: previous });
+
+		const text = Bun.stripANSI(chatContainer.render(120).join("\n"));
+		expect(text).toContain("intervening narration");
+		expect(text).toContain("surviving final reply");
+		expect(text).not.toContain("deleted arguments");
+		expect(text).not.toContain("deleted result");
+		expect(ctx.ui.requestRender).not.toHaveBeenCalledWith(true, { clearScrollback: true });
+	});
+
+	it("removes a deleted live prompt without dropping the messages after it", async () => {
+		const previous = transcriptWith([
+			user("retained question", 1),
+			answer("retained answer", 2),
+			user("deleted prompt", 3),
+			user("surviving prompt", 4),
+			answer("surviving reply", 5),
+		]);
+		const { ctx, chatContainer } = makeRenderCtx(previous);
+		const helpers = new UiHelpers(ctx);
+		await helpers.renderInitialMessages();
+		const current = transcriptWith(previous.messages.filter((_, index) => index !== 2));
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockReturnValue(current);
+		vi.spyOn(ctx.ui, "requestRender").mockClear();
+
+		await helpers.renderInitialMessages({ clearTerminalHistory: true, previousTranscript: previous });
+
+		const text = Bun.stripANSI(chatContainer.render(120).join("\n"));
+		expect(text).not.toContain("deleted prompt");
+		expect(text).toContain("surviving prompt");
+		expect(text).toContain("surviving reply");
+		expect(ctx.ui.requestRender).not.toHaveBeenCalledWith(true, { clearScrollback: true });
+	});
+
+	it("clears and reconstructs native history when a changed block is no longer removable", async () => {
+		const previous = transcriptWith([user("old prompt", 1), answer("retained answer", 2)]);
+		const { ctx, chatContainer } = makeRenderCtx(previous);
+		const helpers = new UiHelpers(ctx);
+		await helpers.renderInitialMessages();
+		const current = transcriptWith([user("edited prompt", 1), previous.messages[1]!]);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockReturnValue(current);
+		vi.spyOn(chatContainer, "canRemoveBlock").mockReturnValue(false);
+		vi.spyOn(ctx.ui, "requestRender").mockClear();
+
+		await helpers.renderInitialMessages({ clearTerminalHistory: true, previousTranscript: previous });
+
+		const text = Bun.stripANSI(chatContainer.render(120).join("\n"));
+		expect(text).toContain("edited prompt");
+		expect(text).not.toContain("old prompt");
+		expect(ctx.ui.requestRender).toHaveBeenCalledWith(true, { clearScrollback: true });
+	});
+
+	it("keeps the human prompt's elapsed time when editing an agent-attributed continuation", async () => {
+		const reply: AssistantMessage = {
+			...answer("old final reply", 30_000),
+			completedAt: 61_000,
+			usage: { ...emptyUsage, input: 1, output: 1, totalTokens: 2 },
+		};
+		const previous = transcriptWith([
+			user("human prompt", 1_000),
+			{ role: "user", content: "agent redirect", attribution: "agent", timestamp: 20_000 },
+			reply,
+		]);
+		const { ctx, chatContainer } = makeRenderCtx(previous);
+		ctx.settings = Settings.isolated({ "display.showTokenUsage": true, "display.showTurnTime": true });
+		const helpers = new UiHelpers(ctx);
+		await helpers.renderInitialMessages();
+		const current = transcriptWith([
+			...previous.messages.slice(0, 2),
+			{ ...reply, content: [{ type: "text", text: "edited final reply" }] },
+		]);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockReturnValue(current);
+		vi.spyOn(ctx.ui, "requestRender").mockClear();
+
+		await helpers.renderInitialMessages({ clearTerminalHistory: true, previousTranscript: previous });
+
+		const actual = Bun.stripANSI(chatContainer.render(120).join("\n"));
+		const full = makeRenderCtx(current);
+		full.ctx.settings = ctx.settings;
+		await new UiHelpers(full.ctx).renderInitialMessages();
+		expect(actual).toBe(Bun.stripANSI(full.chatContainer.render(120).join("\n")));
+		expect(actual).toContain("Δ");
+		expect(actual).toContain("edited final reply");
+		expect(ctx.ui.requestRender).not.toHaveBeenCalledWith(true, { clearScrollback: true });
+	});
+});
+
 describe("UiHelpers.renderInitialMessages — queued messages", () => {
 	it("keeps the queued-message bar after a mid-turn rebuild such as rewind (#13680)", async () => {
 		const { ctx } = makeRenderCtx(makeEmptyContext());
