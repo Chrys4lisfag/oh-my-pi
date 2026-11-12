@@ -107,8 +107,8 @@ async function probeEndpoint(wsEndpoint: string): Promise<boolean> {
  * callers must surface the failure, never substitute a temporary profile.
  *
  * Per-open process flags are intentionally absent: a running shared Chromium
- * cannot be relaunched for one tab. `allow_file_access` is rejected before this
- * boundary; invalid-certificate handling remains page-scoped through CDP.
+ * cannot be relaunched for one tab, so invalid-certificate handling stays
+ * page-scoped through CDP.
  */
 export async function ensureSharedBrowser(opts: {
 	projectDir: string;

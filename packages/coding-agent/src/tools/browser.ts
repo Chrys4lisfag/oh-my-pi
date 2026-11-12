@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { getWebKitHostPath, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes";
 import type { ToolSession } from "../sdk";
 import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -15,10 +15,14 @@ import {
 	releaseBrowser,
 } from "./browser/registry";
 import { ensureChromiumExecutable } from "./browser/launch";
+import { sameAddress } from "./browser/navigation";
 import { resolveInitScriptSources } from "./browser/open-options";
 import { resolveRelayKind } from "./browser/relay/kind";
 import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./browser/tern/blocks";
 import { resolveTernKind } from "./browser/tern/kind";
+import { ownsTerminal } from "./browser/terminal-owner";
+import { installWebKitEngine } from "./browser/webkit/install";
+import { resolveWebKitKind, webKitEngineToInstall } from "./browser/webkit/kind";
 import type { AriaSnapshotOptions } from "./browser/aria/aria-snapshot";
 import type { ScreenshotResult } from "./browser/tab-protocol";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
@@ -40,7 +44,7 @@ import {
 } from "./browser/tab-supervisor";
 import { renderTabCall, tabCallBudgetSeconds } from "./browser/tab-call";
 import { resolveToCwd } from "./path-utils";
-import { renderCallChain, renderFunctionRun } from "./run-code";
+import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
@@ -53,6 +57,7 @@ import {
 	cfgBrowserRelay,
 	cfgBrowserRelayUrl,
 	cfgBrowserTern,
+	cfgBrowserWebKitPath,
 } from "./browser/settings";
 import { cfgToolsMaxTimeout } from "./settings";
 
@@ -89,12 +94,20 @@ export {
 } from "./browser/snapshot-plus";
 export { DEFAULT_RELAY_URL, type RelayKind, resolveRelayKind } from "./browser/relay/kind";
 export { type TernKind, resolveTernKind } from "./browser/tern/kind";
+export { resolveWebKitKind, type WebKitKind } from "./browser/webkit/kind";
 export type { Observation, ObservationEntry } from "./browser/tab-protocol";
 
 const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
 
-const appSchema = type({
+/** Browsers `app` names by keyword; any other `app` is a CDP endpoint URL or an executable path. */
+const APP_KEYWORDS: readonly string[] = ["relay", "tern", "webkit", "chromium", "own", "auto"];
+
+/** A `scheme://` string names a CDP endpoint to attach to; Windows drive paths (`C:\`) do not match. */
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/** Object form of `app`, normalized onto the keyword/URL/path string, `argv`, and `target`. */
+const appObjectSchema = type({
 	"path?": type("string").describe("external executable; incompatible with managed open"),
 	"cdp_url?": type("string").describe("external CDP endpoint; incompatible with managed open"),
 	"relay?": type("boolean").describe("use the user's browser relay; false opts out of configured relay"),
@@ -112,12 +125,16 @@ const browserSchema = type({
 	action: type("'open' | 'close' | 'run' | 'call' | 'tabs' | 'targets'").describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
-	"app?": appSchema,
-	"viewport?": {
-		width: "number",
-		height: "number",
-		"scale?": "number",
-	},
+	"app?": type("string")
+		.or(appObjectSchema)
+		.describe(
+			"browser to drive: 'relay' (the user's Chrome), 'webkit' (omp's WebKit, explicit only), 'chromium', 'own', or 'auto' (managed visible global Chromium, skipping a configured relay); for targets also 'tern', a CDP endpoint URL, or an executable path. The object form {relay, tern, target, cdp_url, path, args} is accepted too.",
+		),
+	"argv?": type("string[]").describe("extra cli args when app is an executable path"),
+	"target?": type("string").describe(
+		"URL/title substring picking the page to drive; inside Tern, adopts the user's browser block (or its id)",
+	),
+	"viewport?": { width: "number", height: "number", "scale?": "number" },
 	"wait_until?": type("'load' | 'domcontentloaded' | 'networkidle0' | 'networkidle2'").describe(
 		"navigation wait condition",
 	),
@@ -126,9 +143,14 @@ const browserSchema = type({
 	"init_scripts?": type("string[]").describe("document-start JavaScript sources or cwd-relative file paths"),
 	"downloads?": type("string").describe("cwd-relative download directory"),
 	"user_agent?": type("string").describe("tab user agent override"),
-	"ignore_https_errors?": type("boolean").describe("ignore invalid HTTPS certificates"),
-	"allow_file_access?": type("boolean").describe("true is incompatible with managed Chromium and relay opens"),
-	"headed?": type("boolean").describe("managed opens are always visible; relay uses the user's browser"),
+	"insecure?": type("boolean").describe("ignore invalid HTTPS certificates; refused through the relay"),
+	"ignore_https_errors?": type("boolean").describe("alias for insecure"),
+	"allow_file_access?": type("boolean").describe(
+		"true is incompatible with managed and relay opens; enabled on explicit WebKit",
+	),
+	"headed?": type("boolean").describe(
+		"managed opens are always visible; relay uses the user's browser; app 'webkit' shows a window where its engine ships a viewer",
+	),
 	"globalState?": type("boolean").describe(
 		"managed opens always use the autosaved OMP profile; ignored for the user's relay profile",
 	),
@@ -144,7 +166,22 @@ const browserSchema = type({
 	),
 });
 
-type BrowserParams = typeof browserSchema.infer;
+type BrowserInput = typeof browserSchema.infer;
+type BrowserParams = Omit<BrowserInput, "app"> & { app?: string };
+
+/** Map the object form of `app` onto the keyword/URL/path string, `argv`, and `target`. */
+function normalizeBrowserParams(input: BrowserInput | BrowserParams): BrowserParams {
+	const { app, ...rest } = input;
+	const insecure = rest.insecure ?? rest.ignore_https_errors;
+	if (app === undefined || typeof app === "string") return { ...rest, app, insecure };
+	const params: BrowserParams = { ...rest, target: rest.target ?? app.target, argv: rest.argv ?? app.args, insecure };
+	if (app.cdp_url !== undefined) params.app = app.cdp_url;
+	else if (app.path !== undefined) params.app = app.path;
+	else if (app.relay === true) params.app = "relay";
+	else if (app.tern === true) params.app = "tern";
+	else if (app.relay === false) params.app = "auto";
+	return params;
+}
 
 interface BrowserPreludeDetails {
 	meta?: OutputMeta;
@@ -157,34 +194,42 @@ interface BrowserPreludeDetails {
 	value?: unknown;
 }
 
-/** Opens use the user's relay when selected, otherwise visible global Chromium. */
+/**
+ * The browser an open drives: the user's relay when `app: "relay"` (or
+ * `app.relay: true`) asks for it or the relay setting enables it, omp's WebKit
+ * host only for an explicit `app: "webkit"`, otherwise visible, global,
+ * persistent managed Chromium. `app: "chromium"`, `"own"`, and `"auto"` (or
+ * `app.relay: false`) skip a configured relay. Tern, cmux, `browser.cdpUrl`,
+ * executable paths, and CDP URLs never take a managed open.
+ */
 export function resolveBrowserKind(
-	params: BrowserParams,
+	input: BrowserInput | BrowserParams,
 	session: ToolSession,
 	env: Record<string, string | undefined> = process.env,
 ): BrowserKind {
+	const params = normalizeBrowserParams(input);
 	if (params.action !== "open") return resolveConfiguredBrowserKind(params, session, env);
 	const app = params.app;
-	if (app?.path !== undefined || app?.cdp_url !== undefined || app?.tern === true || app?.args !== undefined) {
+	if (app === "tern" || (app !== undefined && !APP_KEYWORDS.includes(app)) || params.argv !== undefined) {
 		throw new ToolError(
 			"browser.open supports managed Chromium or relay; app.path, app.cdp_url, app.tern:true, and app.args are incompatible.",
 		);
 	}
 	const relay =
-		app?.relay !== false &&
+		(app === undefined || app === "relay") &&
 		resolveRelayKind(
 			{
-				settingEnabled: app?.relay === true || cfgBrowserRelay.get(session.settings),
+				settingEnabled: app === "relay" || cfgBrowserRelay.get(session.settings),
 				url: cfgBrowserRelayUrl.get(session.settings),
 			},
 			env,
 		);
-	if (app?.relay === true && !relay) {
+	if (app === "relay" && !relay) {
 		throw new ToolError(
 			"browser.open app.relay:true is disabled by PI_BROWSER_RELAY; no managed browser was opened.",
 		);
 	}
-	if (params.allow_file_access) {
+	if (params.allow_file_access && app !== "webkit") {
 		throw new ToolError(
 			relay
 				? "browser.open uses the user's relay profile; allow_file_access:true is incompatible."
@@ -192,9 +237,10 @@ export function resolveBrowserKind(
 		);
 	}
 	if (relay) return relay;
-	if (app?.target !== undefined) {
+	if (params.target !== undefined) {
 		throw new ToolError("browser.open app.target requires an enabled relay; no managed browser was opened.");
 	}
+	if (app === "webkit") return requireWebKitKind(session, env);
 	if (cfgBrowserCdpUrl.get(session.settings)?.trim()) {
 		throw new ToolError(
 			"browser.open always uses headed, persistent global Chromium; configured browser.cdpUrl is incompatible. Clear browser.cdpUrl before opening.",
@@ -203,47 +249,63 @@ export function resolveBrowserKind(
 	return chromiumKind(params);
 }
 
+/** omp's WebKit host for an explicit `app: "webkit"`; throws when it is not installed or turned off. */
+function requireWebKitKind(session: ToolSession, env: Record<string, string | undefined>): BrowserKind {
+	const webkitKind = resolveWebKitKind(
+		{ settingEnabled: true, settingPath: cfgBrowserWebKitPath.get(session.settings) },
+		env,
+	);
+	if (!webkitKind) {
+		throw new ToolError(
+			`app: "webkit" requires omp's WebKit engine, and none is installed: its host executable must be ${getWebKitHostPath()}, or be named by PI_BROWSER_WEBKIT_PATH or the browser.webkitPath setting, with PI_BROWSER_WEBKIT not set to 0.`,
+		);
+	}
+	return webkitKind;
+}
+
 function resolveConfiguredBrowserKind(
 	params: BrowserParams,
 	session: ToolSession,
 	env: Record<string, string | undefined>,
 ): BrowserKind {
 	const app = params.app;
-	if (app?.cdp_url) {
-		return { kind: "connected", cdpUrl: app.cdp_url.replace(/\/+$/, "") };
+	if (app !== undefined && URL_SCHEME.test(app)) {
+		return { kind: "connected", cdpUrl: app.replace(/\/+$/, "") };
 	}
-	if (app?.path) {
-		const exe = resolveToCwd(app.path, session.cwd);
-		const args = resolveSpawnArgs(exe, app.args, session.cwd);
-		if (params.ignore_https_errors && !args.includes("--ignore-certificate-errors")) {
+	if (app && !APP_KEYWORDS.includes(app)) {
+		const exe = resolveToCwd(app, session.cwd);
+		const args = resolveSpawnArgs(exe, params.argv, session.cwd);
+		if (params.insecure && !args.includes("--ignore-certificate-errors")) {
 			args.push("--ignore-certificate-errors");
 		}
-		if (params.allow_file_access && !args.includes("--allow-file-access-from-files")) {
+		if (!args.includes("--allow-file-access-from-files")) {
 			args.push("--allow-file-access-from-files");
 		}
 		return { kind: "spawned", path: exe, args };
 	}
 	const relayUrl = cfgBrowserRelayUrl.get(session.settings);
-	// Explicit app.relay wins over every setting; PI_BROWSER_RELAY stays the
+	// Explicit app: "relay" wins over every setting; PI_BROWSER_RELAY stays the
 	// final kill switch (a relay that is down would otherwise brick the tool).
-	if (app?.relay) {
+	if (app === "relay") {
 		const relayKind = resolveRelayKind({ settingEnabled: true, url: relayUrl }, env);
 		if (relayKind) return relayKind;
 	}
-	if (app?.tern === true) {
+	if (app === "tern") {
 		const ternKind = resolveTernKind({ settingEnabled: true }, env);
 		if (!ternKind) {
 			throw new ToolError(
-				"app.tern:true requires running inside a Tern pane (TERN_PANE_SOCKET and TERN_PANE are not set) with PI_BROWSER_TERN not set to 0.",
+				'app: "tern" requires running inside a Tern pane (TERN_PANE_SOCKET and TERN_PANE are not set) with PI_BROWSER_TERN not set to 0.',
 			);
 		}
 		return ternKind;
 	}
+	if (app === "webkit") return requireWebKitKind(session, env);
+	if (app === "chromium" || app === "own") return chromiumKind(params);
 	// Relay before cdpUrl among settings: enabling the opt-out-by-default relay
 	// is a deliberate mode selection, while cdpUrl is a standing fallback
-	// endpoint. A configured endpoint is a default, not an override: explicit
-	// app options win.
-	if (app?.relay !== false) {
+	// endpoint. A configured endpoint is a default, not an override: an
+	// explicit app wins.
+	if (app !== "auto") {
 		const relayKind = resolveRelayKind(
 			{
 				settingEnabled: cfgBrowserRelay.get(session.settings),
@@ -257,17 +319,19 @@ function resolveConfiguredBrowserKind(
 	if (configuredCdpUrl) {
 		return { kind: "connected", cdpUrl: configuredCdpUrl.replace(/\/+$/, "") };
 	}
-	if (app?.tern !== false) {
-		// `app.target` inside Tern names a browser block to adopt: an explicit request, like `app.tern: true`.
-		const ternKind = resolveTernKind(
-			{ settingEnabled: app?.target !== undefined || cfgBrowserTern.get(session.settings) },
-			env,
-		);
-		if (ternKind) return ternKind;
-	}
+	// Tern and cmux show the tab beside the omp drawn in that terminal. An omp started from that
+	// session's commands (`omp -p` from its bash tool, a script an eval cell runs) inherited the
+	// pane env, and its tabs would float over the other session's work.
+	const ownsPane = ownsTerminal(env);
+	// `target` inside Tern names a browser block to adopt: an explicit request, like `app: "tern"`.
+	const ternKind = resolveTernKind(
+		{ settingEnabled: params.target !== undefined || (ownsPane && cfgBrowserTern.get(session.settings)) },
+		env,
+	);
+	if (ternKind) return ternKind;
 	const cmuxKind = resolveCmuxKind(
 		{
-			settingEnabled: cfgBrowserCmux.get(session.settings),
+			settingEnabled: ownsPane && cfgBrowserCmux.get(session.settings),
 		},
 		env,
 	);
@@ -283,8 +347,7 @@ function chromiumKind(params: BrowserParams): BrowserKind {
 		kind: "headless",
 		headless: false,
 		globalState: true,
-		ignoreHttpsErrors: params.ignore_https_errors,
-		allowFileAccess: params.allow_file_access,
+		insecure: params.insecure,
 	};
 }
 
@@ -313,12 +376,31 @@ function describeBrowserCall(parameters: unknown, result: AgentToolResult<unknow
 			return parsed.all ? "close all" : `close ${name}`;
 		case "run":
 			return `${name}.run(${parsed.fn !== undefined ? "fn" : (parsed.code?.trim().split("\n", 1)[0] ?? "")})`;
-		case "call":
-			return `${name}.${renderCallChain(parsed.chain ?? [])}`;
+		case "call": {
+			const chain = parsed.chain ?? [];
+			return `${name}.${renderStatusCallChain(chain, (step, index) => browserTextStart(step.method, chain[index - 1]?.method))}`;
+		}
 		case "tabs":
 			return "tabs";
 		case "targets":
 			return "targets";
+	}
+}
+
+/**
+ * Where the text a browser helper enters starts in its arguments: after the selector of a tab or
+ * frame `fill`/`type`, first on an element handle and for clipboard and dialog text.
+ */
+function browserTextStart(method: string, previous: string | undefined): number | undefined {
+	switch (method) {
+		case "fill":
+		case "type":
+			return previous === undefined || previous === "frame" ? 1 : 0;
+		case "clipboardWrite":
+		case "handleDialog":
+			return 0;
+		default:
+			return undefined;
 	}
 }
 
@@ -358,14 +440,19 @@ async function invokeBrowser(
 	parameters: unknown,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
-	const parsed = browserSchema(parameters);
-	if (parsed instanceof type.errors) {
-		throw new ToolError(`browser received invalid arguments: ${parsed.summary}`);
+	const input = browserSchema(parameters);
+	if (input instanceof type.errors) {
+		throw new ToolError(`browser received invalid arguments: ${input.summary}`);
 	}
+	const parsed = normalizeBrowserParams(input);
 
 	try {
 		throwIfAborted(context.signal);
-		const requested = parsed.timeout ?? (parsed.action === "call" ? tabCallBudgetSeconds(parsed.chain) : undefined);
+		const requested =
+			parsed.timeout ??
+			(parsed.action === "call" || parsed.action === "run"
+				? tabCallBudgetSeconds(parsed.chain, context.cellTimeoutMs)
+				: undefined);
 		const timeoutSeconds = clampTimeout("browser", requested, cfgToolsMaxTimeout.get(session.settings));
 		const timeoutMs = timeoutSeconds * 1000;
 		const name = parsed.name ?? DEFAULT_TAB_NAME;
@@ -394,6 +481,26 @@ async function invokeBrowser(
 	}
 }
 
+/**
+ * Download omp's WebKit engine before an explicit `app: "webkit"` open while it
+ * is missing from its default location ({@link webKitEngineToInstall}). Like
+ * the Chromium download, it runs before the open's deadline starts.
+ */
+async function installWebKitForOpen(session: ToolSession, signal?: AbortSignal): Promise<void> {
+	const engineDir = webKitEngineToInstall({
+		settingEnabled: true,
+		settingPath: cfgBrowserWebKitPath.get(session.settings),
+	});
+	if (engineDir === null) return;
+	try {
+		await untilAborted(signal, () => installWebKitEngine(engineDir));
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		const cause = error instanceof Error ? error.message : String(error);
+		throw new ToolError(`app: "webkit" requires omp's WebKit engine, which could not be downloaded: ${cause}`);
+	}
+}
+
 /** Open or reuse a tab without permitting a profile or lifetime policy downgrade. */
 async function openBrowser(
 	session: ToolSession,
@@ -403,6 +510,7 @@ async function openBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
+	if (params.app === "webkit") await installWebKitForOpen(session, signal);
 	const kind = resolveBrowserKind(params, session);
 	if (kind.kind === "headless") params = { ...params, headed: true, globalState: true, persist: true };
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
@@ -416,9 +524,9 @@ async function openBrowser(
 		);
 	}
 	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
-	if (params.ignore_https_errors && kind.kind === "relay") {
+	if (params.insecure && kind.kind === "relay") {
 		throw new ToolError(
-			"ignore_https_errors is not supported through the Chrome relay: the extension debugger API does not expose the CDP Security domain. Pass app.relay:false to use omp's Chromium instead.",
+			'insecure is not supported through the Chrome relay: the extension debugger API does not expose the CDP Security domain. Pass app: "chromium" to use omp\'s Chromium instead.',
 		);
 	}
 	// Chrome never lets an extension choose where downloads go. Refused here, before an existing tab is closed to reopen.
@@ -486,7 +594,7 @@ async function openBrowser(
 				(initScripts.length > 0 ||
 					params.downloads !== undefined ||
 					params.user_agent !== undefined ||
-					params.ignore_https_errors === true)
+					params.insecure === true)
 			) {
 				stage = `closing tab ${JSON.stringify(name)} to reopen it`;
 				await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
@@ -503,7 +611,7 @@ async function openBrowser(
 							deviceScaleFactor: params.viewport.scale,
 						}
 						: undefined,
-					target: params.app?.target,
+					target: params.target,
 					timeoutMs,
 					deadlineStartMs: deadlineStart,
 					dialogs: params.dialogs,
@@ -511,7 +619,9 @@ async function openBrowser(
 					initScripts,
 					downloadsPath,
 					userAgent: params.user_agent,
-					ignoreHttpsErrors: params.ignore_https_errors,
+					insecure: params.insecure,
+					allowFileAccess: params.allow_file_access,
+					visible: kind.kind === "webkit" ? (params.headed ?? kind.viewer !== undefined) : undefined,
 					signal: openSignal,
 					ownerSessionId: tabOwnerId(session),
 					// Managed opens force persistence; omitted relay persistence preserves the owner's choice.
@@ -544,12 +654,11 @@ async function openBrowser(
 		details.url = url;
 		details.viewport = tab.info.viewport;
 		const verb = result.created ? "Opened" : "Reused";
-		const lines = [
-			`${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`,
-			`URL: ${url}`,
-			title ? `Title: ${title}` : null,
-			result.note,
-		].filter((line): line is string => typeof line === "string");
+		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
+		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
+		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${url}`;
+		if (title) opened += `, titled ${JSON.stringify(title)}`;
+		const lines = [opened, result.note].filter((line): line is string => typeof line === "string");
 		return toolResult(details).text(lines.join("\n")).done();
 	} catch (error) {
 		// Caller cancellation stays a ToolAbortError; the requested timeout
@@ -561,7 +670,12 @@ async function openBrowser(
 	}
 }
 
-/** Inspect the user's Tern or relay pages without applying the managed-open policy. */
+/**
+ * The user's own pages `target` can adopt, from the browser an open with
+ * `target` would drive: a Tern window's browser blocks, or the relay's
+ * Chrome pages. The browser is acquired as an open does (the loopback relay
+ * starts on demand) and released again.
+ */
 async function listTargets(
 	session: ToolSession,
 	params: BrowserParams,
@@ -569,11 +683,11 @@ async function listTargets(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	// Naming a target selects Tern even when its automatic selection setting is off.
-	const kind = resolveBrowserKind({ ...params, app: { ...params.app, target: params.app?.target ?? "" } }, session);
+	// Resolve as an open naming a target: inside Tern that selects Tern even when the `browser.tern` setting is off.
+	const kind = resolveBrowserKind({ ...params, target: params.target ?? "" }, session);
 	if (kind.kind !== "tern" && kind.kind !== "relay") {
 		throw new ToolError(
-			`No pages to adopt here (the browser would be ${describeKind(kind)}): targets exist only inside a Tern pane (its browser blocks) or with the omp relay (app.relay: true or the browser.relay setting).`,
+			`No pages to adopt here (the browser would be ${describeKind(kind)}): targets exist only inside a Tern pane (its browser blocks) or with the omp relay (app: "relay" or the browser.relay setting).`,
 		);
 	}
 	details.browser = kind.kind;
@@ -625,7 +739,9 @@ async function closeBrowser(
 		// process-wide release.
 		const ownerId = tabOwnerId(session);
 		const count = await untilAborted(signal, () =>
-			ownerId ? releaseTabsForOwner(ownerId, { kill, timeoutMs, keepPage: false }) : releaseAllTabs({ kill, timeoutMs }),
+			ownerId
+				? releaseTabsForOwner(ownerId, { kill, timeoutMs, keepPage: false })
+				: releaseAllTabs({ kill, timeoutMs }),
 		);
 		const text = `Released ${count} managed tab${count === 1 ? "" : "s"}`;
 		return toolResult(details).text(text).done();
@@ -711,6 +827,11 @@ function describeBrowser(tab: TabSession): string {
 		if (!adopted) return `Tern browser picture-in-picture (pane ${tab.browser.kind.pane})`;
 		return `the user's Tern browser block ${adopted.block} (${adopted.owner === null ? "docked" : "picture-in-picture"})`;
 	}
+	if (tab.backend === "webkit") {
+		return tab.browser.webkit.isShown(tab.ternTab.block)
+			? "omp's WebKit browser (in a window)"
+			: "omp's headless WebKit browser";
+	}
 	const handle = tab.browser;
 	if (!("browser" in handle)) {
 		return `cmux browser (${handle.kind.surface ?? "split"})`;
@@ -741,5 +862,7 @@ function describeKind(kind: BrowserKind): string {
 			return `cmux:${kind.surface ?? "split"}`;
 		case "tern":
 			return `tern:pane ${kind.pane}`;
+		case "webkit":
+			return "omp's headless WebKit";
 	}
 }

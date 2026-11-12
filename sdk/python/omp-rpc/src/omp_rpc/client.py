@@ -1769,13 +1769,10 @@ class RpcClient(WireClient):
         def wire_item(
             content: str,
             status: TodoStatus,
-            blocker: object,
             details: object,
             notes: object,
         ) -> JsonObject:
             item: JsonObject = {"content": content, "status": status}
-            if isinstance(blocker, str):
-                item["blocker"] = blocker
             if isinstance(details, str):
                 item["details"] = details
             if isinstance(notes, str):
@@ -1791,7 +1788,7 @@ class RpcClient(WireClient):
             if isinstance(seed, TodoItem):
                 if seed.status not in _TODO_STATUS_VALUES:
                     raise RpcError(f"Unsupported todo status: {seed.status}")
-                return wire_item(seed.content, seed.status, seed.blocker, seed.details, seed.notes)
+                return wire_item(seed.content, seed.status, seed.details, seed.notes)
 
             content = seed.get("content")
             if not isinstance(content, str) or not content.strip():
@@ -1804,9 +1801,7 @@ class RpcClient(WireClient):
                 status: TodoStatus = cast(TodoStatus, raw_status)
             else:
                 status = "pending"
-            return wire_item(
-                content, status, seed.get("blocker"), seed.get("details"), seed.get("notes")
-            )
+            return wire_item(content, status, seed.get("details"), seed.get("notes"))
 
         def is_phase_seed(seed: TodoSeed | TodoPhaseSeed) -> bool:
             if isinstance(seed, TodoPhase):

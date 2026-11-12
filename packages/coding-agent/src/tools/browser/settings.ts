@@ -12,7 +12,7 @@ export const cfgBrowserEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Browser",
-		description: "Enable the browser eval prelude for scripted Chromium automation (Puppeteer)",
+		description: "Enable the browser eval prelude for scripted browser automation",
 	},
 });
 
@@ -79,6 +79,22 @@ export const cfgBrowserTern = register({
 		label: "Tern Browser",
 		description:
 			"Enable Tern target inspection inside a Tern pane. Managed opens always use visible global Chromium; they cannot adopt external targets.",
+	},
+});
+
+// Keep saved configurations readable; managed opens never switch to WebKit automatically.
+register({ id: "browser.webkit", type: "boolean", default: true });
+
+export const cfgBrowserWebKitPath = register({
+	id: "browser.webkitPath",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser WebKit Path",
+		description:
+			"omp's WebKit engine for explicit app \"webkit\" opens: its host executable, or an ABKit engine directory (which holds it as ABHost; ABHost.exe on Windows). If unset, omp runs the installed engine, ~/.o2/lib/abkit/ABHost (ABHost.exe on Windows). Supports ~. PI_BROWSER_WEBKIT_PATH overrides it.",
 	},
 });
 

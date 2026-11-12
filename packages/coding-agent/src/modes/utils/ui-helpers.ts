@@ -71,6 +71,7 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import type {
 	CompactionQueuedMessage,
 	InteractiveModeContext,
+	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ShowStatusOptions,
 } from "../../modes/types";
@@ -116,12 +117,6 @@ import {
 	cfgTerminalShowImages,
 } from "../settings";
 import { cfgReadToolResultPreview } from "../../tools/settings";
-
-interface RenderInitialMessagesOptions {
-	preserveExistingChat?: boolean;
-	clearTerminalHistory?: boolean;
-	previousTranscript?: SessionContext;
-}
 
 const TRANSCRIPT_RENDER_CHUNK_MESSAGES = 32;
 const TRANSCRIPT_RENDER_CHUNK_MS = 8;
@@ -256,7 +251,7 @@ export class UiHelpers {
 	/** The text renderer set changed while a replay was in flight; the commit retires stale scrollback. */
 	#textRendererSetChangedDuringReplay = false;
 
-	constructor(private ctx: InteractiveModeContext) {}
+	constructor(private ctx: InteractiveModeContext) { }
 
 	/**
 	 * Show a status message in the chat.
@@ -273,7 +268,7 @@ export class UiHelpers {
 		// Resolve the dim color lazily so a later theme change re-shapes the line
 		// instead of leaving the palette that was active when it was presented.
 		const styleFn = useDim ? (t: string) => theme.fg("dim", t) : undefined;
-		const notice = { styleFn, toast: options?.toast };
+		const notice = { styleFn, toast: options?.toast, action: options?.action };
 
 		if (last && last === this.ctx.lastStatus) {
 			if (this.ctx.lastStatus.message !== message) {
@@ -475,10 +470,10 @@ export class UiHelpers {
 					cached instanceof AssistantMessageComponent
 						? cached
 						: createAssistantMessageComponent(
-								this.ctx,
-								splitAssistantMessageToolTimeline(message).beforeTools,
-								getAssistantMessageLinkTargets(this.ctx),
-							);
+							this.ctx,
+							splitAssistantMessageToolTimeline(message).beforeTools,
+							getAssistantMessageLinkTargets(this.ctx),
+						);
 				if (cached !== assistantComponent) {
 					this.ctx.transcriptMessageComponents.set(message, assistantComponent);
 				}
@@ -505,7 +500,7 @@ export class UiHelpers {
 	 */
 	renderSessionContext(sessionContext: SessionContext, options: RenderSessionContextOptions = {}): void {
 		const steps = this.#renderSessionContextSteps(sessionContext, options);
-		while (!steps.next().done) {}
+		while (!steps.next().done) { }
 	}
 
 	/** Build a session context in bounded chunks so terminal input runs between event-loop turns. */
@@ -769,10 +764,10 @@ export class UiHelpers {
 					const rawInput = content.customWireName !== undefined;
 					const renderArgs = partialJson
 						? decodeStreamedToolArgs(partialJson, {
-								rawInput,
-								fullArgs: content.arguments,
-								streamingStringKeys: streamingStringKeysForTool(renderToolName, rawInput),
-							})
+							rawInput,
+							fullArgs: content.arguments,
+							streamingStringKeys: streamingStringKeysForTool(renderToolName, rawInput),
+						})
 						: content.arguments;
 					const component = createToolCallBlock(this.ctx, {
 						name: renderToolName,
@@ -1239,7 +1234,10 @@ export class UiHelpers {
 			const current = this.ctx.viewSession.buildTranscriptSessionContext({
 				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
 			});
-			if (this.#patchTranscriptTail(options.previousTranscript, current)) return Promise.resolve();
+			if (this.#patchTranscriptTail(options.previousTranscript, current)) {
+				options.onCommit?.(current);
+				return Promise.resolve();
+			}
 		}
 		const generation = ++this.#replayGeneration;
 		// Close the display gate at request time, not when the queued replay starts:
@@ -1258,7 +1256,7 @@ export class UiHelpers {
 			.finally(() => {
 				this.#replaysInFlight--;
 			});
-		this.#replayTail = run.catch(() => {});
+		this.#replayTail = run.catch(() => { });
 		return run;
 	}
 
@@ -1384,6 +1382,7 @@ export class UiHelpers {
 				}
 			}
 			committed = true;
+			options.onCommit?.(context);
 
 			// Show compaction info if session was compacted.
 			const allEntries = this.ctx.viewSession.sessionManager.getEntries();
@@ -1623,8 +1622,7 @@ export class UiHelpers {
 		const reportFailure = (count: number, error: unknown) => {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
-				`Failed to send queued message${count > 1 ? "s" : ""}: ${
-					error instanceof Error ? error.message : String(error)
+				`Failed to send queued message${count > 1 ? "s" : ""}: ${error instanceof Error ? error.message : String(error)
 				}`,
 			);
 		};
@@ -1731,14 +1729,14 @@ export class UiHelpers {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				promptPromise = built
 					? this.ctx.session
-							.promptCustomMessage(built.message, {
-								...built.options,
-								onPromptQueued: onFirstQueued,
-								onPromptAdmitted: onFirstAdmitted,
-							})
-							.then(sent => {
-								if (sent === false) onFirstDropped();
-							}, onFirstFailed)
+						.promptCustomMessage(built.message, {
+							...built.options,
+							onPromptQueued: onFirstQueued,
+							onPromptAdmitted: onFirstAdmitted,
+						})
+						.then(sent => {
+							if (sent === false) onFirstDropped();
+						}, onFirstFailed)
 					: Promise.resolve();
 			} else {
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(first.text, first.images?.length ?? 0);

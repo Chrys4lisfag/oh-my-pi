@@ -5,7 +5,7 @@ Drive Chromium tabs from JavaScript or Python Eval with `browser`. Managed opens
 - JavaScript: `await browser.open(options)` returns a `BrowserTab`; `browser.tab(name)` returns an existing handle; `await browser.tabs()` lists managed tabs; `await browser.targets({app?})` inspects the user's Tern or relay pages without adopting them; `await browser.close(options)` releases tabs.
 - Python: `await browser.open(name=…, url=…)`, synchronous `browser.tab(name)`, `await browser.tabs()`, `await browser.targets(app=…)`, and `await browser.close(name=…)`. Python methods accept keyword arguments.
 - `targets` options: `app`, `timeout`. Inspect relay pages with `app: {relay: true}`; returns `{target, title, url, shown?, docked?, driven?, tab?}`. Adopt a returned relay target with `open({name, app:{relay:true,target}})`; omit `url` to keep its current page.
-- `open` options: `name`, `url`, `app`, `viewport`, `wait_until`, `dialogs`, `allowed_domains`, `init_scripts`, `downloads`, `user_agent`, `ignore_https_errors`, `allow_file_access`, `headed`, `globalState`, `timeout`, `persist`.
+- `open` options: `name`, `url`, `app`, `viewport`, `wait_until`, `dialogs`, `allowed_domains`, `init_scripts`, `downloads`, `user_agent`, `insecure`, `allow_file_access`, `headed`, `globalState`, `timeout`, `persist`.
 - `close` options: `name`, `all`, `kill`, `timeout`.
 - `open`, `close`, and `run` take `timeout` in seconds (default 30, capped by `tools.maxTimeout` when set, clamped to 1–300); `waitFor*` helpers take `timeout` in milliseconds.
 - Direct tab helpers:
@@ -46,14 +46,23 @@ Browser policy:
 - Persistent cookies, localStorage, IndexedDB, and other persistent site data are shared across projects and sessions in OMP's headed global profile, not your personal Chrome profile. The global browser stays running without clients and uses Chromium's normal session restoration after restart; sites can still expire or revoke logins. No `saveState`/`loadState` call is required. Existing project and hidden profile data is never imported or copied.
 - The headed browser uses its native password manager and OS credential store. A broker-owned companion flushes cookie changes while the browser runs (cookie-response triggers plus a one-second timer), even without agent clients. This does not guarantee zero loss for writes racing a crash; no plaintext cookie snapshots are written.
 - For relay control, inspect `browser.targets({app:{relay:true}})` then use its exact target with `browser.open({name,app:{relay:true,target}})`. Relay failure NEVER silently opens managed Chromium. `PI_BROWSER_RELAY=0` disables relay control.
-- `open` rejects `app.path`, `app.args`, `app.cdp_url`, and `app.tern:true`; `app.target` requires relay selection. Clear configured `browser.cdpUrl` for managed opens. `app.tern:false` is accepted.
-- `allow_file_access:true` is incompatible with managed and relay opens. `ignore_https_errors` applies per managed tab through CDP and is refused through the relay; relay opens also refuse `downloads` because Chrome chooses its download folder. Failed persistent-profile acquisition never falls back to temporary or project storage.
+- `open` rejects `app.path`, `app.args`, `app.cdp_url`, and `app.tern:true`; explicit `app: "webkit"` selects omp WebKit, while `app.target` requires relay selection. Clear configured `browser.cdpUrl` for managed opens. `app.tern:false` is accepted.
+- `allow_file_access:true` is incompatible with managed and relay opens; explicit `app: "webkit"` enables it for WebKit pages. `insecure` applies per managed tab through CDP and is refused through the relay; relay opens also refuse `downloads` because Chrome chooses its download folder. Failed persistent-profile acquisition never falls back to temporary or project storage.
 - Reopening a named tab in a different browser/profile is rejected: explicitly close it first or use another name. Reopening the same global headed tab restores `persist:true`, even when another session created it.
 - Managed pages survive settle, idle close, session disposal, and process exit; explicit close closes their page without clearing site data. Borrowed relay tabs detach on close without closing the user's tab. NEVER log out or clear storage without authorization.
 - `targets` retains Tern inspection, but Tern opens are not supported by this policy. Listing a page alone does not authorize changing it; follow the user's requested scope.
 - A relay open without `app.target` opens omp's own background tab (an outdated extension selects it instead); `url` navigates that tab. A target borrows an existing page. Never navigate a borrowed page without authorization.
 {{#if linux}}
-- On Linux under X11, Chrome 150 and later brings its window to the front when a mouse or touch press lands in the tab a window shows (the relay's `browser.targets()` marks it `shown`) while another window is in front, and what the user types next goes to that page. Presses: `click`, `dblclick`, `tap`, `drag`, `mouseDown`, `clickAt`, `check`/`uncheck` unless the element is already in the requested state (one that refuses the change still presses; unchecking a native radio does not press), and `uploadFile` on anything but an `<input type=file>`. Keys (`type`, `fill`, `press`), `focus`, `select`, `hover`, scrolling and screenshots are not presses, and a tab its window is not showing never comes forward. There, when the user must keep their app in front, use those on a shown tab instead: `focus()` then `press("Enter")` for a button, `press("Space")` for a checkbox, `uploadFile` on the file input itself. A control that opens a new tab or popup may still bring Chrome forward, however it is activated.
+- On Linux under X11, Chrome 150 and later raises its window, taking the user's next keystrokes,
+  when a mouse or touch press lands in a tab its window shows (`shown` in the relay's `browser.targets()`) while another window is in front.
+  - Presses: `click`, `dblclick`, `tap`, `drag`, `mouseDown`, `clickAt`,
+    `check`/`uncheck` unless already in the requested state (a refused change still presses; unchecking a native radio does not),
+    `uploadFile` on anything but an `<input type=file>`.
+  - A control that opens a new tab or popup may raise Chrome however it is activated.
+  - Not presses: keys (`type`, `fill`, `press`), `focus`, `select`, `hover`, scrolling, screenshots.
+  - A tab its window is not showing never comes forward.
+  - When the user must keep their app in front, on a shown tab use
+    `focus()` then `press("Enter")` for a button, `press("Space")` for a checkbox, `uploadFile` on the file input itself.
 {{/if}}
 - `browser.close({all:true})` releases only your agent's tabs, not other agents' tabs. Relay pages omp opened close on owner disposal unless `persist:true` leaves them for the user; explicit close still closes owned pages. Relay pages are never auto-frozen or idle-closed. `kill:true` never terminates borrowed browser processes.
  </instruction>
@@ -79,6 +88,10 @@ await tab.close()
 <critical>
 - MUST open a tab before direct use; `browser.tab(name)` does not open one.
 - Default to `tab.observe()`; use screenshots for visual confirmation.
+- Report a step as done only when the page did it.
+- NEVER alter the page with scripts to make a step look done (inserting controls, writing app state, revealing hidden elements).
+- When a step cannot be done through the page, say so.
+- When the user asks you to change the page with a script, do it.
 - `tab.run` has full Bun/Node and tool-bridge access; it is not sandboxed.
 - Managed opens enforce visible/global/persistent state. Relay opens use existing user-browser state; NEVER substitute a fresh managed window for a failed relay.
 </critical>

@@ -61,6 +61,8 @@ function makeSession(): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
+			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
+			"browser.webkit": false,
 			"browser.enabled": true,
 			"browser.headless": true,
 		}),
@@ -360,7 +362,7 @@ describe("pickElectronTarget", () => {
 
 	test("rejects websocket cdp_url values with an actionable diagnostic", () => {
 		expect(() => normalizeConnectedCdpUrl("ws://127.0.0.1:9222/devtools/browser/id")).toThrow(
-			"browser app.cdp_url must be the HTTP CDP discovery endpoint",
+			"browser app CDP URL must be the HTTP CDP discovery endpoint",
 		);
 		expect(normalizeConnectedCdpUrl("http://127.0.0.1:9222/")).toBe("http://127.0.0.1:9222");
 	});
@@ -517,6 +519,8 @@ describe("pickElectronTarget", () => {
 				"--no-default-browser-check",
 				"--use-mock-keychain",
 				"--password-store=basic",
+				// `open` always adds this to a spawned app; without it the open keys a second browser.
+				"--allow-file-access-from-files",
 				...RENDERER_PRIORITY_ARGS,
 			];
 			const child = Bun.spawn(
@@ -604,6 +608,8 @@ describe("pickElectronTarget", () => {
 				"--no-first-run",
 				"--use-mock-keychain",
 				"--password-store=basic",
+				// `open` always adds this to a spawned app; without it the open keys a second browser.
+				"--allow-file-access-from-files",
 				...RENDERER_PRIORITY_ARGS,
 				`--user-data-dir=${profile}`,
 			];
