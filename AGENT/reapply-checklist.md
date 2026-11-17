@@ -512,6 +512,16 @@ git grep -n "DEFAULT_QUOTA_EXHAUSTED_BACKOFF_MS" packages/ai/src/error/rate-limi
 git grep -n "refusalModelsTried" packages/coding-agent/src/advisor/runtime.ts
 git grep -n "noMcp" packages/coding-agent/src/cli/args.ts packages/coding-agent/src/cli/flag-tables.ts
 git grep -n "getDbBusyTimeoutMs" packages/coding-agent/src/commit/conventional/cache.ts packages/metaharness/src/tb/store.ts
+git grep -n "clearRetryFallbackToPrimary\|clearRetryFallback" packages/coding-agent/src/session packages/coding-agent/src/slash-commands/builtin-providers.ts
+git grep -n "retryFallback\|#findEphemeralFallbackCandidate" packages/coding-agent/src/session/agent-session.ts packages/coding-agent/src/session/btw-turn.ts
+git grep -n "includeInactiveTools" packages/agent/src/agent.ts
+git grep -n "nonStreaming" packages/catalog/src/types.ts packages/catalog/src/compat/resolve.ts packages/ai/src/providers/anthropic.ts
+git grep -n "createJournalGuard" packages/coding-agent/src/session
+git grep -n "isMcpToolAllowed\|isMcpServerAllowed" packages/coding-agent/src
+git grep -n "isSkillAvailable\|hideKeywords" packages/coding-agent/src/extensibility
+git grep -n "previousTranscript" packages/coding-agent/src/modes/utils/ui-helpers.ts
+git grep -n "editable" packages/tui/src/prompt/queued-messages.ts packages/coding-agent/src/modes/utils/ui-helpers.ts
+git grep -n "providerPolicy.guardStream" packages/coding-agent/src/sdk.ts packages/coding-agent/src/session/agent-session.ts
 ```
 
 Interpret the `resource.?exhausted` result carefully: the fork contract requires that
