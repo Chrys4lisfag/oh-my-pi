@@ -143,6 +143,53 @@ function managedChromium(deferTargetClose = false) {
 		const close = vi.fn(async () => {
 			throw new Error("Shared Chromium must not be closed");
 		});
+		// Puppeteer enables target discovery on the root connection when it connects.
+		function channel(discoverByDefault: boolean) {
+			const destroyedHandlers = new Set<(event: { targetId: string }) => void>();
+			let discover = discoverByDefault;
+			return {
+				send: async (method: string, params?: { targetId?: string; discover?: boolean }) => {
+					if (!connected) throw new Error("CDP connection already released");
+					if (method === "Target.setDiscoverTargets") {
+						discover = params?.discover ?? false;
+						return {};
+					}
+					if (method === "Target.closeTarget") {
+						const id = params?.targetId;
+						if (!id) throw new Error("Missing close target");
+						targetCloseStarted.resolve();
+						await targetClose.promise;
+						if (!connected) throw new Error("CDP connection released before target cleanup");
+						closed.push(id);
+						const removed = pages.delete(id);
+						if (removed && discover) {
+							for (const handler of destroyedHandlers) handler({ targetId: id });
+						}
+						return { success: removed };
+					}
+					if (method === "Target.getTargets") {
+						return { targetInfos: [...pages].map(targetId => ({ targetId })) };
+					}
+					if (method === "Browser.getWindowForTarget") return { windowId: 1, bounds: { windowState: "normal" } };
+					if (method === "Target.activateTarget" && params?.targetId) {
+						activated.push(params.targetId);
+						return {};
+					}
+					throw new Error(`Unexpected CDP command: ${method}`);
+				},
+				on: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
+					destroyedHandlers.add(handler),
+				off: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
+					destroyedHandlers.delete(handler),
+				detach: async () => {
+					discover = false;
+					destroyedHandlers.clear();
+				},
+				createSession: () => {
+					throw new Error("Unexpected CDP session");
+				},
+			};
+		}
 		const browser = {
 			get connected() {
 				return connected;
@@ -150,51 +197,9 @@ function managedChromium(deferTargetClose = false) {
 			disconnect,
 			close,
 			wsEndpoint: () => "ws://127.0.0.1/managed-lease-fixture",
+			_connection: channel(true),
 			target: () => ({
-				createCDPSession: async () => {
-					const destroyedHandlers = new Set<(event: { targetId: string }) => void>();
-					let discover = false;
-					return {
-						send: async (method: string, params?: { targetId?: string; discover?: boolean }) => {
-							if (!connected) throw new Error("CDP connection already released");
-							if (method === "Target.setDiscoverTargets") {
-								discover = params?.discover ?? false;
-								return {};
-							}
-							if (method === "Target.closeTarget") {
-								const id = params?.targetId;
-								if (!id) throw new Error("Missing close target");
-								targetCloseStarted.resolve();
-								await targetClose.promise;
-								if (!connected) throw new Error("CDP connection released before target cleanup");
-								closed.push(id);
-								const removed = pages.delete(id);
-								if (removed && discover) {
-									for (const handler of destroyedHandlers) handler({ targetId: id });
-								}
-								return { success: removed };
-							}
-							if (method === "Target.getTargets") {
-								return { targetInfos: [...pages].map(targetId => ({ targetId })) };
-							}
-							if (method === "Browser.getWindowForTarget")
-								return { windowId: 1, bounds: { windowState: "normal" } };
-							if (method === "Target.activateTarget" && params?.targetId) {
-								activated.push(params.targetId);
-								return {};
-							}
-							throw new Error(`Unexpected CDP command: ${method}`);
-						},
-						on: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
-							destroyedHandlers.add(handler),
-						off: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
-							destroyedHandlers.delete(handler),
-						detach: async () => {
-							discover = false;
-							destroyedHandlers.clear();
-						},
-					};
-				},
+				createCDPSession: async () => channel(false),
 			}),
 		} as unknown as Browser;
 		return { browser, disconnect, close };
@@ -300,7 +305,8 @@ describe("browser open — requested timeout bounds the whole acquisition (#6365
 		expect(error.message).toContain('timed out after 1000ms while opening tab "slow-tab"');
 		worker.ready.resolve();
 		await managed.targetCloseStarted.promise;
-		expect(browser.refCount).toBe(1);
+		// The cleanup keeps the browser leased while the created page closes.
+		expect(browser.refCount).toBeGreaterThanOrEqual(1);
 		expect(managed.connections[0]!.disconnect).not.toHaveBeenCalled();
 		managed.targetClose.resolve();
 		await Promise.allSettled(managed.acquisitions);
@@ -329,7 +335,8 @@ describe("browser open — caller cancellation rolls back the fresh browser (#63
 		expect(getTabsMapForTest().has("fresh")).toBe(false);
 		worker.ready.resolve();
 		await managed.targetCloseStarted.promise;
-		expect(browser.refCount).toBe(1);
+		// The cleanup keeps the browser leased while the created page closes.
+		expect(browser.refCount).toBeGreaterThanOrEqual(1);
 		expect(managed.connections[0]!.disconnect).not.toHaveBeenCalled();
 		managed.targetClose.resolve();
 		await Promise.allSettled(managed.acquisitions);

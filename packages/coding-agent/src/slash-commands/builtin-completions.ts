@@ -316,9 +316,12 @@ export function buildModelSelectorCompletions(
 					getError: () => runtime.ctx.viewSession.modelRegistry.getError(),
 					getAll: kind => runtime.ctx.viewSession.modelRegistry.getAll(kind),
 					getAvailable: kind => runtime.ctx.viewSession.modelRegistry.getAvailable(kind),
+					retryUnavailableDiscovery: () => runtime.ctx.viewSession.modelRegistry.retryUnavailableDiscovery(),
 				},
 				scopedModels: () => runtime.ctx.viewSession.scopedModels.map(entry => entry.model),
 			});
+			// Later keystrokes list whatever a retry of failed provider discovery recovers.
+			void rankModels.retryDiscovery?.();
 			for (const { selector, model } of rankModels(query)) {
 				matches.push({ value: `${selector}${suffix} `, label: selector, description: model.name });
 			}

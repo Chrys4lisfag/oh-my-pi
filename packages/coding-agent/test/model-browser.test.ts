@@ -94,7 +94,12 @@ describe("session provider policy browser source", () => {
 		const allowed = () => models.filter(model => !forbidden.includes(model.provider));
 		const candidates = createModelMentionSource({
 			source: createModelBrowserSource(Settings.isolated({}), undefined, () => forbidden),
-			registry: { getError: () => undefined, getAvailable: allowed, getAll: allowed },
+			registry: {
+				getError: () => undefined,
+				getAvailable: allowed,
+				getAll: allowed,
+				retryUnavailableDiscovery: () => undefined,
+			},
 			scopedModels: () => [],
 		});
 		expect(candidates("example")).toHaveLength(2);
@@ -173,7 +178,12 @@ describe("createModelMentionSource", () => {
 		const settings = Settings.isolated({ modelRoles: { default: "b/example-2" } });
 		const candidates = createModelMentionSource({
 			source: createModelBrowserSource(settings),
-			registry: { getError: () => undefined, getAvailable: () => [...available], getAll: () => [...available] },
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [...available],
+				getAll: () => [...available],
+				retryUnavailableDiscovery: () => undefined,
+			},
 			scopedModels: () => [],
 		});
 		const selectors = (query: string) => candidates(query).map(item => item.selector);
@@ -205,7 +215,12 @@ describe("createModelMentionSource", () => {
 		const glmMax = makeModel("a", "glm:max");
 		const candidates = createModelMentionSource({
 			source: createModelBrowserSource(Settings.isolated()),
-			registry: { getError: () => undefined, getAvailable: () => [glm, glmMax], getAll: () => [glm, glmMax] },
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [glm, glmMax],
+				getAll: () => [glm, glmMax],
+				retryUnavailableDiscovery: () => undefined,
+			},
 			scopedModels: () => [glm],
 		});
 

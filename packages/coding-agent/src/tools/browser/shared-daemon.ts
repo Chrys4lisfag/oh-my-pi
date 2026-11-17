@@ -66,6 +66,8 @@ const PROBE_STALLED = "Shared browser probe did not settle";
 /** Broker-owned browser endpoint one omp process can attach to. */
 export interface SharedBrowserEndpoint {
 	wsEndpoint: string;
+	/** The broker-launched Chrome's process, which owns its windows on screen. */
+	pid?: number;
 	daemonName: string;
 	/** Canonical broker scope: project directory or global service directory. */
 	projectDir: string;
@@ -275,7 +277,7 @@ async function adoptOrStart(
 		const wsEndpoint = wsEndpointOf(settled);
 		if (wsEndpoint && (await probeEndpoint(wsEndpoint))) {
 			if (globalState && !settled?.persist) await persistGlobalBrowser(client, name, signal);
-			return { wsEndpoint, daemonName: name, projectDir: client.projectDir, runtimeDir };
+			return { wsEndpoint, pid: settled?.pid, daemonName: name, projectDir: client.projectDir, runtimeDir };
 		}
 		// Live record but unreachable Chrome (wedged, or readiness never
 		// matched): replace it rather than handing out a dead endpoint.
@@ -310,7 +312,7 @@ async function adoptOrStart(
 		if (started.op !== "start") return undefined;
 		const wsEndpoint = started.readyTimedOut ? undefined : wsEndpointOf(started.daemon);
 		if (wsEndpoint && (await probeEndpoint(wsEndpoint))) {
-			return { wsEndpoint, daemonName: name, projectDir: client.projectDir, runtimeDir };
+			return { wsEndpoint, pid: started.daemon.pid, daemonName: name, projectDir: client.projectDir, runtimeDir };
 		}
 		await stopQuietly(client, name, "Shared browser", signal);
 	} catch (error) {

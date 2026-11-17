@@ -38,7 +38,7 @@ export const cfgBrowserRelay = register({
 		group: "Grep & Browser",
 		label: "Browser Relay",
 		description:
-			"Control existing Chrome tabs through the browser relay extension. app.relay:false selects managed Chromium instead.",
+			'Control existing Chrome tabs through the omp browser relay extension. Install the extension once (`omp browser-relay install`); the relay server auto-starts when the browser prelude needs it. Takes precedence over Browser CDP URL; set PI_BROWSER_RELAY=0 or PI_BROWSER_RELAY=1 to override. Subagents skip it unless an open passes app: "relay". app.relay:false selects managed Chromium instead.',
 	},
 });
 
@@ -65,7 +65,8 @@ export const cfgBrowserCmux = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "cmux Browser",
-		description: "Enable cmux backend selection for inspection. Managed opens always use visible global Chromium.",
+		description:
+			"Enable cmux backend selection for inspection when a cmux socket is available (not for subagents). Set PI_BROWSER_CMUX=0 or PI_BROWSER_CMUX=1 to override. Managed opens always use visible global Chromium.",
 	},
 });
 
@@ -78,7 +79,7 @@ export const cfgBrowserTern = register({
 		group: "Grep & Browser",
 		label: "Tern Browser",
 		description:
-			"Enable Tern target inspection inside a Tern pane. Managed opens always use visible global Chromium; they cannot adopt external targets.",
+			"Enable Tern target inspection inside a Tern pane. Set PI_BROWSER_TERN=0 or PI_BROWSER_TERN=1 to override. Managed opens always use visible global Chromium; they cannot adopt external targets.",
 	},
 });
 

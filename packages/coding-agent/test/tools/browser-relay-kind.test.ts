@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { DEFAULT_RELAY_URL, resolveBrowserKind, resolveRelayKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import {
+	createBrowserPrelude,
+	DEFAULT_RELAY_URL,
+	resolveBrowserKind,
+	resolveRelayKind,
+} from "@oh-my-pi/pi-coding-agent/tools/browser";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 
 describe("resolveRelayKind", () => {
@@ -123,5 +128,78 @@ describe("browser open relay selection", () => {
 		expect(() =>
 			resolveBrowserKind({ action: "open", app: { relay: true }, allow_file_access: true }, session(), {}),
 		).toThrow(/user's relay profile; allow_file_access:true is incompatible/);
+	});
+});
+
+describe("resolveBrowserKind in a subagent", () => {
+	const subagent = (settings: Record<string, unknown>, taskDepth = 1): ToolSession =>
+		({
+			cwd: process.cwd(),
+			hasUI: false,
+			taskDepth,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(settings),
+		}) as ToolSession;
+	const pane = {
+		TERN_PANE_SOCKET: "/tmp/tern.sock",
+		TERN_PANE: "1",
+		CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+		PI_BROWSER_WEBKIT: "0",
+	};
+
+	it("skips the relay, Tern and cmux the parent would use for an open without app", () => {
+		expect(resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }), pane).kind).toBe("headless");
+		expect(resolveBrowserKind({ action: "open" }, subagent({}), { ...pane, PI_BROWSER_RELAY: "1" }).kind).toBe(
+			"headless",
+		);
+		// Managed opens never attach to a configured CDP endpoint, in a subagent either.
+		expect(() =>
+			resolveBrowserKind(
+				{ action: "open" },
+				subagent({ "browser.relay": true, "browser.cdpUrl": "http://127.0.0.1:9222" }),
+				pane,
+			),
+		).toThrow(/configured browser.cdpUrl is incompatible/);
+	});
+
+	it("skips Tern and cmux even when PI_BROWSER_TERN=1 or PI_BROWSER_CMUX=1 forces them for the parent", () => {
+		const forced = { ...pane, PI_BROWSER_TERN: "1", PI_BROWSER_CMUX: "1" };
+		expect(resolveBrowserKind({ action: "open" }, subagent({}), forced).kind).toBe("headless");
+		expect(
+			resolveBrowserKind({ action: "open" }, subagent({}), {
+				CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+				PI_BROWSER_CMUX: "1",
+				PI_BROWSER_WEBKIT: "0",
+			}).kind,
+		).toBe("headless");
+	});
+
+	it("leaves a /tan clone (task depth 0) on its parent's defaults, which its copied prompt describes", () => {
+		expect(resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }, 0), pane).kind).toBe("relay");
+	});
+
+	it("still opens the user's Chrome when the open asks, without managed fallbacks", () => {
+		const session = subagent({ "browser.relay": true });
+		expect(resolveBrowserKind({ action: "open", app: "relay" }, session, pane).kind).toBe("relay");
+		// Tern opens and target-only adoption are outside the managed/relay policy.
+		expect(() => resolveBrowserKind({ action: "open", app: "tern" }, session, pane)).toThrow(/app.tern:true/);
+		expect(() => resolveBrowserKind({ action: "open", target: "docs" }, session, pane)).toThrow(
+			/app.target requires an enabled relay/,
+		);
+		expect(() =>
+			resolveBrowserKind({ action: "open", app: "relay" }, session, { ...pane, PI_BROWSER_RELAY: "0" }),
+		).toThrow(/disabled by PI_BROWSER_RELAY/);
+	});
+
+	it("gets no relay guidance, since its open without app stays out of the user's Chrome", () => {
+		const saved = process.env.PI_BROWSER_RELAY;
+		delete process.env.PI_BROWSER_RELAY;
+		try {
+			const guidance = createBrowserPrelude(subagent({ "browser.relay": true })).guidance;
+			expect(guidance).toBe(createBrowserPrelude(subagent({ "browser.relay": false })).guidance);
+		} finally {
+			if (saved !== undefined) process.env.PI_BROWSER_RELAY = saved;
+		}
 	});
 });

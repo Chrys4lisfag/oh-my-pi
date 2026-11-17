@@ -40,6 +40,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 // Provider fixtures — kept as literal strings so an assertion failure names the
 // concrete id (not an interpolated variable) in the diff.
@@ -109,7 +110,7 @@ describe("AgentSession advisor + profile model sync", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			advisorTools: [],
+			advisorTools: fixedAdvisorTools(),
 		});
 		const harness: Harness = {
 			authStorage,

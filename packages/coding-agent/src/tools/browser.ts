@@ -21,8 +21,8 @@ import { resolveRelayKind } from "./browser/relay/kind";
 import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./browser/tern/blocks";
 import { resolveTernKind } from "./browser/tern/kind";
 import { ownsTerminal } from "./browser/terminal-owner";
-import { installWebKitEngine } from "./browser/webkit/install";
-import { resolveWebKitKind, webKitEngineToInstall } from "./browser/webkit/kind";
+import { installWebKitEngine, webKitEngineToInstall } from "./browser/webkit/install";
+import { resolveWebKitKind } from "./browser/webkit/kind";
 import type { AriaSnapshotOptions } from "./browser/aria/aria-snapshot";
 import type { ScreenshotResult } from "./browser/tab-protocol";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
@@ -199,8 +199,9 @@ interface BrowserPreludeDetails {
  * `app.relay: true`) asks for it or the relay setting enables it, omp's WebKit
  * host only for an explicit `app: "webkit"`, otherwise visible, global,
  * persistent managed Chromium. `app: "chromium"`, `"own"`, and `"auto"` (or
- * `app.relay: false`) skip a configured relay. Tern, cmux, `browser.cdpUrl`,
- * executable paths, and CDP URLs never take a managed open.
+ * `app.relay: false`) skip a configured relay, as does a subagent's open
+ * without `app`. Tern, cmux, `browser.cdpUrl`, executable paths, and CDP URLs
+ * never take a managed open.
  */
 export function resolveBrowserKind(
 	input: BrowserInput | BrowserParams,
@@ -215,8 +216,12 @@ export function resolveBrowserKind(
 			"browser.open supports managed Chromium or relay; app.path, app.cdp_url, app.tern:true, and app.args are incompatible.",
 		);
 	}
+	// The relay setting (and PI_BROWSER_RELAY=1) is the default of the session the user talks to; a
+	// subagent's open without `app` stays out of the user's Chrome unless it asks for the relay. A
+	// `/tan` clone (task depth 0) keeps its parent's defaults.
+	const subagent = (session.taskDepth ?? 0) > 0;
 	const relay =
-		(app === undefined || app === "relay") &&
+		(app === "relay" || (app === undefined && !subagent)) &&
 		resolveRelayKind(
 			{
 				settingEnabled: app === "relay" || cfgBrowserRelay.get(session.settings),
@@ -304,8 +309,9 @@ function resolveConfiguredBrowserKind(
 	// Relay before cdpUrl among settings: enabling the opt-out-by-default relay
 	// is a deliberate mode selection, while cdpUrl is a standing fallback
 	// endpoint. A configured endpoint is a default, not an override: an
-	// explicit app wins.
-	if (app !== "auto") {
+	// explicit app wins. A `/tan` clone (task depth 0) keeps its parent's defaults.
+	const subagent = (session.taskDepth ?? 0) > 0;
+	if (app !== "auto" && !subagent) {
 		const relayKind = resolveRelayKind(
 			{
 				settingEnabled: cfgBrowserRelay.get(session.settings),
@@ -321,22 +327,21 @@ function resolveConfiguredBrowserKind(
 	}
 	// Tern and cmux show the tab beside the omp drawn in that terminal. An omp started from that
 	// session's commands (`omp -p` from its bash tool, a script an eval cell runs) inherited the
-	// pane env, and its tabs would float over the other session's work.
+	// pane env, and its tabs would float over the other session's work. A subagent has no pane of
+	// its own either: its tabs would pile up over the parent's, so it skips both even when
+	// PI_BROWSER_TERN=1 or PI_BROWSER_CMUX=1 forces them for the parent.
 	const ownsPane = ownsTerminal(env);
-	// `target` inside Tern names a browser block to adopt: an explicit request, like `app: "tern"`.
-	const ternKind = resolveTernKind(
-		{ settingEnabled: params.target !== undefined || (ownsPane && cfgBrowserTern.get(session.settings)) },
-		env,
-	);
-	if (ternKind) return ternKind;
-	const cmuxKind = resolveCmuxKind(
-		{
-			settingEnabled: ownsPane && cfgBrowserCmux.get(session.settings),
-		},
-		env,
-	);
-	if (cmuxKind) {
-		return cmuxKind;
+	if (!subagent || params.target !== undefined) {
+		// `target` inside Tern names a browser block to adopt: an explicit request, like `app: "tern"`.
+		const ternKind = resolveTernKind(
+			{ settingEnabled: params.target !== undefined || (ownsPane && cfgBrowserTern.get(session.settings)) },
+			env,
+		);
+		if (ternKind) return ternKind;
+	}
+	if (!subagent) {
+		const cmuxKind = resolveCmuxKind({ settingEnabled: ownsPane && cfgBrowserCmux.get(session.settings) }, env);
+		if (cmuxKind) return cmuxKind;
 	}
 	return chromiumKind(params);
 }
@@ -359,6 +364,7 @@ export function createBrowserPrelude(session: ToolSession): EvalPreludeDefinitio
 	return createBrowserPreludeDefinition(session, {
 		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
 		status: describeBrowserCall,
+
 	});
 }
 
@@ -481,17 +487,38 @@ async function invokeBrowser(
 	}
 }
 
+/** Engine directories whose update failed in this process: their installed engine runs without another attempt. */
+const failedWebKitUpdates = new Set<string>();
+
 /**
- * Download omp's WebKit engine before an explicit `app: "webkit"` open while it
- * is missing from its default location ({@link webKitEngineToInstall}). Like
- * the Chromium download, it runs before the open's deadline starts.
+ * Download omp's WebKit engine into its default location
+ * ({@link webKitEngineToInstall}) before an explicit `app: "webkit"` open: a
+ * missing engine is downloaded, and an installed one is updated to ABKit's
+ * newest build, checked once per process. Like the Chromium download, it runs
+ * before the open's deadline starts. A failed download throws; a failed update
+ * is logged, and the open runs the engine already installed.
  */
 async function installWebKitForOpen(session: ToolSession, signal?: AbortSignal): Promise<void> {
-	const engineDir = webKitEngineToInstall({
+	const pending = await webKitEngineToInstall({
 		settingEnabled: true,
 		settingPath: cfgBrowserWebKitPath.get(session.settings),
 	});
-	if (engineDir === null) return;
+	if (pending === null) return;
+	const { engineDir } = pending;
+	if (pending.installed) {
+		if (failedWebKitUpdates.has(engineDir)) return;
+		try {
+			await untilAborted(signal, () => installWebKitEngine(engineDir));
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			failedWebKitUpdates.add(engineDir);
+			logger.warn("Could not update omp's WebKit engine; running the installed one", {
+				engineDir,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return;
+	}
 	try {
 		await untilAborted(signal, () => installWebKitEngine(engineDir));
 	} catch (error) {

@@ -88,6 +88,45 @@ async function fixture(globalState = true) {
 	const names: string[] = [];
 	let connected = true;
 	let disconnects = 0;
+	// Puppeteer enables target discovery on the root connection when it connects.
+	function channel(discoverByDefault: boolean) {
+		const destroyedHandlers = new Set<(event: { targetId: string }) => void>();
+		let discover = discoverByDefault;
+		return {
+			send: async (method: string, params?: { targetId?: string; discover?: boolean }) => {
+				if (!connected) throw new Error("CDP connection already released");
+				if (method === "Target.setDiscoverTargets") {
+					discover = params?.discover ?? false;
+					return {};
+				}
+				if (method === "Target.closeTarget") {
+					const targetId = params?.targetId;
+					if (!targetId) throw new Error("Missing close target");
+					closedTargets.push(targetId);
+					const removed = targets.delete(targetId);
+					if (removed && discover) {
+						for (const handler of destroyedHandlers) handler({ targetId });
+					}
+					return { success: removed };
+				}
+				if (method === "Target.getTargets") {
+					return { targetInfos: [...targets].map(targetId => ({ targetId })) };
+				}
+				throw new Error(`Unexpected CDP command: ${method}`);
+			},
+			on: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
+				destroyedHandlers.add(handler),
+			off: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
+				destroyedHandlers.delete(handler),
+			detach: async () => {
+				discover = false;
+				destroyedHandlers.clear();
+			},
+			createSession: () => {
+				throw new Error("Unexpected CDP session");
+			},
+		};
+	}
 	const browser = {
 		get connected() {
 			return connected;
@@ -97,42 +136,9 @@ async function fixture(globalState = true) {
 			disconnects++;
 		},
 		wsEndpoint: () => "ws://127.0.0.1/persistent-lifecycle-test",
+		_connection: channel(true),
 		target: () => ({
-			createCDPSession: async () => {
-				const destroyedHandlers = new Set<(event: { targetId: string }) => void>();
-				let discover = false;
-				return {
-					send: async (method: string, params?: { targetId?: string; discover?: boolean }) => {
-						if (!connected) throw new Error("CDP connection already released");
-						if (method === "Target.setDiscoverTargets") {
-							discover = params?.discover ?? false;
-							return {};
-						}
-						if (method === "Target.closeTarget") {
-							const targetId = params?.targetId;
-							if (!targetId) throw new Error("Missing close target");
-							closedTargets.push(targetId);
-							const removed = targets.delete(targetId);
-							if (removed && discover) {
-								for (const handler of destroyedHandlers) handler({ targetId });
-							}
-							return { success: removed };
-						}
-						if (method === "Target.getTargets") {
-							return { targetInfos: [...targets].map(targetId => ({ targetId })) };
-						}
-						throw new Error(`Unexpected CDP command: ${method}`);
-					},
-					on: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
-						destroyedHandlers.add(handler),
-					off: (_event: "Target.targetDestroyed", handler: (event: { targetId: string }) => void) =>
-						destroyedHandlers.delete(handler),
-					detach: async () => {
-						discover = false;
-						destroyedHandlers.clear();
-					},
-				};
-			},
+			createCDPSession: async () => channel(false),
 		}),
 	} as unknown as Browser;
 	const handle: PuppeteerBrowserHandle = {

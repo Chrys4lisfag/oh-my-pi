@@ -11,6 +11,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 const emptyParameters = type({});
 const recallTool: AgentTool<typeof emptyParameters, undefined> = {
@@ -70,7 +71,7 @@ describe("advisor memory reminder integration", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			advisorTools: [recallTool as AgentTool],
+			advisorTools: fixedAdvisorTools(recallTool as AgentTool),
 			advisorConfigs: [
 				{
 					name: "Memory Advisor",

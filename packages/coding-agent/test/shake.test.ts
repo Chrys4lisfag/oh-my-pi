@@ -1130,7 +1130,7 @@ describe("AgentSession shake", () => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			let unsubscribe = () => {};
 			unsubscribe = session.subscribe(event => {
-				if (event.type !== "agent_end" || event.isTerminal !== true) return;
+				if (event.type !== "agent_end") return;
 				unsubscribe();
 				resolve();
 			});

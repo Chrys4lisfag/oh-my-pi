@@ -1048,17 +1048,23 @@ export class ModelHubComponent implements Component {
 	}
 
 	/**
-	 * Push the active scope's items into the browser. While assigning a role,
-	 * the role's `accepts` predicate is re-applied here so a scope hop
-	 * (provider/all/recent) can never surface a model the role rejects — role
-	 * resolution and the runtime candidate pool filter the same way, so an
-	 * unaccepted pick would persist a selector that never resolves.
+	 * Push the active scope's items into the browser. While assigning a role or
+	 * a role-keyed fallback, the role's `accepts` predicate is re-applied here so
+	 * a scope hop (provider/all/recent) can never surface a model the role
+	 * rejects — role resolution and the runtime candidate pool filter the same
+	 * way, so an unaccepted pick would persist a selector that never resolves.
+	 * Model-keyed chains (`provider/model-id`, `provider/*`) have no role
+	 * predicate and stay unfiltered.
 	 */
 	#setCandidateItems(items: ReadonlyArray<ModelBrowserItem>): void {
 		const target = this.#assigning;
 		let scoped = items;
-		if (target?.kind === "role") {
-			const { accepts } = this.#settings.getRoleInfo(target.role);
+		const role =
+			target?.kind === "role" || (target?.kind === "fallback" && !target.role.includes("/"))
+				? target.role
+				: undefined;
+		if (role !== undefined) {
+			const { accepts } = this.#settings.getRoleInfo(role);
 			scoped = items.filter(item => accepts(item.model));
 		} else if (target?.kind === "fallbackRoot") {
 			const chains = this.#fallbackChains();

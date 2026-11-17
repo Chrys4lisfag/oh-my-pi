@@ -17,7 +17,7 @@ import {
 	removeUserDataDir,
 	type UserAgentOverride,
 } from "./launch";
-import { reapOrphanSharedTargets } from "./orphan-registry";
+import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
 import { ensureRelayDaemon, isLoopbackRelayUrl, restartRelayDaemon } from "./relay/daemon";
 import type { RelayKind } from "./relay/kind";
 import { UPDATE_RELAY_EXTENSION, waitForRelayExtension } from "./relay/probe";
@@ -29,15 +29,15 @@ import type { WebKitKind } from "./webkit/kind";
 
 export type PuppeteerBrowserKind =
 	| {
-			kind: "headless";
-			headless: boolean;
-			/** Share a persistent OMP-owned Chromium profile across projects and sessions. */
-			globalState?: boolean;
-			/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
-			insecure?: boolean;
-			/** Process-local file access launch flag, unsupported by an already-running shared browser. */
-			allowFileAccess?: boolean;
-		}
+		kind: "headless";
+		headless: boolean;
+		/** Share a persistent OMP-owned Chromium profile across projects and sessions. */
+		globalState?: boolean;
+		/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
+		insecure?: boolean;
+		/** Process-local file access launch flag, unsupported by an already-running shared browser. */
+		allowFileAccess?: boolean;
+	}
 	| { kind: "spawned"; path: string; args?: string[] }
 	| { kind: "connected"; cdpUrl: string }
 	| RelayKind;
@@ -58,6 +58,7 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	/** Browser-level WebSocket endpoint tab workers attach through. */
 	wsEndpoint: string;
 	cdpUrl?: string;
+	/** The browser's main process, which owns its windows on screen; unknown for connected endpoints and the relay. */
 	pid?: number;
 	/** OMP-owned temp Chromium profile directory removed on dispose (process-local headless launches). */
 	userDataDir?: string;
@@ -88,6 +89,22 @@ export interface WebKitBrowserHandle extends BrowserHandleCommon {
 }
 
 export type BrowserHandle = PuppeteerBrowserHandle | CmuxBrowserHandle | TernBrowserHandle | WebKitBrowserHandle;
+
+/**
+ * Durable-ownership scope for a browser handle, or undefined when the handle is
+ * not the broker-owned shared Chromium (project or machine-global; the only
+ * browser whose targets outlive their creating process and thus need
+ * cross-process orphan reaping).
+ */
+export function sharedTargetScopeOf(handle: BrowserHandle): SharedTargetScope | undefined {
+	if (!("browser" in handle)) return undefined;
+	if (handle.kind.kind !== "headless" || !handle.sharedDaemon) return undefined;
+	return {
+		projectDir: handle.sharedDaemon.projectDir,
+		daemonName: handle.sharedDaemon.name,
+		runtimeDir: handle.sharedDaemon.runtimeDir,
+	};
+}
 
 /** Controls bounded browser-handle teardown and identifies the owning resource in timeout diagnostics. */
 export interface ReleaseBrowserOptions {
@@ -244,7 +261,12 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		return { key: browserKey(kind), kind, tern, refCount: 0 };
 	}
 	if (kind.kind === "webkit") {
-		return { key: browserKey(kind), kind, webkit: await WebKitHost.launch(kind.path, kind.viewer), refCount: 0 };
+		return {
+			key: browserKey(kind),
+			kind,
+			webkit: await WebKitHost.launch(kind.path, kind.viewer, opts.signal),
+			refCount: 0,
+		};
 	}
 	if (kind.kind === "headless") {
 		// CLI hosts always use a broker. Global state requires one even in SDK
@@ -262,6 +284,7 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 			kind,
 			browser,
 			wsEndpoint,
+			pid: browser.process()?.pid,
 			userDataDir,
 			refCount: 0,
 			stealth: { browserSession: null, override: null },
@@ -541,6 +564,7 @@ async function openSharedHeadlessHandle(
 			kind,
 			browser,
 			wsEndpoint: shared.wsEndpoint,
+			pid: shared.pid,
 			sharedDaemon: { name: shared.daemonName, projectDir: shared.projectDir, runtimeDir: shared.runtimeDir },
 			refCount: 0,
 			stealth: { browserSession: null, override: null },
