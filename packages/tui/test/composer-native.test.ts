@@ -505,6 +505,29 @@ describe("native queued messages", () => {
 			undefined,
 		]);
 	});
+
+	it("does not offer editing for steering already delivered mid-response", () => {
+		const delivered = new QueuedMessagesBand(
+			[{ label: "Sent mid-response", messages: ["already sent"], editable: false }],
+			"alt+up",
+			vi.fn(),
+		);
+		expect(byRole(delivered.describe(), "omp.queue.edit")).toBeUndefined();
+		expect(delivered.render(80).join("\n")).not.toContain("to edit");
+
+		const mixed = new QueuedMessagesBand(
+			[
+				{ label: "Sent mid-response", messages: ["already sent"], editable: false },
+				{ label: "Steering", messages: ["still queued"] },
+			],
+			"alt+up",
+			vi.fn(),
+		);
+		const editable = (mixed.describe().c ?? [])
+			.filter(isNode)
+			.map(pill => byRole(pill, "omp.queue.edit") !== undefined);
+		expect(editable).toEqual([false, true]);
+	});
 });
 
 describe("native autocomplete list", () => {

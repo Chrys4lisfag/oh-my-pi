@@ -251,7 +251,7 @@ export class UiHelpers {
 	/** The text renderer set changed while a replay was in flight; the commit retires stale scrollback. */
 	#textRendererSetChangedDuringReplay = false;
 
-	constructor(private ctx: InteractiveModeContext) { }
+	constructor(private ctx: InteractiveModeContext) {}
 
 	/**
 	 * Show a status message in the chat.
@@ -470,10 +470,10 @@ export class UiHelpers {
 					cached instanceof AssistantMessageComponent
 						? cached
 						: createAssistantMessageComponent(
-							this.ctx,
-							splitAssistantMessageToolTimeline(message).beforeTools,
-							getAssistantMessageLinkTargets(this.ctx),
-						);
+								this.ctx,
+								splitAssistantMessageToolTimeline(message).beforeTools,
+								getAssistantMessageLinkTargets(this.ctx),
+							);
 				if (cached !== assistantComponent) {
 					this.ctx.transcriptMessageComponents.set(message, assistantComponent);
 				}
@@ -500,7 +500,7 @@ export class UiHelpers {
 	 */
 	renderSessionContext(sessionContext: SessionContext, options: RenderSessionContextOptions = {}): void {
 		const steps = this.#renderSessionContextSteps(sessionContext, options);
-		while (!steps.next().done) { }
+		while (!steps.next().done) {}
 	}
 
 	/** Build a session context in bounded chunks so terminal input runs between event-loop turns. */
@@ -764,10 +764,10 @@ export class UiHelpers {
 					const rawInput = content.customWireName !== undefined;
 					const renderArgs = partialJson
 						? decodeStreamedToolArgs(partialJson, {
-							rawInput,
-							fullArgs: content.arguments,
-							streamingStringKeys: streamingStringKeysForTool(renderToolName, rawInput),
-						})
+								rawInput,
+								fullArgs: content.arguments,
+								streamingStringKeys: streamingStringKeysForTool(renderToolName, rawInput),
+							})
 						: content.arguments;
 					const component = createToolCallBlock(this.ctx, {
 						name: renderToolName,
@@ -1256,7 +1256,7 @@ export class UiHelpers {
 			.finally(() => {
 				this.#replaysInFlight--;
 			});
-		this.#replayTail = run.catch(() => { });
+		this.#replayTail = run.catch(() => {});
 		return run;
 	}
 
@@ -1466,7 +1466,9 @@ export class UiHelpers {
 		this.ctx.pendingMessagesContainer.disposeChildren();
 		const queuedMessages = this.ctx.viewSession.getQueuedMessages() as QueuedMessages;
 
-		const steeringMessages = [...queuedMessages.steering];
+		// Live-steered messages lead the steering list and already reached the model: shown, not editable.
+		const deliveredMessages = queuedMessages.steering.slice(0, queuedMessages.liveSteered);
+		const steeringMessages = queuedMessages.steering.slice(queuedMessages.liveSteered);
 		const followUpMessages = [...queuedMessages.followUp];
 		if (!this.ctx.focusedAgentId) {
 			if (this.ctx.yieldCompaction) followUpMessages.push(this.ctx.yieldCompaction.text);
@@ -1477,6 +1479,7 @@ export class UiHelpers {
 		}
 
 		const groups = [
+			{ label: "Sent mid-response", messages: deliveredMessages, editable: false },
 			{ label: "Steering", messages: steeringMessages },
 			{ label: "After yield", messages: followUpMessages },
 		].filter(group => group.messages.length > 0);
@@ -1622,7 +1625,8 @@ export class UiHelpers {
 		const reportFailure = (count: number, error: unknown) => {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
-				`Failed to send queued message${count > 1 ? "s" : ""}: ${error instanceof Error ? error.message : String(error)
+				`Failed to send queued message${count > 1 ? "s" : ""}: ${
+					error instanceof Error ? error.message : String(error)
 				}`,
 			);
 		};
@@ -1729,14 +1733,14 @@ export class UiHelpers {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				promptPromise = built
 					? this.ctx.session
-						.promptCustomMessage(built.message, {
-							...built.options,
-							onPromptQueued: onFirstQueued,
-							onPromptAdmitted: onFirstAdmitted,
-						})
-						.then(sent => {
-							if (sent === false) onFirstDropped();
-						}, onFirstFailed)
+							.promptCustomMessage(built.message, {
+								...built.options,
+								onPromptQueued: onFirstQueued,
+								onPromptAdmitted: onFirstAdmitted,
+							})
+							.then(sent => {
+								if (sent === false) onFirstDropped();
+							}, onFirstFailed)
 					: Promise.resolve();
 			} else {
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(first.text, first.images?.length ?? 0);

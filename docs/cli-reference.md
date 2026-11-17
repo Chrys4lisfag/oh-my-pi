@@ -252,6 +252,21 @@ UI. Use `--plan-yolo` for unattended planning and implementation.
 The [advisor / watchdog](./advisor-watchdog.md#headless-runs) doc describes
 print-mode disposal semantics when the advisor runtime is enabled.
 
+### Side questions (`/btw`)
+
+`/btw <question>` runs a side question without changing the main session's model
+or transcript. Before any reply text is delivered, provider failures (including
+transport timeouts) may use the configured `retry.fallbackChains` when
+`retry.enabled`, `retry.modelFallback`, and `retry.fallbackOn` allow it. Each
+candidate is tried at most once with a separate provider conversation.
+
+Cancellation, delivery errors, and failures after visible partial text never
+trigger fallback. Candidates with stricter skill or MCP visibility than the
+captured context are skipped rather than exposing restricted context; exhausted
+failures include the attempted models, original errors, and skip reasons.
+Timeouts use the existing `providers.streamFirstEventTimeoutSeconds` and
+`providers.streamIdleTimeoutSeconds` settings; `/btw` adds no separate deadline.
+
 ### Output modes (`--mode`)
 
 | Mode     | Description                                                                                                                                                       |

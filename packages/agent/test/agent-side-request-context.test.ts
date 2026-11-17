@@ -137,6 +137,8 @@ describe("Agent — buildSideRequestContext", () => {
 
 			expect(mainContext?.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
 			expect(sideContext.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
+			const snapshotted = await agent.buildSideRequestContext([], ["system"], { model: cursorModel, tools: [tool] });
+			expect(snapshotted.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
 		});
 	});
 
@@ -156,6 +158,27 @@ describe("Agent — buildSideRequestContext", () => {
 
 		expect(context.tools).toEqual([]);
 		expect(context.systemPrompt).toEqual(["system"]);
+	});
+
+	it("uses the side model for transforms without changing the main model or tools", async () => {
+		const target = createMockModel({ responses: [] });
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["main"], tools: [tool] },
+			transformProviderContext: (context, selected) => ({
+				...context,
+				systemPrompt: [selected === target ? "side" : "main"],
+			}),
+		});
+		const result = await agent.buildSideRequestContext([], ["request"], {
+			model: target,
+			tools: [],
+			includeInactiveTools: false,
+		});
+		expect(result.systemPrompt).toEqual(["side"]);
+		expect(result.tools).toEqual([]);
+		expect(result.inactiveTools).toBeUndefined();
+		expect(agent.state.model).toBe(model);
+		expect(agent.state.tools.map(t => t.name)).toEqual([tool.name]);
 	});
 
 	it("invokes transformProviderContext filter if present", async () => {

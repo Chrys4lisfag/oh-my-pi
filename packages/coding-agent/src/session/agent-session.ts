@@ -1,4 +1,5 @@
-import { isMcpServerAllowed } from "../mcp/model-policy";
+import { isMcpServerAllowed, isMcpToolAllowed } from "../mcp/model-policy";
+import { cfgMcpDisabledForMatchingModels } from "../mcp/settings";
 /**
  * AgentSession - Core abstraction for agent lifecycle and session management.
  *
@@ -134,9 +135,11 @@ import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
 	disabledProviderIds,
 	formatModelString,
+	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
+	resolveModelOverride,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
 } from "../config/model-resolver";
@@ -245,6 +248,9 @@ import { toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
 	type ConfiguredThinkingLevel,
+	clampThinkingLevelToCeiling,
+	modelSupportsEffortCeiling,
+	resolveThinkingLevelForModel,
 	parseConfiguredThinkingLevel,
 	shouldDisableReasoning,
 	toReasoningEffort,
@@ -468,7 +474,7 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import type { ServingModel } from "./retry-fallback-chains";
+import { formatRetryFallbackSelector, retryFallbackAdmits, type ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -571,6 +577,7 @@ import {
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
 	cfgProvidersAntigravityEndpoint,
+	cfgRetry,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
@@ -14489,7 +14496,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
-			// The side request must use the exact model snapshot captured above.
+			// The main session must retain its captured model even while a side attempt falls back.
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
@@ -14504,9 +14511,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new Error(`${field} must be a positive safe integer.`);
 			}
 		}
-		const cappedBudgetThinking =
-			args.maxTokens !== undefined &&
-			(model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort");
+		const thinkingLevel = this.thinkingLevel;
 		const maxTokensRejection = args.maxTokens !== undefined ? ephemeralMaxTokensRejection(model) : undefined;
 		if (maxTokensRejection) {
 			throw new Error(
@@ -14534,152 +14539,356 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			imageDescriptionNotice,
 			args.conversationKey,
 		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
-		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages);
-		const toolHistory = sideContext.messages.some(
-			message =>
-				message.role === "toolResult" ||
-				(message.role === "assistant" &&
-					Array.isArray(message.content) &&
-					message.content.some(block => block.type === "toolCall")),
-		);
-		if (args.tools === false && requiresToolFreeHistoryForToolOptOut(model) && toolHistory) {
-			throw new Error(
-				`Model ${modelDescription} cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
+		const systemPrompt = [...this.agent.state.systemPrompt];
+		const attempt = async (
+			model: Model,
+			thinkingLevel: ThinkingLevel | undefined,
+			sideSessionId: string,
+			fallback: boolean,
+		): Promise<EphemeralTurnResult | { failure: unknown; message?: AssistantMessage; replaySafe: boolean }> => {
+			const modelDescription = `${model.provider}/${model.id} (${model.api})`;
+			const cappedBudgetThinking =
+				args.maxTokens !== undefined &&
+				(model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort");
+			const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
+			assertEphemeralTurnReady();
+			const sideContext = fallback
+				? await this.agent.buildSideRequestContext(llmMessages, systemPrompt, { model })
+				: await this.agent.buildSideRequestContext(llmMessages);
+			const toolHistory = sideContext.messages.some(
+				message =>
+					message.role === "toolResult" ||
+					(message.role === "assistant" &&
+						Array.isArray(message.content) &&
+						message.content.some(block => block.type === "toolCall")),
 			);
-		}
-		// Apply after context transforms, without mutating a potentially shared context.
-		const context = obfuscateProviderContext(
-			this.#obfuscator,
-			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
-		);
-		if (
-			args.maxContextBytes !== undefined &&
-			Buffer.byteLength(JSON.stringify(context), "utf8") > args.maxContextBytes
-		) {
-			throw new Error(`Ephemeral turn context exceeds the configured ${args.maxContextBytes}-byte limit.`);
-		}
-		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
-		// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
-		// an `error` event) would leave the transport streaming: still burning
-		// inference and queueing output nobody reads. Abort the request ourselves when
-		// we stop consuming it, without touching the caller's signal.
-		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
-		const options = this.prepareSimpleStreamOptions(
-			{
-				apiKey: this.#modelRegistry.resolver(model, cacheSessionId),
-				// Side-channel turns must not share OpenAI/Codex append-only
-				// conversation state with the main agent turn: IRC and /btw can run
-				// while the main turn is mid-tool-call. Keep the prompt-cache key
-				// stable, but isolate provider routing from the main conversation.
-				// Serialized BTW follow-ups reuse a topic-specific lineage; standalone
-				// side requests retain their unique request lineage.
-				sessionId: sideSessionId,
-				// Request controls (OpenAI effort updates) still replay the main
-				// conversation's, so the side request keeps its cached prefix.
-				parentSessionId: cacheSessionId,
-				promptCacheKey: this.getPromptCacheKeyForModel(model) ?? this.agent.sessionId,
-				preferWebsockets: resolveWebsocketPreference(this.settings, model),
-				providerSessionState: this.#providerSessionState,
-				reasoning: toReasoningEffort(this.thinkingLevel),
-				minimizeEffort: args.minimizeEffort,
-				// Budget-thinking transports can raise explicit caps to make room for their
-				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: shouldDisableReasoning(this.thinkingLevel) || cappedBudgetThinking,
-				hideThinkingSummary: this.agent.hideThinkingSummary,
-				serviceTier: this.#models.effectiveServiceTier(model),
-				maxTokens: args.maxTokens,
-				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
-			},
-			model.provider,
-		);
-
-		if (args.tools === false) options.toolChoice = "none";
-
-		let providerReplyText = "";
-		let emittedReplyText = "";
-		let assistantMessage: AssistantMessage | undefined;
-		// Reported where the provider settles the request, before any later step can throw it away.
-		const reportUsage = (message: AssistantMessage) => {
-			try {
-				args.onUsage?.(message);
-			} catch (error) {
-				logger.debug("ephemeral-turn: usage reporter failed", {
-					error: error instanceof Error ? error.message : String(error),
-				});
+			if (args.tools === false && requiresToolFreeHistoryForToolOptOut(model) && toolHistory) {
+				throw new Error(
+					`Model ${modelDescription} cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
+				);
 			}
-		};
-		assertEphemeralTurnReady();
-		try {
-			const stream = await this.#sideStreamFn(model, context, options);
-			for await (const event of stream) {
-				if (event.type === "text_delta") {
-					providerReplyText += event.delta;
-					if (args.onTextDelta) {
-						const readyText = this.#deobfuscatedProviderTextReadyForDelta(providerReplyText);
-						if (readyText.length > emittedReplyText.length) {
-							const delta = readyText.slice(emittedReplyText.length);
-							emittedReplyText = readyText;
-							await args.onTextDelta(delta);
+			// Apply after context transforms, without mutating a potentially shared context.
+			const context = obfuscateProviderContext(
+				this.#obfuscator,
+				args.tools === false ? { ...sideContext, tools: [] } : sideContext,
+			);
+			if (
+				args.maxContextBytes !== undefined &&
+				Buffer.byteLength(JSON.stringify(context), "utf8") > args.maxContextBytes
+			) {
+				throw new Error(`Ephemeral turn context exceeds the configured ${args.maxContextBytes}-byte limit.`);
+			}
+			// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
+			// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
+			// an `error` event) would leave the transport streaming: still burning
+			// inference and queueing output nobody reads. Abort the request ourselves when
+			// we stop consuming it, without touching the caller's signal.
+			const streamAbort = new AbortController();
+			const options = this.prepareSimpleStreamOptions(
+				{
+					apiKey: this.#modelRegistry.resolver(model, cacheSessionId),
+					// Side-channel turns must not share OpenAI/Codex append-only
+					// conversation state with the main agent turn: IRC and /btw can run
+					// while the main turn is mid-tool-call. Keep the prompt-cache key
+					// stable, but isolate provider routing from the main conversation.
+					// Serialized BTW follow-ups reuse a topic-specific lineage; standalone
+					// side requests retain their unique request lineage.
+					sessionId: sideSessionId,
+					// Request controls (OpenAI effort updates) still replay the main
+					// conversation's, so the side request keeps its cached prefix.
+					parentSessionId: fallback ? undefined : cacheSessionId,
+					promptCacheKey: this.getPromptCacheKeyForModel(model) ?? this.agent.sessionId,
+					preferWebsockets: resolveWebsocketPreference(this.settings, model),
+					providerSessionState: this.#providerSessionState,
+					reasoning: toReasoningEffort(thinkingLevel),
+					minimizeEffort: args.minimizeEffort,
+					// Budget-thinking transports can raise explicit caps to make room for their
+					// default thinking budget. A side turn's cap is a hard resource boundary.
+					disableReasoning: shouldDisableReasoning(thinkingLevel) || cappedBudgetThinking,
+					hideThinkingSummary: this.agent.hideThinkingSummary,
+					serviceTier: this.#models.effectiveServiceTier(model),
+					maxTokens: args.maxTokens,
+					signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
+				},
+				model.provider,
+			);
+
+			if (args.tools === false) options.toolChoice = "none";
+
+			let providerReplyText = "";
+			let emittedReplyText = "";
+			let assistantMessage: AssistantMessage | undefined;
+			let failureMessage: AssistantMessage | undefined;
+			// Reported where the provider settles the request, before any later step can throw it away.
+			const reportUsage = (message: AssistantMessage) => {
+				try {
+					args.onUsage?.(message);
+				} catch (error) {
+					logger.debug("ephemeral-turn: usage reporter failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			};
+			assertEphemeralTurnReady();
+			try {
+				const stream = await this.#sideStreamFn(model, context, options);
+				for await (const event of stream) {
+					if (event.type === "text_delta") {
+						providerReplyText += event.delta;
+						if (args.onTextDelta) {
+							const readyText = this.#deobfuscatedProviderTextReadyForDelta(providerReplyText);
+							if (readyText.length > emittedReplyText.length) {
+								const delta = readyText.slice(emittedReplyText.length);
+								emittedReplyText = readyText;
+								await args.onTextDelta(delta);
+							}
+						}
+						continue;
+					}
+					if (event.type === "done") {
+						// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
+						// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
+						// see #4323) can hand back a message whose `content` was dropped or replaced with
+						// `undefined`. Downstream `.content.filter` at the sanitize step below would then
+						// crash the recap turn with `TypeError: undefined is not an object (evaluating
+						// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
+						// instead of turning a malformed side-channel response into a session-mute crash.
+						const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
+						assistantMessage = this.#obfuscator?.hasSecrets()
+							? { ...event.message, content: deobfuscateAssistantContent(this.#obfuscator, rawContent) }
+							: { ...event.message, content: rawContent };
+						reportUsage(assistantMessage);
+						break;
+					}
+					if (event.type === "error") {
+						failureMessage = event.error;
+						reportUsage(event.error);
+						throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+					}
+				}
+			} catch (error) {
+				streamAbort.abort();
+				return { failure: error, message: failureMessage, replaySafe: emittedReplyText.length === 0 };
+			} finally {
+				if (
+					!args.conversationKey ||
+					fallback ||
+					(args.retryFallback === true && (!assistantMessage || streamAbort.signal.aborted))
+				) {
+					for (const [providerKey, state] of this.#providerSessionState) {
+						try {
+							state.releaseSession?.(sideSessionId);
+						} catch (error) {
+							logger.warn("Failed to release side request provider state", {
+								providerKey,
+								error: String(error),
+							});
 						}
 					}
+				}
+			}
+
+			if (!assistantMessage) {
+				return {
+					failure: new Error("Ephemeral turn ended without a final message"),
+					replaySafe: emittedReplyText.length === 0,
+				};
+			}
+			const replyText = this.#deobfuscateFromProvider(providerReplyText);
+			if (args.onTextDelta && replyText.length > emittedReplyText.length) {
+				await args.onTextDelta(replyText.slice(emittedReplyText.length));
+			}
+			const sanitizedMessage: AssistantMessage = {
+				...assistantMessage,
+				content: assistantMessage.content.filter(block => block.type !== "toolCall"),
+			};
+			return {
+				replyText:
+					args.dedupeReply === false
+						? replyText.trim()
+						: dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
+				assistantMessage: sanitizedMessage,
+			};
+		};
+		let requestModel = model;
+		let requestThinkingLevel = thinkingLevel;
+		let pinnedRole: string | undefined;
+		const visited = new Set([formatModelStringWithRouting(model)]);
+		const failures: string[] = [];
+		const skipped: string[] = [];
+		const originalSideSessionId = args.conversationKey
+			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
+			: `${cacheSessionId}:side:${Snowflake.next()}`;
+		while (true) {
+			assertEphemeralTurnReady();
+			let result: EphemeralTurnResult | { failure: unknown; message?: AssistantMessage; replaySafe: boolean };
+			try {
+				result = await attempt(
+					requestModel,
+					requestThinkingLevel,
+					failures.length === 0 ? originalSideSessionId : `${originalSideSessionId}:fallback:${Snowflake.next()}`,
+					failures.length > 0,
+				);
+			} catch (error) {
+				if (failures.length === 0 || args.signal?.aborted) throw error;
+				throw new Error(`Ephemeral fallback failed: ${[...failures, String(error)].join("\n")}`, { cause: error });
+			}
+			if (!("failure" in result)) return result;
+			assertEphemeralTurnReady();
+			const failure = result.failure;
+			const errorText = failure instanceof Error ? failure.message : String(failure);
+			const id = result.message
+				? AIError.classifyMessage(result.message)
+				: AIError.classify(failure, requestModel.api);
+			const retry = cfgRetry.get(this.settings);
+			failures.push(`${formatModelStringWithRouting(requestModel)}: ${errorText}`);
+			logger.debug("ephemeral-turn: provider attempt failed", {
+				model: formatModelStringWithRouting(requestModel),
+				error: errorText,
+			});
+			const eligible =
+				args.retryFallback === true &&
+				!this.#disableModelFallback &&
+				retry.enabled &&
+				retry.modelFallback &&
+				result.replaySafe &&
+				retryFallbackAdmits(retry.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
+				!AIError.is(id, AIError.Flag.UserInterrupt) &&
+				!AIError.is(id, AIError.Flag.SilentAbort) &&
+				(!AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.Timeout)) &&
+				!AIError.is(id, AIError.Flag.ThinkingLoop) &&
+				!AIError.is(id, AIError.Flag.MalformedFunctionCall) &&
+				!AIError.is(id, AIError.Flag.ContextOverflow) &&
+				(!result.message || !AIError.isContextOverflow(result.message, requestModel.contextWindow ?? undefined));
+			const candidate = eligible
+				? await this.#findEphemeralFallbackCandidate(
+						model,
+						requestModel,
+						requestThinkingLevel,
+						pinnedRole,
+						visited,
+						skipped,
+						args,
+					).catch(error => {
+						args.signal?.throwIfAborted();
+						throw new Error(`Ephemeral fallback failed: ${[...failures, String(error)].join("\n")}`, {
+							cause: error,
+						});
+					})
+				: undefined;
+			if (!candidate) {
+				if (failures.length === 1 && skipped.length === 0) throw failure;
+				throw new Error(
+					`Ephemeral fallback exhausted:\n${failures.join("\n")}${skipped.length ? `\nSkipped:\n${skipped.join("\n")}` : ""}`,
+					{ cause: failure },
+				);
+			}
+			requestModel = candidate.model;
+			requestThinkingLevel = candidate.thinkingLevel;
+			pinnedRole = candidate.role;
+		}
+	}
+
+	async #findEphemeralFallbackCandidate(
+		originalModel: Model,
+		currentModel: Model,
+		thinkingLevel: ThinkingLevel | undefined,
+		pinnedRole: string | undefined,
+		visited: Set<string>,
+		skipped: string[],
+		args: EphemeralTurnOptions,
+	): Promise<{ model: Model; thinkingLevel: ThinkingLevel | undefined; role: string } | undefined> {
+		const currentSelector = formatRetryFallbackSelector(currentModel, thinkingLevel);
+		const originalSelector = formatModelString(originalModel);
+		const ceiling = this.#models.thinkingLevelCeiling;
+		const skillsSettings = cfgSkills.get(this.settings);
+		for (const role of this.#recovery.retryFallbackChainKeys(currentSelector, currentModel, { pinnedRole })) {
+			for (const selector of this.#recovery.findRetryFallbackCandidates(role, currentSelector, currentModel, {
+				wrapAround: true,
+			})) {
+				args.signal?.throwIfAborted();
+				if (this.#recovery.isRetryFallbackSelectorSuppressed(selector)) {
+					skipped.push(selector.raw + ": cooling down");
 					continue;
 				}
-				if (event.type === "done") {
-					// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
-					// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
-					// see #4323) can hand back a message whose `content` was dropped or replaced with
-					// `undefined`. Downstream `.content.filter` at the sanitize step below would then
-					// crash the recap turn with `TypeError: undefined is not an object (evaluating
-					// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
-					// instead of turning a malformed side-channel response into a session-mute crash.
-					const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
-					assistantMessage = this.#obfuscator?.hasSecrets()
-						? { ...event.message, content: deobfuscateAssistantContent(this.#obfuscator, rawContent) }
-						: { ...event.message, content: rawContent };
-					reportUsage(assistantMessage);
-					break;
+				const resolved = resolveModelOverride([selector.raw], this.#modelRegistry, this.settings);
+				const candidate = resolved.model ?? this.#modelRegistry.find(selector.provider, selector.id);
+				if (!candidate) {
+					skipped.push(selector.raw + ": not in the model catalog");
+					continue;
 				}
-				if (event.type === "error") {
-					reportUsage(event.error);
-					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+				const identity = formatModelStringWithRouting(candidate);
+				if (visited.has(identity)) continue;
+				visited.add(identity);
+				let reason: string | undefined;
+				const candidateSelector = formatModelString(candidate);
+				// The pinned prompt/history cannot be safely rewritten by the live SDK
+				// builder: it mutates the main session. Do not send it to a stricter reader.
+				if (
+					this.discoveredSkills.some(
+						skill =>
+							isSkillAvailable(skill, skillsSettings, originalSelector) &&
+							!isSkillAvailable(skill, skillsSettings, candidateSelector),
+					)
+				) {
+					reason = "stricter skill visibility than the side-turn snapshot";
+				} else if (
+					cfgMcpDisabledForMatchingModels
+						.get(this.settings)
+						.some(
+							server =>
+								isMcpServerAllowed(this.settings, originalSelector, server) &&
+								!isMcpServerAllowed(this.settings, candidateSelector, server),
+						) ||
+					[...this.#tools.registry.values()].some(
+						tool =>
+							isMcpToolAllowed(this.settings, originalSelector, tool) &&
+							!isMcpToolAllowed(this.settings, candidateSelector, tool),
+					)
+				) {
+					reason = "stricter MCP visibility than the side-turn snapshot";
+				} else if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) {
+					reason = "effort floor above the per-spawn ceiling";
+				} else if (!this.#maintenance.contextFitsModel(candidate)) {
+					reason = "conversation does not fit its context window";
+				} else if (args.maxTokens !== undefined && ephemeralMaxTokensRejection(candidate)) {
+					reason = "does not support the requested output-token cap";
+				} else if (args.tools === false && requiresNativeTools(candidate)) {
+					reason = "transport requires native tools";
 				}
+				if (reason) {
+					skipped.push(selector.raw + ": " + reason);
+					continue;
+				}
+				let apiKey: string | undefined;
+				try {
+					apiKey = await this.#modelRegistry.getApiKey(candidate, this.sessionId, { signal: args.signal });
+				} catch (error) {
+					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
+				}
+				if (!apiKey) {
+					skipped.push(selector.raw + ": no usable credential");
+					continue;
+				}
+				return {
+					model: candidate,
+					thinkingLevel: clampThinkingLevelToCeiling(
+						candidate,
+						resolveThinkingLevelForModel(
+							candidate,
+							selector.thinkingLevel === "auto"
+								? undefined
+								: selector.thinkingLevel === "inherit"
+									? thinkingLevel
+									: (selector.thinkingLevel ?? thinkingLevel),
+						),
+						ceiling,
+					),
+					role,
+				};
 			}
-		} catch (error) {
-			streamAbort.abort();
-			throw error;
-		} finally {
-			if (!args.conversationKey) {
-				for (const [providerKey, state] of this.#providerSessionState) {
-					try {
-						state.releaseSession?.(sideSessionId);
-					} catch (error) {
-						logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
-					}
-				}
-			}
 		}
-
-		if (!assistantMessage) {
-			throw new Error("Ephemeral turn ended without a final message");
-		}
-		const replyText = this.#deobfuscateFromProvider(providerReplyText);
-		if (args.onTextDelta && replyText.length > emittedReplyText.length) {
-			await args.onTextDelta(replyText.slice(emittedReplyText.length));
-		}
-		const sanitizedMessage: AssistantMessage = {
-			...assistantMessage,
-			content: assistantMessage.content.filter(block => block.type !== "toolCall"),
-		};
-		return {
-			replyText:
-				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
-			assistantMessage: sanitizedMessage,
-		};
+		return undefined;
 	}
 
 	async #prepareSideHistory(history: readonly Message[], signal?: AbortSignal): Promise<AgentMessage[]> {

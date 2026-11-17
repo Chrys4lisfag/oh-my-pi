@@ -110,6 +110,7 @@ export function runBtwTurn(
 		promptImages: args.images,
 		history,
 		conversationKey: args.conversationKey,
+		retryFallback: true,
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,

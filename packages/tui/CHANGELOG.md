@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Queued steering already sent mid-response is listed separately and no longer offers an edit action it cannot perform.
 - Prevented a second history replay when an external-editor update is followed by a delayed terminal resize.
 - Fixed open model pickers retaining providers after session restrictions change.
 - Distinguish retained source images from Snapcompact frames in expanded compaction details.

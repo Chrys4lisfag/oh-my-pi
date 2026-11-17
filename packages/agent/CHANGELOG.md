@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added request-local model and tool selection for side requests without changing the main agent.
+
 ### Fixed
 
 - Fixed immediate compaction after history packing skipping the packed archive or its retained recent turns.

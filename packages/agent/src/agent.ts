@@ -946,20 +946,20 @@ export class Agent {
 		this.#appendOnlyContext = manager;
 	}
 
-	#toolsForModel(model: Model): AgentTool[] {
-		if (model.api !== "cursor-agent" || !this.#getCursorTools) return this.#state.tools;
+	#toolsForModel(model: Model, tools: AgentTool[] = this.#state.tools): AgentTool[] {
+		if (model.api !== "cursor-agent" || !this.#getCursorTools) return tools;
 		const cursorTools = this.#getCursorTools();
-		if (cursorTools.length === 0) return this.#state.tools;
+		if (cursorTools.length === 0) return tools;
 
-		const names = new Set(this.#state.tools.map(tool => tool.name));
+		const names = new Set(tools.map(tool => tool.name));
 		let merged: AgentTool[] | undefined;
 		for (const tool of cursorTools) {
 			if (names.has(tool.name)) continue;
-			merged ??= this.#state.tools.slice();
+			merged ??= tools.slice();
 			merged.push(tool);
 			names.add(tool.name);
 		}
-		return merged ?? this.#state.tools;
+		return merged ?? tools;
 	}
 
 	/**
@@ -978,14 +978,15 @@ export class Agent {
 	async buildSideRequestContext(
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
+		options?: { model?: Model; tools?: AgentTool[]; includeInactiveTools?: boolean },
 	): Promise<Context> {
-		const model = this.#state.model;
+		const model = options?.model ?? this.#state.model;
 		if (!model) throw new Error("No active model on agent");
 		const ownedDialect = this.#ownedDialect(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
 		const tools = ownedDialect
 			? []
-			: (normalizeTools(this.#toolsForModel(model), {
+			: (normalizeTools(this.#toolsForModel(model, options?.tools), {
 					injectIntent: this.#intentTracing,
 					intentDescription: this.#intentDescription,
 					pruneDescriptions: this.#pruneToolDescriptions,
@@ -993,9 +994,9 @@ export class Agent {
 		let context: Context = { systemPrompt, messages, tools };
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
-		context = this.#sentToolDefinitions.withInactiveTools(context);
+		if (options?.includeInactiveTools !== false) context = this.#sentToolDefinitions.withInactiveTools(context);
 		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model);
-		context = this.#sentToolDefinitions.withInactiveTools(context);
+		if (options?.includeInactiveTools !== false) context = this.#sentToolDefinitions.withInactiveTools(context);
 		return context;
 	}
 

@@ -12,6 +12,8 @@ import { theme } from "../theme/theme";
 export interface QueuedMessageGroup {
 	readonly label: string;
 	readonly messages: readonly string[];
+	/** False for messages already delivered and no longer restorable. Default: true. */
+	readonly editable?: boolean;
 }
 
 /**
@@ -39,9 +41,11 @@ export class QueuedMessagesBand extends Container {
 				this.addChild(new TruncatedText(theme.fg("dim", `  ${index + 1}. ${message}`), 1, 0));
 			}
 		}
-		this.addChild(
-			new TruncatedText(theme.fg("dim", `  ${theme.tree.hook} ${formatKeyHint(dequeueKey)} to edit`), 1, 0),
-		);
+		if (groups.some(group => group.editable !== false && group.messages.length > 0)) {
+			this.addChild(
+				new TruncatedText(theme.fg("dim", `  ${theme.tree.hook} ${formatKeyHint(dequeueKey)} to edit`), 1, 0),
+			);
+		}
 		const editTitle = `Edit  ${formatTooltipKey(dequeueKey)}`;
 
 		const count = groups.reduce((sum, group) => sum + group.messages.length, 0);
@@ -72,20 +76,21 @@ export class QueuedMessagesBand extends Container {
 						),
 					);
 				}
-				children.push(
-					node(
-						"row",
-						{
-							role: "omp.queue.edit",
-							gap: "xs",
-							align: "center",
-							title: editTitle,
-							actions: { click: "queue.edit" },
-						},
-						[kbd(dequeueKey), text("Edit")],
-						"edit",
-					),
-				);
+				if (group.editable !== false)
+					children.push(
+						node(
+							"row",
+							{
+								role: "omp.queue.edit",
+								gap: "xs",
+								align: "center",
+								title: editTitle,
+								actions: { click: "queue.edit" },
+							},
+							[kbd(dequeueKey), text("Edit")],
+							"edit",
+						),
+					);
 				pills.push(
 					node(
 						"row",

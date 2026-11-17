@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- Fixed `/btw` stopping on provider timeouts without consulting configured retry fallback chains; side-turn recovery now keeps the main session unchanged and never combines partial replies or bypasses model restrictions.
 - Fixed editing or deleting recent tree/rewind messages replaying the entire conversation when the affected turn is still on screen; older changes still rewrite native history exactly.
 - Reduced large-session message deletion stalls without weakening concurrent-change checks or atomic persistence.
 - Fixed excluded MCP tools leaking through queued device notices after starting a new session or changing models.
