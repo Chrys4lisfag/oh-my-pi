@@ -12,12 +12,14 @@ import {
 	type FileLockHandle,
 	getGlobalDaemonRuntimeDir,
 	logger,
+	sanitizeText,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import { type DaemonBrokerClient, daemonClientForGlobal, daemonClientForProject } from "../../launch/client";
 import { describeDaemon, describeQuietly, stopQuietly, waitReady } from "../../launch/ensure";
 import { canonicalProjectDir, daemonRuntimeDir } from "../../launch/paths";
 import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { BROWSER_COOKIE_FLUSH_WORKER_ARG } from "../../cli/worker-selectors";
 import { resolveWorkerSpawnCmd } from "../../subprocess/worker-client";
 import { throwIfAborted } from "../tool-errors";
@@ -35,6 +37,8 @@ import { COOKIE_FLUSH_READY } from "./cookie-flush";
 const READY_LOG_PATTERN = String.raw`DevTools listening on ws://\S+`;
 const READY_TIMEOUT_MS = 30_000;
 const PROBE_TIMEOUT_MS = 1_500;
+/** Lines of Chrome's output a failed start reports. */
+const OUTPUT_TAIL_LINES = 6;
 /** describe→start rounds before giving up; bounds cross-process start races and wedged-Chrome replacement. */
 const ENSURE_ATTEMPTS = 3;
 const GLOBAL_BROWSER_SCOPE = "browser-state";
@@ -103,10 +107,13 @@ async function probeEndpoint(wsEndpoint: string): Promise<boolean> {
 
 /**
  * Ensure the project-shared or global automation Chromium is running and
- * reachable. Each describe→adopt-or-start round holds a cross-process profile
- * claim so racing clients adopt the first launch without rewriting its live
- * preferences. Returns null when Chromium or its broker is unavailable;
- * callers must surface the failure, never substitute a temporary profile.
+ * reachable, launching it under the daemon broker when needed. Each
+ * describe→adopt-or-start round holds a cross-process profile claim so racing
+ * clients adopt the first launch without rewriting its live preferences.
+ * Throws a ToolError naming why the shared path is unavailable (no resolvable
+ * Chromium, a broker failure, Chrome exiting or never becoming reachable, the
+ * profile held by another process), with the tail of Chrome's output; callers
+ * must surface the failure, never substitute a temporary profile.
  *
  * Per-open process flags are intentionally absent: a running shared Chromium
  * cannot be relaunched for one tab, so invalid-certificate handling stays
@@ -118,7 +125,7 @@ export async function ensureSharedBrowser(opts: {
 	globalState?: boolean;
 	viewport?: { width: number; height: number };
 	signal?: AbortSignal;
-}): Promise<SharedBrowserEndpoint | null> {
+}): Promise<SharedBrowserEndpoint> {
 	const client = opts.globalState
 		? await daemonClientForGlobal(GLOBAL_BROWSER_SCOPE)
 		: await daemonClientForProject(opts.projectDir);
@@ -131,8 +138,9 @@ export async function ensureSharedBrowser(opts: {
 		restoreSession: opts.globalState === true,
 		viewport: opts.viewport,
 	});
-	if (!launch) return null;
+	if (!launch) throw new ToolError("Shared browser daemon unavailable: no Chromium executable could be resolved");
 	await fs.mkdir(userDataDir, { recursive: true, mode: 0o700 });
+	let reason = "no attempt settled";
 	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
 		throwIfAborted(opts.signal);
 		// Chromium reads Preferences only at startup and rewrites them from
@@ -144,7 +152,7 @@ export async function ensureSharedBrowser(opts: {
 		// starts Chrome, so every launch runs on a prepared profile.
 		const claim = await claimProfile(userDataDir, opts.signal);
 		try {
-			const endpoint = await adoptOrStart(
+			const round = await adoptOrStart(
 				client,
 				name,
 				launch,
@@ -154,15 +162,19 @@ export async function ensureSharedBrowser(opts: {
 				claim !== null,
 				opts.signal,
 			);
-			if (endpoint) {
-				if (opts.globalState) await ensureCookieFlushDaemon(client, name, endpoint.wsEndpoint, opts.signal);
-				return endpoint;
+			if (typeof round !== "string") {
+				if (opts.globalState) await ensureCookieFlushDaemon(client, name, round.wsEndpoint, opts.signal);
+				return round;
 			}
+			reason = round;
 		} finally {
 			claim?.release();
 		}
 	}
-	return null;
+	const logPath = path.join(daemonRuntimeDir(client.projectDir), "daemons", name, "output.log");
+	throw new ToolError(
+		`Shared browser daemon unavailable after ${ENSURE_ATTEMPTS} attempts: ${reason}. Chrome's output: ${logPath}; \`omp ps\` lists the ${name} daemon.`,
+	);
 }
 
 /** Claim the shared profile; null when another client held it past the wait. */
@@ -252,8 +264,9 @@ export async function restartSharedBrowser(
  * One describe→adopt-or-start round. Starts Chrome only when this round holds
  * the profile claim and the broker established that no live daemon owns the
  * profile, after preparing its preferences and retaining global sessions or
- * discarding project sessions. Adopting a browser never writes the profile.
- * Resolves undefined when the caller should run another round.
+ * discarding project sessions; adopting an existing browser never writes the
+ * profile. Resolves why it got no endpoint when the caller should run another
+ * round.
  */
 async function adoptOrStart(
 	client: DaemonBrokerClient,
@@ -264,12 +277,12 @@ async function adoptOrStart(
 	globalState: boolean,
 	claimed: boolean,
 	signal?: AbortSignal,
-): Promise<SharedBrowserEndpoint | undefined> {
+): Promise<SharedBrowserEndpoint | string> {
 	const described = await describeDaemon(client, name, "Shared browser", signal);
 	// No settled answer: Chrome may be running on the profile, so it must not be
 	// prepared, and a start without preparing it restores the stale session.
 	// Describe again next round.
-	if (described.status === "unknown") return undefined;
+	if (described.status === "unknown") return "the daemon broker did not answer";
 	const existing = described.status === "found" ? described.daemon : undefined;
 	if (existing && existing.state !== "exited" && existing.state !== "failed") {
 		const settled =
@@ -282,11 +295,11 @@ async function adoptOrStart(
 		// Live record but unreachable Chrome (wedged, or readiness never
 		// matched): replace it rather than handing out a dead endpoint.
 		await stopQuietly(client, name, "Shared browser", signal);
-		return undefined;
+		return `the running Chrome (pid ${settled?.pid ?? existing.pid ?? "?"}) did not answer on its DevTools endpoint, so it was stopped`;
 	}
 	// Without the claim the profile cannot be prepared, and an unprepared start
 	// restores the stale session; the claim holder starts Chrome instead.
-	if (!claimed) return undefined;
+	if (!claimed) return "another omp process held the shared browser profile while starting Chrome";
 	await seedOwnedProfilePreferences(userDataDir, globalState);
 	if (!globalState) await discardOwnedProfileSessions(userDataDir);
 	try {
@@ -309,22 +322,48 @@ async function adoptOrStart(
 			},
 			signal,
 		);
-		if (started.op !== "start") return undefined;
+		if (started.op !== "start") return `the daemon broker answered the start with ${started.op}`;
 		const wsEndpoint = started.readyTimedOut ? undefined : wsEndpointOf(started.daemon);
 		if (wsEndpoint && (await probeEndpoint(wsEndpoint))) {
 			return { wsEndpoint, pid: started.daemon.pid, daemonName: name, projectDir: client.projectDir, runtimeDir };
 		}
+		const daemon = started.daemon;
+		const failure =
+			daemon.state === "exited" || daemon.state === "failed"
+				? `Chrome (${launch.executablePath}) exited${daemon.exitCode === undefined ? "" : ` with code ${daemon.exitCode}`}${daemon.exitReason ? ` (${daemon.exitReason})` : ""} before it was ready`
+				: started.readyTimedOut
+					? `Chrome (${launch.executablePath}) printed no DevTools endpoint within ${READY_TIMEOUT_MS / 1000}s`
+					: `Chrome (${launch.executablePath}) did not answer on its DevTools endpoint`;
+		const tail = await outputTail(client, name, signal);
 		await stopQuietly(client, name, "Shared browser", signal);
+		return tail ? `${failure}; its last output: ${tail}` : failure;
 	} catch (error) {
 		throwIfAborted(signal);
 		// Lost a cross-process start race ("already starting/ready"); the next
 		// describe round adopts the winner's endpoint.
-		logger.debug("Shared browser start contention", {
-			name,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		const message = error instanceof Error ? error.message : String(error);
+		logger.debug("Shared browser start contention", { name, error: message });
+		return `the daemon broker refused the start: ${message}`;
 	}
-	return undefined;
+}
+
+/** The last lines Chrome printed under the broker, one line; empty when the broker has none to give. */
+async function outputTail(client: DaemonBrokerClient, name: string, signal?: AbortSignal): Promise<string> {
+	try {
+		const result = await client.request(
+			{ op: "logs", name, lines: OUTPUT_TAIL_LINES, head: false, follow: false, timeoutMs: 1_000 },
+			signal,
+		);
+		if (result.op !== "logs") return "";
+		return sanitizeText(result.text)
+			.split("\n")
+			.map(line => line.trim())
+			.filter(line => line.length > 0)
+			.join(" | ");
+	} catch {
+		throwIfAborted(signal);
+		return "";
+	}
 }
 
 async function persistGlobalBrowser(

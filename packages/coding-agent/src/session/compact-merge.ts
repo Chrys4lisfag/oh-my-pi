@@ -8,7 +8,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Message, TextContent } from "@oh-my-pi/pi-ai";
 import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, spillUrl } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import archivePreamble from "../prompts/system/compact-merge-archive.md" with { type: "text" };
 import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
@@ -327,7 +327,7 @@ export function planCompactMerge(options: {
 			previousText = previous.summary;
 		}
 	}
-	const recovery = options.artifactId ? `artifact://${options.artifactId}` : "the original session journal";
+	const recovery = options.artifactId ? spillUrl(options.artifactId) : "the original session journal";
 	const regions = collectShakeRegions(prefix, tokenizer, { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0 }).filter(
 		region =>
 			region.kind === "toolResult" || (region.entry.type === "message" && region.entry.message.role === "assistant"),

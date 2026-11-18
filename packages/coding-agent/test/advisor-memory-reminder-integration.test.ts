@@ -99,7 +99,7 @@ describe("advisor memory reminder integration", () => {
 		const eighthContext = JSON.stringify(advisorMock.calls[7].context.messages);
 		expect(eighthContext).toContain("advisor-memory-reminder");
 		expect(eighthContext).toContain("MUST use `recall`");
-		expect(eighthContext).toContain("artifact://");
+		expect(eighthContext).toMatch(/local:\/\/\d+\.log/);
 
 		const stats = session.getAdvisorStats();
 		expect(stats.memoryReminderInjections).toBe(1);
@@ -126,12 +126,10 @@ describe("advisor memory reminder integration", () => {
 		expect(JSON.stringify(advisorMock.calls[11].context.messages)).toContain("advisor-memory-reminder");
 		expect(session.getAdvisorStats().memoryReminderInjections).toBe(2);
 
-		const artifactsDir = sessionManager.getArtifactsDir();
-		if (!artifactsDir) throw new Error("Expected persisted artifact directory");
-		const artifactFiles = await fs.readdir(artifactsDir);
-		const artifactContents = await Promise.all(
-			artifactFiles.map(file => fs.readFile(`${artifactsDir}/${file}`, "utf8")),
-		);
-		expect(artifactContents.some(content => content.includes(memoryInstructions))).toBe(true);
+		const spillId = /local:\/\/(\d+)\.log/.exec(eighthContext)?.[1];
+		if (!spillId) throw new Error("Expected the reminder to name its instructions spill");
+		const spillPath = await sessionManager.getArtifactPath(spillId);
+		if (!spillPath) throw new Error("Expected a persisted instructions spill");
+		expect(await fs.readFile(spillPath, "utf8")).toContain(memoryInstructions);
 	});
 });

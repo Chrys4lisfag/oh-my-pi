@@ -1,3 +1,4 @@
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -249,7 +250,9 @@ describe("global browser state", () => {
 	}
 
 	it("fails instead of substituting a temporary profile when the global broker is unavailable", async () => {
-		spyOn(shared, "ensureSharedBrowser").mockResolvedValue(null);
+		spyOn(shared, "ensureSharedBrowser").mockRejectedValue(
+			new ToolError("Shared browser daemon unavailable: the daemon broker did not answer"),
+		);
 		const temporaryLaunch = spyOn(launch, "launchHeadlessBrowser").mockRejectedValue(new Error("temporary launch"));
 		await expect(
 			acquireBrowser({ kind: "headless", headless: true, globalState: true }, { cwd: os.tmpdir() }),

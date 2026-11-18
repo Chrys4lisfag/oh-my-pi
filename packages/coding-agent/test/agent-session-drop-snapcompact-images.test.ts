@@ -174,11 +174,9 @@ describe("AgentSession.dropSnapcompactImages", () => {
 	}
 
 	async function artifact(id: string) {
-		const dir = session.sessionManager.getArtifactsDir()!;
-		const file = (await fs.readdir(dir)).find(name => name.startsWith(`${id}.`) && name.endsWith(".log"));
+		const file = await session.sessionManager.getArtifactPath(id);
 		if (!file) throw new Error(`Missing recovery artifact ${id}`);
-		const filePath = path.join(dir, file);
-		return { filePath, text: await fs.readFile(filePath, "utf8") };
+		return { filePath: file, text: await fs.readFile(file, "utf8") };
 	}
 
 	async function expectSafeContext(current = session) {
@@ -194,7 +192,7 @@ describe("AgentSession.dropSnapcompactImages", () => {
 			expect(text).not.toContain("PRIVATE-READER");
 			expect(text).toContain(HEAD);
 			expect(text).toContain(TAIL);
-			expect(text).toContain("artifact://");
+			expect(text).toMatch(/local:\/\/\d+\.log/);
 		}
 		const wire = JSON.stringify(await current.convertMessagesToLlm(current.messages));
 		expect(wire).toContain(SOURCE_IMAGE);
@@ -223,10 +221,10 @@ describe("AgentSession.dropSnapcompactImages", () => {
 		const topology = manager.getEntries().map(({ id, parentId }) => ({ id, parentId }));
 		const before = await fs.readFile(file, "utf8");
 		const save = manager.saveArtifact.bind(manager);
-		const saved = vi.spyOn(manager, "saveArtifact").mockImplementation(async (content, type) => {
+		const saved = vi.spyOn(manager, "saveArtifact").mockImplementation(async content => {
 			expect(entry(compaction)).toEqual(original);
 			expect(await fs.readFile(file, "utf8")).toBe(before);
-			const id = await save(content, type);
+			const id = await save(content);
 			expect(id).toBeDefined();
 			expect((await artifact(id!)).text).toBe(content);
 			expect(entry(compaction)).toEqual(original);
@@ -363,7 +361,7 @@ describe("AgentSession.dropSnapcompactImages", () => {
 		const result = await session.dropSnapcompactImages();
 		const live = JSON.stringify(session.messages);
 		for (const text of [HEAD, MIDDLE, TAIL]) expect(live).not.toContain(text);
-		expect(live).toContain(`artifact://${result.artifactId}`);
+		expect(live).toContain(`local://${result.artifactId}.log`);
 		expect(entry(compaction).preserveData?.[snapcompact.PRESERVE_KEY]).toBeUndefined();
 		expect((await artifact(result.artifactId!)).text).toContain(MIDDLE);
 	});
@@ -443,8 +441,8 @@ describe("AgentSession.dropSnapcompactImages", () => {
 		await persist();
 		const original = structuredClone(entry(compaction));
 		const save = session.sessionManager.saveArtifact.bind(session.sessionManager);
-		vi.spyOn(session.sessionManager, "saveArtifact").mockImplementation(async (content, type) => {
-			const id = await save(content, type);
+		vi.spyOn(session.sessionManager, "saveArtifact").mockImplementation(async content => {
+			const id = await save(content);
 			session.sessionManager.branch(kept);
 			return id;
 		});

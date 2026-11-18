@@ -120,7 +120,7 @@ describe("/shake snapcompact-images", () => {
 		expect(messages).not.toContain(MIDDLE);
 		expect(messages).toContain(HEAD);
 		expect(messages).toContain(TAIL);
-		expect(messages).toContain("artifact://");
+		expect(messages).toMatch(/local:\/\/\d+\.log/);
 		expect(modelCalls).toBe(0);
 	}
 
@@ -132,7 +132,7 @@ describe("/shake snapcompact-images", () => {
 		expect(text).toContain("cached variants");
 		expect(text).toContain("imaged middle");
 		expect(text).toContain("no longer in active context");
-		expect(text).toContain("artifact://");
+		expect(text).toMatch(/local:\/\/\d+\.log/);
 	});
 
 	it("routes the TUI mode to the real controller and refreshes the visible transcript", async () => {
@@ -161,7 +161,7 @@ describe("/shake snapcompact-images", () => {
 		expect(requestRender).toHaveBeenCalledTimes(1);
 		expect(showError).not.toHaveBeenCalled();
 		expect(showWarning).not.toHaveBeenCalled();
-		expect(output.join("\n")).toContain("artifact://");
+		expect(output.join("\n")).toMatch(/local:\/\/\d+\.log/);
 		output.length = 0;
 		await ctx.handleShakeCommand("snapcompact-images");
 		expect(output.join("\n")).toContain("No stored Snapcompact images found on this branch.");
@@ -205,7 +205,7 @@ describe("/shake snapcompact-images", () => {
 		expect(prompt).not.toHaveBeenCalled();
 		expect(modelCalls).toBe(0);
 		expect(output.join("\n")).toContain("2 stored Snapcompact frames");
-		expect(output.join("\n")).toContain("artifact://");
+		expect(output.join("\n")).toMatch(/local:\/\/\d+\.log/);
 		const reopened = await SessionManager.open(file);
 		try {
 			const entry = reopened.getEntry(compactionId);

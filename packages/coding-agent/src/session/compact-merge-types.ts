@@ -1,3 +1,4 @@
+import { spillUrl } from "@oh-my-pi/pi-utils";
 export const DEFAULT_COMPACT_MERGE_TARGET_MESSAGES = 600;
 export const MIN_COMPACT_MERGE_TARGET_MESSAGES = 4;
 
@@ -46,5 +47,5 @@ export function formatCompactMergeResult(result: CompactMergeResult): string {
 	const counts = result.countKind === "wire" ? "wire messages" : "estimated messages (conservative bound)";
 	if (!result.changed)
 		return `Compact merge: no eligible older turns; ${result.beforeMessages} ${counts}, target ${result.targetMessages}.`;
-	return `Compact merge: ${result.beforeMessages} → ${result.afterMessages} ${counts} (target ${result.targetMessages}); ${result.mergedMessages} messages archived; ${result.toolResultsShaken} tool results, ${result.assistantBlocksShaken} assistant blocks, ${result.thinkingBlocksShaken} thinking blocks shaken. Estimated tokens: ${result.tokensBefore} → ${result.tokensAfter}.${result.artifactId ? ` Recovery: artifact://${result.artifactId}.` : ""}`;
+	return `Compact merge: ${result.beforeMessages} → ${result.afterMessages} ${counts} (target ${result.targetMessages}); ${result.mergedMessages} messages archived; ${result.toolResultsShaken} tool results, ${result.assistantBlocksShaken} assistant blocks, ${result.thinkingBlocksShaken} thinking blocks shaken. Estimated tokens: ${result.tokensBefore} → ${result.tokensAfter}.${result.artifactId ? ` Recovery: ${spillUrl(result.artifactId)}.` : ""}`;
 }

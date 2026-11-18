@@ -114,7 +114,9 @@ describe("BTW request-local fallback", () => {
 		expect(attempts).toEqual([primary.id, fallback.id]);
 		expect(s.model).toBe(primary);
 		expect(s.messages).toEqual(main);
-		expect(s.sessionManager.getEntries()).toEqual(entries);
+		// Side attempts journal their usage; the conversation itself is untouched.
+		const conversation: unknown[] = s.sessionManager.getEntries().filter(entry => entry.type !== "model_usage");
+		expect(conversation).toEqual(entries);
 		expect(lineages[1]).not.toBe(lineages[0]);
 	});
 	it("does not route elsewhere when the caller cancels", async () => {

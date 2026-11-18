@@ -4,17 +4,19 @@ import { getWebKitHostPath, isRecord, logger, untilAborted } from "@oh-my-pi/pi-
 import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes";
 import type { ToolSession } from "../sdk";
 import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { resolveCmuxKind } from "./browser/cmux/rpc";
-import { describeRelayTargets, listRelayTargets, type RelayTarget, resolveSpawnArgs } from "./browser/attach";
+import { CmuxUnavailableError, resolveCmuxKind } from "./browser/cmux/rpc";
+import { type CdpTarget, describeCdpTargets, listCdpTargets, resolveSpawnArgs } from "./browser/attach";
 import {
 	acquireBrowser,
 	browserKey,
 	type BrowserKind,
 	type BrowserKindTag,
 	holdBrowser,
+	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./browser/registry";
 import { ensureChromiumExecutable } from "./browser/launch";
+import { type EmulationViewport, viewportSchema } from "./browser/emulation";
 import { sameAddress } from "./browser/navigation";
 import { resolveInitScriptSources } from "./browser/open-options";
 import { resolveRelayKind } from "./browser/relay/kind";
@@ -26,6 +28,7 @@ import { resolveWebKitKind } from "./browser/webkit/kind";
 import type { AriaSnapshotOptions } from "./browser/aria/aria-snapshot";
 import type { ScreenshotResult } from "./browser/tab-protocol";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { Viewport } from "puppeteer-core";
 import {
 	type AcquireTabResult,
 	acquireTab,
@@ -134,8 +137,8 @@ const browserSchema = type({
 	"target?": type("string").describe(
 		"URL/title substring picking the page to drive; inside Tern, adopts the user's browser block (or its id)",
 	),
-	"viewport?": { width: "number", height: "number", "scale?": "number" },
-	"wait_until?": type("'load' | 'domcontentloaded' | 'networkidle0' | 'networkidle2'").describe(
+	"viewport?": viewportSchema,
+	"wait_until?": type("'load' | 'domcontentloaded' | 'networkidle' | 'networkidle0' | 'networkidle2'").describe(
 		"navigation wait condition",
 	),
 	"dialogs?": type("'accept' | 'dismiss'").describe("auto-handle dialogs"),
@@ -364,7 +367,6 @@ export function createBrowserPrelude(session: ToolSession): EvalPreludeDefinitio
 	return createBrowserPreludeDefinition(session, {
 		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
 		status: describeBrowserCall,
-
 	});
 }
 
@@ -487,6 +489,16 @@ async function invokeBrowser(
 	}
 }
 
+/** An open's `viewport` as Puppeteer sizes a page. */
+function puppeteerViewport(viewport: EmulationViewport): Viewport {
+	return {
+		width: viewport.width,
+		height: viewport.height,
+		deviceScaleFactor: viewport.scale,
+		isMobile: viewport.isMobile,
+		hasTouch: viewport.hasTouch,
+	};
+}
 /** Engine directories whose update failed in this process: their installed engine runs without another attempt. */
 const failedWebKitUpdates = new Set<string>();
 
@@ -547,7 +559,7 @@ async function openBrowser(
 	const existing = getTab(name);
 	if (existing && browserKey(existing.browser.kind) !== browserKey(kind)) {
 		throw new ToolError(
-			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}). Close it first.`,
+			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
 		);
 	}
 	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
@@ -588,13 +600,7 @@ async function openBrowser(
 		const browser = await untilAborted(openSignal, () =>
 			acquireBrowser(kind, {
 				cwd: session.cwd,
-				viewport: params.viewport
-					? {
-						width: params.viewport.width,
-						height: params.viewport.height,
-						deviceScaleFactor: params.viewport.scale,
-					}
-					: undefined,
+				viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
 				signal: openSignal,
 			}),
 		);
@@ -630,14 +636,9 @@ async function openBrowser(
 			result = await untilAborted(openSignal, () =>
 				acquireTab(name, browser, {
 					url: params.url,
-					waitUntil: params.wait_until,
-					viewport: params.viewport
-						? {
-							width: params.viewport.width,
-							height: params.viewport.height,
-							deviceScaleFactor: params.viewport.scale,
-						}
-						: undefined,
+					// Playwright's `networkidle` (no connections for 500 ms) is Puppeteer's `networkidle0`.
+					waitUntil: params.wait_until === "networkidle" ? "networkidle0" : params.wait_until,
+					viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
 					target: params.target,
 					timeoutMs,
 					deadlineStartMs: deadlineStart,
@@ -698,10 +699,9 @@ async function openBrowser(
 }
 
 /**
- * The user's own pages `target` can adopt, from the browser an open with
- * `target` would drive: a Tern window's browser blocks, or the relay's
- * Chrome pages. The browser is acquired as an open does (the loopback relay
- * starts on demand) and released again.
+ * The pages `target` can adopt, from the browser an open with `target` would drive: a Tern window's browser
+ * blocks, the relay's Chrome pages, or the pages of an attached CDP endpoint. The relay and Tern are acquired as
+ * an open does (the loopback relay starts on demand) and released again; a CDP endpoint answers its `/json` list.
  */
 async function listTargets(
 	session: ToolSession,
@@ -712,25 +712,33 @@ async function listTargets(
 ): Promise<AgentToolResult<unknown>> {
 	// Resolve as an open naming a target: inside Tern that selects Tern even when the `browser.tern` setting is off.
 	const kind = resolveBrowserKind({ ...params, target: params.target ?? "" }, session);
-	if (kind.kind !== "tern" && kind.kind !== "relay") {
+	if (kind.kind !== "tern" && kind.kind !== "relay" && kind.kind !== "connected") {
 		throw new ToolError(
-			`No pages to adopt here (the browser would be ${describeKind(kind)}): targets exist only inside a Tern pane (its browser blocks) or with the omp relay (app: "relay" or the browser.relay setting).`,
+			`No pages to adopt here (the browser would be ${describeKind(kind)}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: "relay" or the browser.relay setting), or at a CDP endpoint (app: "http://127.0.0.1:9222" or the browser.cdpUrl setting).`,
 		);
 	}
 	details.browser = kind.kind;
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const listSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	try {
+		if (kind.kind === "connected") {
+			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
+			const targets = await untilAborted(listSignal, () => listCdpTargets(cdpUrl, listSignal));
+			details.value = targets;
+			return toolResult(details)
+				.text(describeCdpTargets(targets, `Pages at ${cdpUrl}`))
+				.done();
+		}
 		const browser = await untilAborted(listSignal, () =>
 			acquireBrowser(kind, { cwd: session.cwd, signal: listSignal }),
 		);
 		holdBrowser(browser);
 		try {
-			let targets: TernTarget[] | RelayTarget[];
+			let targets: TernTarget[] | CdpTarget[];
 			let text: string;
 			if (kind.kind === "relay") {
-				targets = await untilAborted(listSignal, () => listRelayTargets(kind.cdpUrl, listSignal));
-				text = describeRelayTargets(targets);
+				targets = await untilAborted(listSignal, () => listCdpTargets(kind.cdpUrl, listSignal));
+				text = describeCdpTargets(targets, "Chrome pages via the relay");
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -839,7 +847,7 @@ async function runBrowser(
 /** Persist over-cap browser run output as a session artifact; mirrors the bash minimizer's save path. */
 async function saveBrowserOutputArtifact(session: ToolSession, fullText: string): Promise<string | undefined> {
 	try {
-		const alloc = await session.allocateOutputArtifact?.("browser-original");
+		const alloc = await session.allocateOutputArtifact?.();
 		if (!alloc?.path || !alloc.id) return undefined;
 		await Bun.write(alloc.path, fullText);
 		return alloc.id;

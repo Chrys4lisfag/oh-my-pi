@@ -1,3 +1,4 @@
+import { spillUrl } from "@oh-my-pi/pi-utils";
 /**
  * Public shape of the `shake` operation, kept in a dependency-free leaf module
  * so slash-command registries and controllers can import `formatShakeSummary`
@@ -33,7 +34,7 @@ export function formatShakeSummary(result: ShakeResult): string {
 		const count = result.imagesDropped ?? 0;
 		return count === 0
 			? "No stored Snapcompact images found on this branch."
-			: `Dropped ${count} stored Snapcompact frame${count === 1 ? "" : "s"} (including cached variants). The imaged middle is no longer in active context; available text edges remain.${result.artifactId ? ` Recovery: artifact://${result.artifactId}.` : ""}`;
+			: `Dropped ${count} stored Snapcompact frame${count === 1 ? "" : "s"} (including cached variants). The imaged middle is no longer in active context; available text edges remain.${result.artifactId ? ` Recovery: ${spillUrl(result.artifactId)}.` : ""}`;
 	}
 	if (result.mode === "images") {
 		const n = result.imagesDropped ?? 0;

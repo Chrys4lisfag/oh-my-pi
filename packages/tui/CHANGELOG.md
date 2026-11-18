@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Full-output references and the `[raw output: …]` footer name spills as `local://N.log` instead of `artifact://N`
+
 ### Added
 
 - Added external-editor actions to session tree and transcript rewind selectors, preserving selection and filters after editing.
@@ -19,16 +23,53 @@
 - Agent names in Task tool rows and agent hub rows take a colour of their own in the terminal UI: Main takes the theme accent, and subagents take one of six colours in the order they arrive, picked from the theme's own palette so each stays readable on its background; themes can set them with the optional `subagent1`–`subagent6` tokens ([#18987](https://github.com/can1357/oh-my-pi/pull/18987) by [@will-bogusz](https://github.com/will-bogusz))
 - Added a `wrap` overflow for `TableColumn` and `renderTableRowLines()`, which word-wraps such cells over extra lines and keeps their hard line breaks; `Table` renders them the same way ([#19506](https://github.com/can1357/oh-my-pi/issues/19506))
 
+- Custom message payloads accept `excludeFromContext`, kept through normalization and when a saved entry is restored ([#19550](https://github.com/can1357/oh-my-pi/pull/19550) by [@materemias](https://github.com/materemias))
 ### Changed
 
-- `StatusAccountIdentity` now carries an optional `credentialId` so hosts can attribute the usage segment to a credential-scoped (API-key) account, and cached usage invalidates when it changes ([#19456](https://github.com/can1357/oh-my-pi/issues/19456)) ([#19492](https://github.com/can1357/oh-my-pi/pull/19492) by [@thekitaev](https://github.com/thekitaev)).
+- Asks (`HtmlFormDialog`, `AskDialogComponent`) stack every question, the focused one open and the rest folded to their answer or up to four option pills, instead of question tabs, a Review tab and pages: in rows a scrolling panel (`chrome/ask-fold.ts`), natively one inline card (`native/ask-card.ts`, role `omp.ask.card`) whose pills a click picks, gliding between folded and open (`transition: "layout"`), without Hide. Both take `skipNotice`, `claimKeys` and `releaseKeys` (Esc and Tab past the last stop call it) and expose `keyHints()` for the host's composer in place of their rows footer, cap their rows panel at `terminal.rows - ASK_RESERVED_ROWS`, and no longer take `inputGuard` (`AskDialogInputGuard` is gone: the host keeps a draft's keys in the composer); `HtmlFormDialog.givenAnswers()` reports what changed from the defaults. Folded choices keep their options in view as pills, the chosen ones marked. The ask tool's pending call paints nothing in rows
+- `CustomEditor.faint` draws the rows composer faint (an ask above it holds the keys), `Editor.onUpFromTop` lets the host take ↑ on the first line; `StatusLineComponent.setAwaitingAnswer` turns the brand's spinner into a question mark
+- The composer's `ask` state (`ComposerNativeState.ask`): while an ask waits above it the placeholder says typing there skips it, it folds to its compact row away from the keys (`NativeEditorLayout.folded`, the composer `col`'s `folded`), and a draft that would skip it gets a `skips ask` chip and Skip & send
+- Model search treats `provider/model` specially: the text before `/` prefixes the provider (an exact provider first), the rest searches that provider's model ids, and those rows list ahead of other matches — `ol/` now shows Ollama models first instead of recent `…-sol` models
 
 ### Fixed
 
-- Ask form pictures in WebP, JPEG or GIF now show in Kitty-protocol terminals (Kitty, Ghostty, herdr) instead of leaving a blank gap ([#19512](https://github.com/can1357/oh-my-pi/pull/19512) by [@jaredlyon](https://github.com/jaredlyon))
-- Model mentions followed by punctuation collapse into editable chips without swallowing the punctuation ([#19445](https://github.com/can1357/oh-my-pi/pull/19445) by [@yuzu-octopus](https://github.com/yuzu-octopus))
-- `/copy` copies the prose a mid-turn `out://` reply showed, including a reply a command sent in its result, instead of the reply tool's own "Shown to the user." result ([#19551](https://github.com/can1357/oh-my-pi/pull/19551) by [@bannert1337](https://github.com/bannert1337))
-- Fixed tables in Ask forms cutting long cells off with an ellipsis and dropping their `<br>` lines; cells now wrap within their column ([#19506](https://github.com/can1357/oh-my-pi/issues/19506))
+- In Tern, typing `->` or `=>` in the composer no longer moves the caret to a new line; the queued message continues on the same line
+- Fixed long tool-approval prompts in Tern growing past the window and pushing the choices and Approve/Deny buttons off screen; the details now scroll within a few rows, as in the terminal view ([#19617](https://github.com/can1357/oh-my-pi/pull/19617) by [@c-w-z](https://github.com/c-w-z))
+- Table charts read `402.7 → 13.3 µs` with the unit on both sides; the change factor was off by the unit's scale (30,278,195× instead of 30×)
+- Enter on a checkbox group with nothing checked checks the focused box before moving on
+
+## [18.22.2] - 2026-11-18
+
+### Added
+
+- `ui.loop-blocked` log records now name what held the event loop (`cause`, `causeShare`, `top`), sampled by an always-on profiler; `PI_LOOP_SAMPLER=0` turns it off
+- Added the `async-notify` transcript block, which shows the output lines a running background job or service reported
+
+### Changed
+
+- On Windows, terminal output is written off the JS thread, so input and rendering stay responsive while the console drains a large repaint
+
+### Fixed
+
+- On Windows, omp no longer freezes when the terminal stops reading its output (a hung Windows Terminal, a paused ssh client); it keeps running and catches up once the terminal reads again
+
+## [18.22.1] - 2026-11-17
+
+### Added
+
+- Task tool and agent hub rows now use distinct, theme-aware colours for the main agent and subagents; themes can optionally customize the six subagent colours.
+- Added word wrapping for table columns and rows, preserving hard line breaks so long table content remains readable.
+
+### Changed
+
+- Improved terminal UI responsiveness and reduced CPU usage while streaming long responses, monitoring the event loop, and typing with macOS spell checking enabled.
+- Status account identities can now include an optional credential ID, allowing usage to be attributed to API-key accounts and cached usage to refresh when the credential changes.
+
+### Fixed
+
+- Images in Ask forms now render correctly in Kitty-protocol terminals, including Kitty, Ghostty, and herdr.
+- Fixed model mentions followed by punctuation so they become editable chips without consuming the punctuation.
+- Fixed /copy to copy the visible prose from mid-turn out:// replies, including replies sent by commands, instead of the tool's internal result text.
 
 ## [18.22.0] - 2026-11-16
 

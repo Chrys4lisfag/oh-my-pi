@@ -80,7 +80,7 @@ describe("compact merge pure planning", () => {
 		expect(result.summary).not.toContain("const retained = true;");
 		expect(result.summary).not.toContain("private reasoning");
 		expect(result.summary).not.toContain("opaque-reasoning");
-		expect(result.summary).toContain("artifact://17");
+		expect(result.summary).toContain("local://17.log");
 		expect(JSON.stringify(manager.getEntries())).toBe(original);
 	});
 
