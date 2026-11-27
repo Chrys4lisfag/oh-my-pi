@@ -4,6 +4,7 @@ import {
 	isOfficialAnthropicApiUrl,
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -11,7 +12,8 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
-import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	$env,
 	$flag,
@@ -145,6 +147,7 @@ import {
 	claudeToolPrefix,
 	getClaudeCodeVersion,
 } from "./claude-code-fingerprint";
+import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import {
 	buildCopilotDynamicHeaders,
 	getCachedCopilotIntegrationId,
@@ -443,7 +446,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 type AnthropicOpaqueClientAnchor = ProviderSessionState & {
 	stores: WeakMap<AnthropicMessagesClientLike, Map<string, ProviderSessionState>>;
 	/**
-	 * Bumped once per `/fast on` re-arm. Anchored states carry the value they
+	 * Bumped once per fast-mode re-arm. Anchored states carry the value they
 	 * last observed in `fastModeRearmGeneration`; a mismatch is a re-arm they
 	 * have not picked up yet. Never reset by `close()`: the sweep discards the
 	 * states themselves, so a monotone counter needs no second reset path.
@@ -904,6 +907,8 @@ export type AnthropicClientOptionsArgs = {
 	fetch?: FetchImpl;
 	maxRetryDelayMs?: number;
 	sessionId?: string;
+	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
+	parentSessionId?: string;
 	/** Working-identity cache key for this credential+host; undefined off the Copilot path. */
 	copilotCacheKey?: string;
 	/**
@@ -988,12 +993,27 @@ function isEmptyContentDelta(event: AnthropicStreamEvent): boolean {
 }
 
 /**
+ * The HTTP status the Anthropic API answers with for an error type it also
+ * streams in an `error` frame of a 200 response. A rate limit or an overload
+ * reported in the stream is the same refusal as the HTTP 429 or 529 one, so it
+ * carries that status and reads as one downstream (the message's
+ * `errorStatus`, slow mode, turn recovery's rate-limit handling). No other type
+ * is given a status.
+ */
+const ANTHROPIC_STREAM_ERROR_STATUS: Readonly<Record<string, number>> = {
+	rate_limit_error: 429,
+	overloaded_error: 529,
+};
+
+/**
  * In-stream `error` SSE frames carry an Anthropic error envelope:
  * `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`.
  * Surface the structured type, code and message instead of the raw JSON blob;
  * the error type token (e.g. `overloaded_error`, `rate_limit_error`) is kept in
  * the message so `isProviderRetryableError`'s classification keys off the
- * structured type rather than incidental JSON substrings.
+ * structured type rather than incidental JSON substrings. A type in
+ * {@link ANTHROPIC_STREAM_ERROR_STATUS} becomes a {@link AIError.ProviderHttpError}
+ * with that status and the type as its code, as the HTTP response would.
  *
  * `midMessage` marks a frame that lands inside an open message envelope — after
  * `message_start`, before the terminal frame (`message_stop`, or a
@@ -1008,7 +1028,9 @@ function isEmptyContentDelta(event: AnthropicStreamEvent): boolean {
  * Codex native-lane steer rejection uses, so a gateway-cut stream is
  * identifiable after the `Error` instance is gone.
  *
- * Only frame types the provider loop already retries take the truncation path.
+ * Only frame types the provider loop already retries take the truncation path,
+ * and `rate_limit_error` does not: a rate limit is the provider refusing the
+ * request, not a cut wire, so it stays the 429 inside an open message too.
  * A deterministic rejection (`invalid_request_error`, `authentication_error`,
  * `billing_error`, `permission_error`, an account cap) is a decision the
  * provider made about the request, not a cut wire: rewriting it as a truncation
@@ -1029,15 +1051,20 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 	const errorType = typeof parsed?.error?.type === "string" ? parsed.error.type : undefined;
 	const errorCode = typeof parsed?.error?.code === "string" ? parsed.error.code : undefined;
 	const message = typeof parsed?.error?.message === "string" ? parsed.error.message : undefined;
-	const rejection = new AIError.ProviderResponseError(
-		message
-			? errorType
-				? `Anthropic stream error (${errorType}): ${message}`
-				: `Anthropic stream error: ${message}`
-			: data,
-		{ provider: "anthropic", kind: "output" },
-	);
-	if (!midMessage || !AIError.isProviderRetryableError(rejection)) {
+	const text = message
+		? errorType
+			? `Anthropic stream error (${errorType}): ${message}`
+			: `Anthropic stream error: ${message}`
+		: data;
+	const httpStatus =
+		errorType !== undefined && Object.hasOwn(ANTHROPIC_STREAM_ERROR_STATUS, errorType)
+			? ANTHROPIC_STREAM_ERROR_STATUS[errorType]
+			: undefined;
+	const rejection =
+		httpStatus === undefined
+			? new AIError.ProviderResponseError(text, { provider: "anthropic", kind: "output" })
+			: new AIError.ProviderHttpError(text, httpStatus, { code: errorType });
+	if (!midMessage || httpStatus === 429 || !AIError.isProviderRetryableError(rejection)) {
 		return rejection;
 	}
 	const fields = [errorType ? `type=${errorType}` : undefined, errorCode ? `code=${errorCode}` : undefined]
@@ -1130,6 +1157,61 @@ type AnthropicStreamWithResponseRequest = {
 
 function hasAnthropicStreamWithResponseRequest(request: unknown): request is AnthropicStreamWithResponseRequest {
 	return isRecord(request) && typeof request.withResponse === "function";
+}
+
+type AnthropicMessageWithResponseRequest = {
+	withResponse(): Promise<{ data: unknown; response: Response; request_id: string | null }>;
+};
+
+function hasAnthropicMessageWithResponseRequest(request: unknown): request is AnthropicMessageWithResponseRequest {
+	return isRecord(request) && typeof request.withResponse === "function";
+}
+
+/** Response of a non-streaming Messages request: the decoded `Message` body and its HTTP envelope. */
+async function getAnthropicMessageResponse(
+	request: unknown,
+): Promise<{ message: unknown; response: Response; requestId: string | null }> {
+	if (hasAnthropicRawResponseRequest(request)) {
+		const response = await request.asResponse();
+		const message: unknown = await response.json();
+		return { message, response, requestId: response.headers.get("request-id") };
+	}
+	if (hasAnthropicMessageWithResponseRequest(request)) {
+		const { data, response, request_id } = await request.withResponse();
+		return { message: data, response, requestId: request_id };
+	}
+	throw new AIError.AnthropicStreamEnvelopeError("Anthropic SDK request did not expose a response");
+}
+
+/**
+ * What in `params` the endpoint rejects on a `max_tokens: 0` pre-warm, or
+ * undefined when it can be sent: budget thinking, a forced `tool_choice`, and
+ * structured output are refused, and a wrapping transport speaks only SSE.
+ */
+function anthropicPrewarmRejection(params: MessageCreateParams, viaTransport: boolean): string | undefined {
+	if (viaTransport) return "a wrapping transport";
+	if (params.thinking?.type === "enabled") return "budget thinking";
+	const toolChoice = params.tool_choice?.type;
+	if (toolChoice === "any" || toolChoice === "tool") return "a forced tool_choice";
+	if ((params.output_config as AnthropicOutputConfig | undefined)?.format != null) return "structured output";
+	return undefined;
+}
+
+/** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
+function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
+	if (!isRecord(body) || !isRecord(body.usage)) {
+		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
+	}
+	const usage = body.usage as AnthropicWireUsage;
+	applyAnthropicUsageExtras(output.usage, usage);
+	output.usage.input = usage.input_tokens || 0;
+	output.usage.output = usage.output_tokens || 0;
+	output.usage.cacheRead = usage.cache_read_input_tokens || 0;
+	output.usage.cacheWrite = usage.cache_creation_input_tokens || 0;
+	output.usage.totalTokens =
+		output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+	calculateCost(model, output.usage, output.timestamp);
+	if (typeof body.id === "string") output.responseId = body.id;
 }
 
 async function getAnthropicStreamResponse(
@@ -2070,6 +2152,7 @@ const streamAnthropicOnce = (
 						initiatorOverride: options?.initiatorOverride,
 						enterpriseUrl: copilotApiKey.enterpriseUrl,
 						cachedIntegrationId: copilotCached,
+						tokenBasedBilling: resolveCopilotTokenBilling(copilotApiKey),
 					})
 				: undefined;
 			if (copilotDynamicHeaders?.premiumRequests !== undefined) {
@@ -2372,6 +2455,7 @@ const streamAnthropicOnce = (
 						options?.sessionId ??
 						extractClaudeMetadataSessionId(options?.metadata?.user_id) ??
 						options?.promptCacheKey,
+					parentSessionId: options?.parentSessionId,
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
 				};
@@ -2456,6 +2540,11 @@ const streamAnthropicOnce = (
 					dropAnthropicFastMode(nextParams);
 				}
 				if (nonStreaming) (nextParams as MessageCreateParams).stream = false;
+				// Snapshot the encoder's output before the caller's hook runs, so
+				// the empty-request diagnosis below can name which side emptied the
+				// conversation. `Array.isArray` (not `?.length ?? 0`) states the
+				// contract: a missing or non-array `messages` counts as empty.
+				const encodedMessageCount = Array.isArray(nextParams.messages) ? nextParams.messages.length : 0;
 				const replacementPayload = transport ? undefined : await options?.onPayload?.(nextParams, model);
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
@@ -2498,6 +2587,28 @@ const streamAnthropicOnce = (
 						url: `${baseUrl}/v1/messages${isOAuthToken ? "?beta=true" : ""}`,
 						body: nextParams,
 					};
+				}
+				// Diagnose an empty provider request on the body that will actually
+				// be sent: after the caller's `onPayload` hook on the normal path,
+				// and after the transport's own request shaping on the transport
+				// path — which is where Bedrock runs the hook, so checking earlier
+				// would judge a body the transport is free to rewrite. Anthropic
+				// answers `messages: []` with a bare HTTP 400 "messages is
+				// required" that does not say who emptied the conversation, so name
+				// the model, provider, and — from the pre-hook snapshot — which side
+				// emptied it.
+				const sentMessages = transport
+					? (transportPayload as { messages?: unknown } | undefined)?.messages
+					: nextParams.messages;
+				const sentMessageCount = Array.isArray(sentMessages) ? sentMessages.length : 0;
+				if (sentMessageCount === 0) {
+					const detail =
+						encodedMessageCount === 0
+							? `Context had ${context.messages.length} input messages; none survived encoding.`
+							: `Context had ${context.messages.length} input messages; encoding produced ${encodedMessageCount}, then the onPayload hook returned an empty list.`;
+					throw new Error(
+						`anthropic: refusing to send a request with no messages for model ${model.id} (provider ${model.provider}). ${detail}`,
+					);
 				}
 				return nextParams;
 			};
@@ -2830,6 +2941,29 @@ const streamAnthropicOnce = (
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
 				};
+				if (options?.prewarm) {
+					// The body the real request would send, under the same client, auth and
+					// headers, so it lands on the same cache key; only the output cap and
+					// the streaming flag differ.
+					const refusal = anthropicPrewarmRejection(wireParams, transport !== undefined);
+					if (refusal) {
+						throw new AIError.ConfigurationError(
+							`Anthropic prompt-cache pre-warm (max_tokens: 0) cannot be sent with ${refusal}`,
+						);
+					}
+					const prewarmBody = { ...wireParams, max_tokens: 0, stream: false };
+					if (rawRequestDump) rawRequestDump.body = prewarmBody;
+					const prewarmRequest: unknown =
+						isOAuthToken && client.beta
+							? client.beta.messages.create(prewarmBody, requestOptions)
+							: client.messages.create(prewarmBody, requestOptions);
+					const prewarmed = await getAnthropicMessageResponse(prewarmRequest);
+					await notifyProviderResponse(options, prewarmed.response, sourceModel, prewarmed.requestId);
+					applyAnthropicPrewarmResponse(output, prewarmed.message, sourceModel);
+					// Zero output tokens always stop at the cap (`stop_reason: "max_tokens"`).
+					output.stopReason = "length";
+					break;
+				}
 				const anthropicRequest: unknown =
 					isOAuthToken && client.beta
 						? client.beta.messages.create(wireParams, requestOptions)
@@ -2848,6 +2982,8 @@ const streamAnthropicOnce = (
 					let response: Response;
 					let requestId: string | null;
 					let recordsRawSseEvents: boolean;
+					// Cleared here, not per retry rung: an attempt that throws before its response must not keep the last one's id.
+					output.requestId = undefined;
 					try {
 						({
 							events: anthropicStream,
@@ -2865,6 +3001,7 @@ const streamAnthropicOnce = (
 					} finally {
 						if (requestTimeout !== undefined) clearTimeout(requestTimeout);
 					}
+					output.requestId = requestId ?? undefined;
 					await notifyProviderResponse(options, response, sourceModel, requestId);
 					if (slowMode) {
 						const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
@@ -3278,6 +3415,11 @@ const streamAnthropicOnce = (
 								// completed message's stop reason or usage.
 								reportAnthropicEnvelopeAnomaly("received message_delta after terminal stop signal");
 								continue;
+							}
+							if (resolveCatalogPolicy(model).reportsAiu === true) {
+								// Copilot reports the per-request charge as a top-level
+								// `copilot_usage` field of `message_delta`, next to `delta` and `usage`.
+								applyCopilotUsageFrame(output.usage, event);
 							}
 							const delta = event.delta;
 							applyReportedInputTransformations(
@@ -3940,6 +4082,7 @@ const streamAnthropicOnce = (
 					providerSessionState.cacheControlOptionsUnsupported = true;
 				}
 			}
+			markMissingCopilotUsageFrame(model, output);
 			stream.push({
 				type: "done",
 				reason: output.stopReason,
@@ -3963,6 +4106,7 @@ const streamAnthropicOnce = (
 			output.errorMessage = transport ? result.message : maybeAddReplayUnsignedThinkingHint(model, result.message);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
+			markMissingCopilotUsageFrame(model, output);
 			stream.push({
 				type: "error",
 				reason: output.stopReason,
@@ -4140,6 +4284,57 @@ export function buildAnthropicSystemBlocks(
 	return blocks.length > 0 ? blocks : undefined;
 }
 
+/** Inputs for {@link buildGitHubCopilotAnthropicHeaders}. */
+export interface GitHubCopilotAnthropicHeaderArgs {
+	model: Pick<Model<"anthropic-messages">, "provider" | "providerType" | "headers">;
+	/** Copilot credential: a bare token or the OAuth login's JSON envelope. */
+	apiKey: string;
+	/** Effective endpoint (`resolveAnthropicBaseUrl`); selects the `anthropic-version`. */
+	baseUrl: string | undefined;
+	/** The only betas sent: Copilot's proxy rejects Anthropic's own beta set. */
+	extraBetas?: readonly string[];
+	stream: boolean;
+	/** Caller headers; they override every built header. */
+	headers?: Record<string, string>;
+	/** Per-request Copilot headers (`buildCopilotDynamicHeaders`). */
+	dynamicHeaders?: Record<string, string>;
+	sessionId?: string;
+	parentSessionId?: string;
+	dropPromptCacheBetas?: boolean;
+}
+
+/**
+ * Headers for a GitHub Copilot `/v1/messages` request, shared by streaming
+ * Messages and hosted web search so both reach Copilot's proxy identically.
+ */
+export function buildGitHubCopilotAnthropicHeaders(args: GitHubCopilotAnthropicHeaderArgs): Record<string, string> {
+	const { model, extraBetas = [] } = args;
+	const mergedHeaders = mergeHeaders(
+		{
+			Accept: args.stream ? "text/event-stream" : "application/json",
+			"Content-Type": "application/json",
+			"anthropic-version": resolveAnthropicApiVersion(args.baseUrl),
+			"Anthropic-Dangerous-Direct-Browser-Access": "true",
+			Authorization: `Bearer ${parseGitHubCopilotApiKey(args.apiKey).accessToken}`,
+			...(extraBetas.length > 0 ? { "anthropic-beta": buildBetaHeader([], extraBetas) } : {}),
+		},
+		model.headers,
+		args.dynamicHeaders,
+		args.headers,
+	);
+	// No enforced-key filter: a caller-supplied `anthropic-beta` lands verbatim,
+	// cache betas included unless `dropPromptCacheBetas` strips them.
+	const headers = args.dropPromptCacheBetas ? stripHeaderBetas(mergedHeaders, promptCacheBetas) : mergedHeaders;
+	applyInferenceHeaders(headers, {
+		provider: model.provider,
+		providerType: model.providerType,
+		protocol: "anthropic",
+		sessionId: args.sessionId,
+		parentSessionId: args.parentSessionId,
+	});
+	return headers;
+}
+
 export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): AnthropicClientOptionsResult {
 	const {
 		model,
@@ -4156,6 +4351,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		omitClaudeCodeAppHeaders,
 		maxRetryDelayMs,
 		sessionId,
+		parentSessionId,
 		disableStrictTools: disableStrictToolsOverride,
 		dropPromptCacheBetas = false,
 		copilotCacheKey,
@@ -4208,35 +4404,19 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// contain it, so there is no need to install the rewriter for those.
 	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;
 	if (model.provider === "github-copilot") {
-		const copilotApiKey = parseGitHubCopilotApiKey(apiKey).accessToken;
-		// The GitHub Copilot Anthropic proxy doesn't accept Anthropic beta
-		// features. Forward only caller-supplied betas.
-		const betaFeatures = [...extraBetas];
-		const mergedCopilotHeaders = mergeHeaders(
-			{
-				Accept: stream ? "text/event-stream" : "application/json",
-				"Content-Type": "application/json",
-				"anthropic-version": resolveAnthropicApiVersion(baseUrl),
-				"Anthropic-Dangerous-Direct-Browser-Access": "true",
-				Authorization: `Bearer ${copilotApiKey}`,
-				...(betaFeatures.length > 0 ? { "anthropic-beta": buildBetaHeader([], betaFeatures) } : {}),
-			},
-			model.headers,
-			dynamicHeaders,
+		const defaultHeaders = buildGitHubCopilotAnthropicHeaders({
+			model,
+			apiKey,
+			baseUrl,
+			extraBetas,
+			stream,
 			headers,
-		);
-		// Unlike the generic builder below, this branch has no enforced-key
-		// filter: a caller-supplied `anthropic-beta` lands in the default
-		// headers verbatim, cache betas included.
-		const defaultHeaders = dropPromptCacheBetas
-			? stripHeaderBetas(mergedCopilotHeaders, promptCacheBetas)
-			: mergedCopilotHeaders;
-		applyInferenceHeaders(defaultHeaders, {
-			provider: model.provider,
-			providerType: model.providerType,
-			protocol: "anthropic",
+			dynamicHeaders,
 			sessionId,
+			parentSessionId,
+			dropPromptCacheBetas,
 		});
+		const copilotApiKey = parseGitHubCopilotApiKey(apiKey).accessToken;
 
 		return {
 			isOAuthToken: false,
@@ -4309,6 +4489,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId,
+		parentSessionId,
 	});
 
 	if (model.provider === "cloudflare-ai-gateway") {
@@ -4947,6 +5128,10 @@ function diffAnthropicActiveTools(
  * Keep top-level `tools` byte-stable across a conversation. The declared list
  * is the latest record's, minus names with no definition in `tools` or
  * `inactiveTools`, plus newly active tools appended with `defer_loading`.
+ * Before any record, `inactiveTools` are declared deferred after the active
+ * tools: Anthropic re-writes the system and message caches when a request
+ * declares a tool its prefix did not, even a deferred one, so a tool known to
+ * activate later must be in the first declaration.
  * Every recorded active-set change is replayed as a control before the
  * response of the request that made it; the change this request makes goes
  * at the tail. Records at a different index than they were written at are
@@ -5010,6 +5195,15 @@ function planAnthropicToolControls(
 		}
 		const toolChanges = ownChange ? diffAnthropicActiveTools(previous, activeNames, declaredSet) : [];
 		if (toolChanges.length > 0) inserts.push({ index: context.messages.length, spec: { toolChanges } });
+	} else if (activeNames.length > 0) {
+		// The API rejects a declaration whose tools are all deferred, hence the active-tools guard.
+		declared = [...activeNames];
+		for (const tool of context.inactiveTools ?? []) {
+			// Skips active names (their definition wins in `definitions`) and repeats.
+			if (deferred.has(tool.name) || definitions.get(tool.name) !== tool) continue;
+			declared.push(tool.name);
+			deferred.add(tool.name);
+		}
 	}
 
 	const tools: Tool[] = [];
@@ -5391,8 +5585,9 @@ function buildParams(
 	const metadataUserId = resolveAnthropicMetadataUserId(
 		rebindAnthropicMetadataUserId(
 			readAnthropicMetadataString(options?.metadata, "user_id") ??
-				// Deliberately share the normalized affinity identity across Kimi's two transports.
-				(model.provider === "kimi-code" ? getOpenAIPromptCacheKey(options) : undefined),
+				// Deliberately share the normalized affinity identity across Kimi's two
+				// transports (`kimi-code-endpoint` axis).
+				(isKimiCodeEndpoint(model) ? getOpenAIPromptCacheKey(options) : undefined),
 			isOAuthToken ? servingAccountId : undefined,
 		),
 		isOAuthToken,

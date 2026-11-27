@@ -4,9 +4,17 @@
 //! Provides a stateful PTY session that supports streaming output and stdin
 //! passthrough while a command is running.
 
+#[cfg(windows)]
+mod conpty;
+mod env;
+#[cfg(unix)]
+mod unix;
+
 use std::{
 	collections::HashMap,
+	fs::File,
 	io::{Read, Write},
+	path::Path,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -20,9 +28,8 @@ use napi::{
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
-use parking_lot::Mutex;
 use omp_shell::output_decode::OutputDecoder;
-use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use parking_lot::Mutex;
 
 use crate::{
 	js::into_string,
@@ -111,6 +118,16 @@ enum PtyCommand {
 	Argv { application: String, args: Vec<String> },
 }
 
+/// A program to start on a fresh PTY.
+struct Spawn<'a> {
+	program: &'a str,
+	args:    &'a [String],
+	/// Its working directory; none, or one that is not a directory, falls
+	/// back to the home directory.
+	cwd:     Option<&'a Path>,
+	env:     &'a env::Env,
+}
+
 #[derive(Clone)]
 struct PtyRunConfig {
 	command: PtyCommand,
@@ -148,7 +165,7 @@ enum ControlMessage {
 	/// `on_chunk` failed: nothing is left to deliver output to.
 	JsGone,
 	/// The waiter thread reaped the child.
-	Exited(std::io::Result<ExitStatus>),
+	Exited(std::io::Result<i32>),
 }
 
 const POST_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
@@ -159,7 +176,7 @@ const POST_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 const STUCK_SLAVE_IDLE: Duration = Duration::from_secs(2);
 /// Gap between the polite termination wave (TERM to the group/tree, HUP to the
 /// child) and SIGKILL, so a child with a TERM/HUP handler can clean up. Same
-/// grace portable-pty's `Child::kill` used to spend blocking the control loop.
+/// grace a blocking `Child::kill` would spend stalling the control loop.
 /// Windows has no polite signal: `TerminateProcess` is immediate.
 #[cfg(not(windows))]
 const KILL_GRACE: Duration = Duration::from_millis(200);
@@ -179,10 +196,26 @@ struct PtySessionCore {
 	control_tx: flume::Sender<ControlMessage>,
 }
 
+/// Raw identity of the running (or adopted, not yet resumed) PTY child.
+#[derive(Default)]
+struct PtyHandles {
+	/// Unix pty master fd.
+	master_fd: Option<i32>,
+	/// Child process id.
+	pid:       Option<i32>,
+	/// Master adopted by [`PtySession::adopt`], consumed by `resume`.
+	#[cfg(unix)]
+	pending:   Option<std::os::fd::OwnedFd>,
+	/// Output pause control of the running session.
+	#[cfg(unix)]
+	output:    Option<Arc<OutputGate>>,
+}
+
 /// Stateful PTY session for interactive stdin/stdout passthrough.
 #[napi]
 pub struct PtySession {
-	core: Arc<Mutex<Option<PtySessionCore>>>,
+	core:    Arc<Mutex<Option<PtySessionCore>>>,
+	handles: Arc<Mutex<PtyHandles>>,
 }
 
 impl Default for PtySession {
@@ -195,7 +228,82 @@ impl Default for PtySession {
 impl PtySession {
 	#[napi(constructor)]
 	pub fn new() -> Self {
-		Self { core: Arc::new(Mutex::new(None)) }
+		Self { core: Arc::new(Mutex::new(None)), handles: Arc::default() }
+	}
+
+	/// Wrap an inherited pty master fd and its child pid (e.g. kept across
+	/// `execReplace`); call `resume` to drive it like a started session.
+	#[napi(factory)]
+	pub fn adopt(master_fd: i32, pid: i32) -> Result<Self> {
+		#[cfg(unix)]
+		{
+			use std::os::fd::{FromRawFd, OwnedFd};
+			if master_fd < 0 || pid <= 0 {
+				return Err(Error::from_reason("PtySession.adopt: invalid master fd or pid"));
+			}
+			// SAFETY: the caller hands over ownership of the inherited master fd.
+			let fd = unsafe { OwnedFd::from_raw_fd(master_fd) };
+			// Re-arm CLOEXEC (cleared for the exec) and restore the blocking mode
+			// the reader thread expects.
+			// SAFETY: fcntl on the fd owned above with scalar arguments.
+			unsafe {
+				libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+				let flags = libc::fcntl(master_fd, libc::F_GETFL);
+				if flags >= 0 {
+					libc::fcntl(master_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+				}
+			}
+			let session = Self::new();
+			*session.handles.lock() = PtyHandles {
+				master_fd: Some(master_fd),
+				pid:       Some(pid),
+				pending:   Some(fd),
+				output:    None,
+			};
+			Ok(session)
+		}
+		#[cfg(not(unix))]
+		{
+			let _ = (master_fd, pid);
+			Err(Error::from_reason("PtySession.adopt is unsupported on this platform"))
+		}
+	}
+
+	/// Unix pty master fd of the running session, for `execReplace` keepFds.
+	#[napi]
+	pub fn master_fd(&self) -> Option<i32> {
+		self.handles.lock().master_fd
+	}
+
+	/// Process id of the running session's child.
+	#[napi]
+	pub fn pid(&self) -> Option<i32> {
+		self.handles.lock().pid
+	}
+
+	/// Whether the program in the terminal waits on the user's keys.
+	///
+	/// `true` while echo is off (a password prompt such as `sudo`'s, or a
+	/// full-screen program like `less`) or, on Linux, while a foreground
+	/// process is blocked reading the terminal (a `[y/N]` prompt). `false` when
+	/// no session runs or, on Linux, no foreground process reads the terminal.
+	/// `null` when an echoing line prompt cannot be told from a busy program:
+	/// always on macOS and Windows, and on Linux when a foreground process
+	/// cannot be inspected (one running setuid).
+	#[cfg_attr(
+		not(unix),
+		allow(clippy::missing_const_for_fn, reason = "unix reads the terminal at runtime")
+	)]
+	#[napi]
+	pub fn awaits_input(&self) -> Option<bool> {
+		#[cfg(unix)]
+		{
+			input_wait::probe(&self.handles)
+		}
+		#[cfg(not(unix))]
+		{
+			None
+		}
 	}
 
 	/// Start a shell command, stream output chunks, and report the spawned child
@@ -218,7 +326,10 @@ impl PtySession {
 			cols:    dimensions.cols,
 			rows:    dimensions.rows,
 		};
-		self.start_config(env, run_config, options.timeout_ms, options.signal, on_chunk, on_start)
+		let handles = Arc::clone(&self.handles);
+		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
+			run_pty_sync(run_config, on_chunk, on_start, tx, rx, ct, &handles)
+		})
 	}
 
 	/// Start an executable with separate arguments, stream output chunks, and
@@ -241,7 +352,45 @@ impl PtySession {
 			cols:    dimensions.cols,
 			rows:    dimensions.rows,
 		};
-		self.start_config(env, run_config, options.timeout_ms, options.signal, on_chunk, on_start)
+		let handles = Arc::clone(&self.handles);
+		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
+			run_pty_sync(run_config, on_chunk, on_start, tx, rx, ct, &handles)
+		})
+	}
+
+	/// Drive an adopted session: stream output chunks and resolve when the
+	/// child exits (exit code via `waitpid`).
+	#[napi]
+	pub fn resume<'env>(
+		&self,
+		env: &'env Env,
+		#[napi(ts_arg_type = "(error: Error | null, chunk: string) => void")]
+		on_chunk: ThreadsafeFunction<String, UnknownReturnValue>,
+	) -> Result<PromiseRaw<'env, PtyRunResult>> {
+		#[cfg(unix)]
+		{
+			let pid = {
+				let handles = self.handles.lock();
+				if handles.pending.is_none() {
+					return Err(Error::from_reason("PtySession.resume: no adopted PTY to resume"));
+				}
+				handles.pid.unwrap_or(0)
+			};
+			let handles = Arc::clone(&self.handles);
+			self.launch(env, "pty.resume", None, None, move |tx, rx, ct| {
+				// Taken on the control thread: if that thread cannot start, the
+				// adopted master stays pending and `master_fd`/`pid` stay accurate.
+				let Some(fd) = handles.lock().pending.take() else {
+					return Err(Error::from_reason("PtySession.resume: no adopted PTY to resume"));
+				};
+				run_adopted_sync(fd, pid, Some(on_chunk), tx, rx, ct, &handles)
+			})
+		}
+		#[cfg(not(unix))]
+		{
+			let _ = (env, on_chunk);
+			Err(Error::from_reason("PtySession.resume is unsupported on this platform"))
+		}
 	}
 
 	/// Write raw input bytes to PTY stdin.
@@ -262,17 +411,66 @@ impl PtySession {
 	pub fn kill(&self) -> Result<()> {
 		self.send_control(ControlMessage::Kill)
 	}
+
+	/// Stop reading output without closing the master. Resolves once every
+	/// chunk read before the pause has been delivered to `onChunk`, including
+	/// partial UTF-8 held by the decoder (flushed lossily); unread bytes stay in
+	/// the kernel buffer. Input, resize, kill and child-exit handling keep
+	/// working. No-op (resolved) when no session runs or output is already
+	/// paused. A run whose child exits while paused stops waiting for output
+	/// as for a slave held open elsewhere, leaving the unread bytes unread.
+	///
+	/// Windows: `ConPTY` output is a blocking pipe read that cannot be
+	/// interrupted without losing its bytes, so this resolves immediately and
+	/// reading continues.
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn pause_output<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
+		#[cfg(unix)]
+		let stopped = self
+			.handles
+			.lock()
+			.output
+			.clone()
+			.and_then(|gate| gate.pause());
+		#[cfg(not(unix))]
+		let stopped: Option<tokio::sync::oneshot::Receiver<()>> = None;
+		task::future(env, "pty.pause_output", async move {
+			if let Some(stopped) = stopped {
+				// A dropped sender means the run ended; nothing is left to deliver.
+				let _ = stopped.await;
+			}
+			Ok(())
+		})
+	}
+
+	/// Restart reading output after `pauseOutput()`. No-op when not paused.
+	#[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
+	#[napi]
+	pub fn resume_output(&self) {
+		#[cfg(unix)]
+		let gate = self.handles.lock().output.clone();
+		#[cfg(unix)]
+		if let Some(gate) = gate {
+			gate.resume();
+		}
+	}
 }
 
 impl PtySession {
-	fn start_config<'env>(
+	/// Register the control channel and run `run` on a dedicated thread.
+	fn launch<'env>(
 		&self,
 		env: &'env Env,
-		run_config: PtyRunConfig,
+		tag: &'static str,
 		timeout_ms: Option<u32>,
 		signal: Option<Unknown<'env>>,
-		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
-		on_start: Option<ThreadsafeFunction<u32>>,
+		run: impl FnOnce(
+			flume::Sender<ControlMessage>,
+			flume::Receiver<ControlMessage>,
+			task::CancelToken,
+		) -> Result<PtyRunResult>
+		+ Send
+		+ 'static,
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let ct = task::CancelToken::new(timeout_ms, signal);
 		let core = Arc::clone(&self.core);
@@ -287,19 +485,53 @@ impl PtySession {
 			}
 			*guard = Some(PtySessionCore { control_tx: control_tx.clone() });
 		}
-		task::future(env, "pty.start", async move {
-			let run_result = tokio::task::spawn_blocking(move || {
-				run_pty_sync(run_config, on_chunk, on_start, control_tx, control_rx, ct)
-			})
-			.await;
+		task::future(env, tag, async move {
+			// Run the PTY control loop on a dedicated OS thread rather than
+			// Tokio's bounded blocking pool so long-lived PTYs never starve
+			// short `spawn_blocking` tasks or subsequent PTY starts.
+			// Enter the active Tokio runtime handle on that thread because
+			// `drive_pty` spawns async cancel and output-pump tasks via
+			// `napi::tokio::spawn`.
+			let rt_handle = napi::tokio::runtime::Handle::current();
+			let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+			let spawn_res = std::thread::Builder::new()
+				.name("pi-pty-ctrl".into())
+				.stack_size(512 * 1024)
+				.spawn(move || {
+					let _guard = rt_handle.enter();
+					let result = crate::crash_handler::blocking_task_panic_scope(|| {
+						std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+							run(control_tx, control_rx, ct)
+						}))
+					});
+					let mapped = match result {
+						Ok(res) => res,
+						Err(payload) => {
+							let msg = payload
+								.downcast_ref::<&str>()
+								.copied()
+								.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+								.unwrap_or("unknown panic");
+							Err(Error::from_reason(format!("PTY control thread panicked: {msg}")))
+						},
+					};
+					let _ = done_tx.send(mapped);
+				});
+			let run_result = match spawn_res {
+				Ok(_) => done_rx
+					.await
+					.map_err(|err| Error::from_reason(format!("PTY execution task failed: {err}")))
+					.flatten(),
+				Err(err) => {
+					Err(Error::from_reason(format!("Failed to spawn PTY control thread: {err}")))
+				},
+			};
 
 			let mut guard = core.lock();
 			*guard = None;
 			drop(guard);
 
 			run_result
-				.map_err(|err| Error::from_reason(format!("PTY execution task failed: {err}")))
-				.flatten()
 		})
 	}
 
@@ -315,6 +547,426 @@ impl PtySession {
 	}
 }
 
+/// Master side of a PTY: the pseudoterminal's master fd (Unix), or the
+/// pseudoconsole (Windows).
+#[cfg(unix)]
+struct PtyMaster(std::os::fd::OwnedFd);
+#[cfg(windows)]
+struct PtyMaster(conpty::Console);
+
+impl PtyMaster {
+	fn resize(&self, cols: u16, rows: u16) {
+		#[cfg(unix)]
+		{
+			use std::os::fd::AsRawFd;
+			let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+			// SAFETY: TIOCSWINSZ reads one `winsize` from a valid pointer.
+			unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+		}
+		#[cfg(windows)]
+		let _ = self.0.resize(cols, rows);
+	}
+
+	#[cfg(unix)]
+	fn process_group_leader(&self) -> Option<i32> {
+		use std::os::fd::AsRawFd;
+		// SAFETY: tcgetpgrp on the owned master fd.
+		let pgid = unsafe { libc::tcgetpgrp(self.0.as_raw_fd()) };
+		(pgid > 0).then_some(pgid)
+	}
+}
+
+/// Detection behind [`PtySession::awaits_input`].
+#[cfg(unix)]
+mod input_wait {
+	use std::mem::MaybeUninit;
+
+	use parking_lot::Mutex;
+
+	use super::PtyHandles;
+
+	/// See [`super::PtySession::awaits_input`].
+	pub fn probe(handles: &Mutex<PtyHandles>) -> Option<bool> {
+		// Teardown clears `master_fd` under this lock before closing the fd, so
+		// it stays open while the guard is held.
+		let guard = handles.lock();
+		let Some(fd) = guard.master_fd else {
+			return Some(false);
+		};
+		if !echoes(fd)? {
+			return Some(true);
+		}
+		#[cfg(target_os = "linux")]
+		{
+			let foreground = linux::Foreground::read(fd, guard.pid?)?;
+			drop(guard);
+			foreground.reads_terminal()
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			// No per-process syscall state: an echoing line prompt looks like a
+			// busy program.
+			None
+		}
+	}
+
+	/// Whether the terminal echoes typed keys; `None` when its mode is
+	/// unreadable.
+	fn echoes(master_fd: i32) -> Option<bool> {
+		let mut termios = MaybeUninit::<libc::termios>::uninit();
+		// SAFETY: tcgetattr writes a whole `termios` on success.
+		if unsafe { libc::tcgetattr(master_fd, termios.as_mut_ptr()) } != 0 {
+			return None;
+		}
+		// SAFETY: initialized by the successful tcgetattr above.
+		let termios = unsafe { termios.assume_init() };
+		Some((termios.c_lflag & libc::ECHO) != 0)
+	}
+
+	#[cfg(target_os = "linux")]
+	mod linux {
+		use std::{ffi::CStr, io::ErrorKind, os::unix::fs::MetadataExt};
+
+		use omp_shell::proctree::Process;
+
+		/// The terminal's foreground process group and the device its slave is.
+		pub struct Foreground {
+			leader: i32,
+			group:  i32,
+			slave:  u64,
+		}
+
+		impl Foreground {
+			/// Read from the open master; `leader` is the session's child. `None`
+			/// when the group or the slave cannot be read.
+			pub fn read(master_fd: i32, leader: i32) -> Option<Self> {
+				// SAFETY: tcgetpgrp on an open fd.
+				let group = unsafe { libc::tcgetpgrp(master_fd) };
+				if group <= 0 {
+					return None;
+				}
+				let mut name: [libc::c_char; 64] = [0; 64];
+				// SAFETY: ptsname_r writes a NUL-terminated name of at most
+				// `name.len()` bytes.
+				if unsafe { libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) } != 0 {
+					return None;
+				}
+				// SAFETY: NUL-terminated by the successful ptsname_r above.
+				let path = unsafe { CStr::from_ptr(name.as_ptr()) };
+				let slave = std::fs::metadata(path.to_str().ok()?).ok()?.rdev();
+				Some(Self { leader, group, slave })
+			}
+
+			/// Whether a foreground process is blocked reading the terminal, from
+			/// `/proc/<pid>/syscall`; `None` when one is not ours to inspect.
+			pub fn reads_terminal(&self) -> Option<bool> {
+				let Some(leader) = Process::from_pid(self.leader) else {
+					return Some(false);
+				};
+				// `/dev/tty`: the controlling terminal under its generic name.
+				let console = libc::makedev(5, 0);
+				let mut unknown = false;
+				for process in leader.live_descendants().into_iter().chain([leader]) {
+					if process.group_id() != Some(self.group) {
+						continue;
+					}
+					let pid = process.pid();
+					let syscall = match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
+						Ok(syscall) => syscall,
+						Err(error) => {
+							// Gone by now is no wait; a setuid process hides what it
+							// waits on.
+							unknown |= error.kind() == ErrorKind::PermissionDenied;
+							continue;
+						},
+					};
+					let Some(fd) = blocked_read_fd(&syscall) else {
+						continue;
+					};
+					let Ok(file) = std::fs::metadata(format!("/proc/{pid}/fd/{fd}")) else {
+						continue;
+					};
+					if file.rdev() == self.slave || file.rdev() == console {
+						return Some(true);
+					}
+				}
+				if unknown { None } else { Some(false) }
+			}
+		}
+
+		/// The fd a `/proc/<pid>/syscall` line shows blocked in `read`/`readv`:
+		/// `<nr> 0x<fd> …`; `running` or `-1 …` outside a syscall.
+		fn blocked_read_fd(syscall: &str) -> Option<u32> {
+			let mut fields = syscall.split_whitespace();
+			let nr: libc::c_long = fields.next()?.parse().ok()?;
+			if nr != libc::SYS_read && nr != libc::SYS_readv {
+				return None;
+			}
+			u32::from_str_radix(fields.next()?.strip_prefix("0x")?, 16).ok()
+		}
+	}
+}
+
+/// Pause control for the PTY output reader thread.
+///
+/// The reader polls the master together with a wake pipe and only reads once
+/// the master is readable and no pause is pending, so nothing is consumed past
+/// the pause point. Pause promises resolve once the bytes read before the
+/// pause (`sent`) have reached `on_chunk` (`delivered`); coalescing in the
+/// pump only concatenates text, so byte counts line up.
+#[cfg(unix)]
+struct OutputGate {
+	state:   Mutex<GateState>,
+	resumed: parking_lot::Condvar,
+	wake_rx: std::os::fd::OwnedFd,
+	wake_tx: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct GateState {
+	/// Waiters of a pause the reader has not reached yet.
+	requested:     Option<Vec<tokio::sync::oneshot::Sender<()>>>,
+	/// The reader is parked until `resume`/`close`.
+	paused:        bool,
+	/// Text bytes the reader had queued when it last paused.
+	paused_at:     u64,
+	/// Text bytes `on_chunk` has accepted.
+	delivered:     u64,
+	/// Paused waiters still waiting for `delivered` to reach their target.
+	draining:      Vec<(u64, tokio::sync::oneshot::Sender<()>)>,
+	/// Nothing more reaches `on_chunk` (pump gone): waiters resolve at once.
+	undeliverable: bool,
+	/// The run is over: pauses resolve at once, a parked reader exits.
+	closed:        bool,
+}
+
+#[cfg(unix)]
+impl OutputGate {
+	fn new() -> std::io::Result<Self> {
+		use std::os::fd::{FromRawFd, OwnedFd};
+		let mut fds = [0; 2];
+		// SAFETY: `pipe` writes two fds into the valid two-element array.
+		if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		// SAFETY: `pipe` just returned these fds; nothing else owns them.
+		let (wake_rx, wake_tx) =
+			unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+		for fd in fds {
+			// SAFETY: fcntl with scalar arguments on the fds owned above. Both
+			// ends stay out of exec'd images and never block.
+			unsafe {
+				libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+				let flags = libc::fcntl(fd, libc::F_GETFL);
+				if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+					return Err(std::io::Error::last_os_error());
+				}
+			}
+		}
+		Ok(Self { state: Mutex::default(), resumed: parking_lot::Condvar::new(), wake_rx, wake_tx })
+	}
+
+	/// Interrupt the reader's poll.
+	fn wake(&self) {
+		use std::os::fd::AsRawFd;
+		// SAFETY: one-byte write from a valid buffer; a full pipe already
+		// guarantees a pending wakeup.
+		unsafe { libc::write(self.wake_tx.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+	}
+
+	/// Request a pause; `None` when there is nothing to wait for.
+	fn pause(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+		let mut state = self.state.lock();
+		if state.closed {
+			return None;
+		}
+		let (tx, rx) = tokio::sync::oneshot::channel();
+		if let Some(waiters) = &mut state.requested {
+			waiters.push(tx);
+		} else if state.paused {
+			if state.undeliverable || state.delivered >= state.paused_at {
+				return None;
+			}
+			let target = state.paused_at;
+			state.draining.push((target, tx));
+		} else {
+			state.requested = Some(vec![tx]);
+			drop(state);
+			self.wake();
+		}
+		Some(rx)
+	}
+
+	fn resume(&self) {
+		let mut state = self.state.lock();
+		if state.paused {
+			state.paused = false;
+			self.resumed.notify_all();
+		}
+	}
+
+	/// `on_chunk` accepted `bytes` more text bytes.
+	fn delivered(&self, bytes: usize) {
+		let mut state = self.state.lock();
+		state.delivered += bytes as u64;
+		let delivered = state.delivered;
+		state.draining.retain(|(target, _)| *target > delivered);
+		// Dropping a sender resolves its pause promise.
+	}
+
+	/// The pump stopped: no later byte reaches `on_chunk`.
+	fn undeliverable(&self) {
+		let mut state = self.state.lock();
+		state.undeliverable = true;
+		state.draining.clear();
+	}
+
+	/// End of the run: resolve every pause and release a parked reader.
+	fn close(&self) {
+		let mut state = self.state.lock();
+		state.closed = true;
+		state.requested = None;
+		state.draining.clear();
+		self.resumed.notify_all();
+	}
+
+	fn pause_requested(&self) -> bool {
+		self.state.lock().requested.is_some()
+	}
+
+	/// Reader side of a pause: record the pause point `sent`, then park until
+	/// `resume` (true) or `close` (false). `forwarding` false means nothing
+	/// queued will ever be delivered.
+	fn hold(&self, sent: u64, forwarding: bool) -> bool {
+		let mut state = self.state.lock();
+		let waiters = state.requested.take().unwrap_or_default();
+		if forwarding && !state.undeliverable && state.delivered < sent {
+			state
+				.draining
+				.extend(waiters.into_iter().map(|tx| (sent, tx)));
+		} else {
+			// Everything sent is delivered (or never will be): resolve now, not
+			// when this frame ends after the park below.
+			drop(waiters);
+		}
+		state.paused = true;
+		state.paused_at = sent;
+		while state.paused && !state.closed {
+			self.resumed.wait(&mut state);
+		}
+		state.paused = false;
+		!state.closed
+	}
+
+	/// Block until `fd` is readable (true) or the gate was woken (false).
+	fn wait_readable(&self, fd: i32) -> std::io::Result<bool> {
+		use std::os::fd::AsRawFd;
+		let wake_fd = self.wake_rx.as_raw_fd();
+		let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }, libc::pollfd {
+			fd:      wake_fd,
+			events:  libc::POLLIN,
+			revents: 0,
+		}];
+		loop {
+			// SAFETY: polls the two valid `pollfd` entries above.
+			if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+				break;
+			}
+			let error = std::io::Error::last_os_error();
+			if error.kind() != std::io::ErrorKind::Interrupted {
+				return Err(error);
+			}
+		}
+		if fds[1].revents != 0 {
+			let mut sink = [0u8; 64];
+			// SAFETY: reads into the valid local buffer; the pipe is nonblocking.
+			while unsafe { libc::read(wake_fd, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
+			// Re-check the gate before reading so a pending pause wins.
+			return Ok(false);
+		}
+		// POLLHUP/POLLERR also land here: the read reports EOF or the error.
+		Ok(fds[0].revents != 0)
+	}
+}
+
+/// Clears the session's output gate and closes it when [`drive_pty`] returns.
+#[cfg(unix)]
+struct GateGuard<'a> {
+	gate:    Arc<OutputGate>,
+	handles: &'a Mutex<PtyHandles>,
+}
+
+#[cfg(unix)]
+impl Drop for GateGuard<'_> {
+	fn drop(&mut self) {
+		self.handles.lock().output = None;
+		self.gate.close();
+	}
+}
+
+/// Everything [`drive_pty`] needs from a spawned or adopted PTY child.
+struct PtyIo {
+	master:    PtyMaster,
+	/// Output side of the master. Unix polls it alongside the pause wakeup
+	/// before each read.
+	reader:    File,
+	writer:    File,
+	child_pid: Option<i32>,
+	/// Blocks until the child exits; returns its exit code.
+	wait:      Box<dyn FnOnce() -> std::io::Result<i32> + Send>,
+}
+
+/// Drive an adopted master fd and child pid until the child exits.
+#[cfg(unix)]
+fn run_adopted_sync(
+	fd: std::os::fd::OwnedFd,
+	pid: i32,
+	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
+	control_tx: flume::Sender<ControlMessage>,
+	control_rx: flume::Receiver<ControlMessage>,
+	ct: task::CancelToken,
+	handles: &Mutex<PtyHandles>,
+) -> Result<PtyRunResult> {
+	let clone = |what: &str| {
+		fd.try_clone()
+			.map(File::from)
+			.map_err(|err| Error::from_reason(format!("Failed to create PTY {what}: {err}")))
+	};
+	let reader = clone("reader")?;
+	let writer = clone("writer")?;
+	let io = PtyIo {
+		master: PtyMaster(fd),
+		reader,
+		writer,
+		child_pid: Some(pid),
+		wait: Box::new(move || wait_pid_exit_code(pid)),
+	};
+	drive_pty(io, on_chunk, control_tx, control_rx, ct, handles)
+}
+
+/// Blocking `waitpid` for `pid`; a signal death reports exit code 1, as a
+/// spawned child's does.
+#[cfg(unix)]
+fn wait_pid_exit_code(pid: i32) -> std::io::Result<i32> {
+	let mut status = 0;
+	loop {
+		// SAFETY: blocking waitpid on a specific pid with a valid out pointer.
+		if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+			break;
+		}
+		let error = std::io::Error::last_os_error();
+		if error.kind() != std::io::ErrorKind::Interrupted {
+			return Err(error);
+		}
+	}
+	Ok(if libc::WIFEXITED(status) {
+		libc::WEXITSTATUS(status)
+	} else {
+		1
+	})
+}
+
 fn run_pty_sync(
 	config: PtyRunConfig,
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
@@ -322,122 +974,166 @@ fn run_pty_sync(
 	control_tx: flume::Sender<ControlMessage>,
 	control_rx: flume::Receiver<ControlMessage>,
 	ct: task::CancelToken,
+	handles: &Mutex<PtyHandles>,
 ) -> Result<PtyRunResult> {
-	let pty_system = native_pty_system();
+	let (program, args) = match config.command {
+		PtyCommand::Shell { command, shell } => {
+			let shell = shell.unwrap_or_else(|| "sh".to_owned());
+			let lower = shell.to_lowercase();
+			let flag = if lower.ends_with("cmd.exe") || lower.ends_with("cmd") {
+				"/c"
+			} else if lower.contains("powershell") || lower.contains("pwsh") {
+				"-Command"
+			} else {
+				"-lc"
+			};
+			(shell, vec![flag.to_owned(), command])
+		},
+		PtyCommand::Argv { application, args } => (application, args),
+	};
+	// Drop repo-location overrides before the explicit env below is applied:
+	// the terminal's `git` rediscovers the repository from `cwd`, while a
+	// caller-supplied value still wins.
+	let mut env = env::Env::inherited();
+	env.remove(&omp_shell::shell::GIT_REPO_LOCATION_ENV_VARS);
+	for (key, value) in config.env.iter().flatten() {
+		env.set(key, value);
+	}
+	let spawn = Spawn {
+		program: &program,
+		args:    &args,
+		cwd:     config.cwd.as_deref().map(Path::new),
+		env:     &env,
+	};
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before openpty: {err}")))?;
+	let spawn_failed =
+		|err: std::io::Error| Error::from_reason(format!("Failed to spawn PTY command: {err}"));
 
-	const PTY_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-	let pair = if cfg!(windows) {
-		// Windows ConPTY openpty() can hang indefinitely when the console
-		// subsystem isn't properly initialized. Use a short startup timeout
-		// so the Promise rejects instead of hanging forever.
-		let (tx, rx) = flume::unbounded();
+	#[cfg(unix)]
+	let (master, mut child) = {
+		let size = omp_shell::bash::TtyInfo { rows: config.rows, cols: config.cols };
+		let (master, slave, _) = omp_shell::sys::tty::open_pty(Some(size))
+			.map_err(|err| Error::from_reason(format!("Failed to open PTY: {err}")))?;
+		ct.heartbeat()
+			.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
+		(master, unix::spawn(slave, &spawn).map_err(spawn_failed)?)
+	};
+	#[cfg(unix)]
+	let child_process_id = child.id();
+
+	#[cfg(windows)]
+	let (pty, process) = {
+		// Opening a pseudoconsole can hang indefinitely when the console
+		// subsystem isn't properly initialized. Use a short startup timeout so
+		// the Promise rejects instead of hanging forever.
+		const PTY_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+		let (tx, rx) = flume::bounded(1);
+		let (cols, rows) = (config.cols, config.rows);
 		std::thread::spawn(move || {
-			let result = pty_system.openpty(PtySize {
-				rows:         config.rows,
-				cols:         config.cols,
-				pixel_width:  0,
-				pixel_height: 0,
-			});
-			let _ = tx.send(result);
+			let _ = tx.send(conpty::open(cols, rows));
 		});
-		match rx.recv_timeout(PTY_STARTUP_TIMEOUT) {
-			Ok(Ok(pair)) => pair,
+		let pty = match rx.recv_timeout(PTY_STARTUP_TIMEOUT) {
+			Ok(Ok(pty)) => pty,
 			Ok(Err(e)) => return Err(Error::from_reason(format!("Failed to open PTY: {e}"))),
 			Err(_) => {
 				return Err(Error::from_reason(
 					"PTY creation timed out (5s). ConPTY may be unavailable on this system.",
 				));
 			},
-		}
-	} else {
-		pty_system
-			.openpty(PtySize {
-				rows:         config.rows,
-				cols:         config.cols,
-				pixel_width:  0,
-				pixel_height: 0,
-			})
-			.map_err(|err| Error::from_reason(format!("Failed to open PTY: {err}")))?
+		};
+		ct.heartbeat()
+			.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
+		let process = conpty::launch(&pty.console, &spawn).map_err(spawn_failed)?;
+		(pty, process)
 	};
-
-	let mut cmd = match config.command {
-		PtyCommand::Shell { command, shell } => {
-			let shell = shell.as_deref().unwrap_or("sh");
-			let mut cmd = CommandBuilder::new(shell);
-			let lower = shell.to_lowercase();
-			if lower.ends_with("cmd.exe") || lower.ends_with("cmd") {
-				cmd.arg("/c");
-			} else if lower.contains("powershell") || lower.contains("pwsh") {
-				cmd.arg("-Command");
-			} else {
-				cmd.arg("-lc");
-			}
-			cmd.arg(command);
-			cmd
-		},
-		PtyCommand::Argv { application, args } => {
-			let mut cmd = CommandBuilder::new(application);
-			for arg in args {
-				cmd.arg(arg);
-			}
-			cmd
-		},
-	};
-	if let Some(cwd) = config.cwd.as_ref() {
-		cmd.cwd(cwd);
-	}
-	// `CommandBuilder` starts from this process's environment, so drop
-	// repo-location overrides before the explicit env below is applied: the
-	// terminal's `git` rediscovers the repository from `cwd`, while a
-	// caller-supplied value still wins.
-	for name in omp_shell::shell::GIT_REPO_LOCATION_ENV_VARS {
-		cmd.env_remove(name);
-	}
-	if let Some(env) = config.env.as_ref() {
-		for (key, value) in env {
-			cmd.env(key, value);
-		}
-	}
-	ct.heartbeat()
-		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
-
-	let mut child = pair
-		.slave
-		.spawn_command(cmd)
-		.map_err(|err| Error::from_reason(format!("Failed to spawn PTY command: {err}")))?;
-	drop(pair.slave);
-	let child_process_id = child.process_id();
-	let child_pid = child_process_id.and_then(|value| i32::try_from(value).ok());
-	if let Some(callback) = on_start.as_ref() {
-		callback.call(Ok(child_process_id.unwrap_or(0)), ThreadsafeFunctionCallMode::NonBlocking);
-	}
-	// No heartbeat check here: `child` now owns a real, already-`exec`'d OS
-	// process, and bailing out via `?` at this point would drop `pair`
-	// (closing the pty master) without ever killing or reaping it — the
-	// master hangup delivers SIGHUP to the child (it's the pty's session
-	// leader), which kills it almost immediately, but nothing calls
-	// wait() afterward, so it leaks as a permanent zombie. A cancellation
-	// here is instead delivered by the cancel forwarder below (immediately,
-	// for an already-aborted token) and handled by the control loop, which
-	// kills, and whose waiter thread reaps, correctly.
-
-	let master = pair.master;
-	let mut writer = master
-		.take_writer()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY writer: {err}")))?;
-	// ConPTY sends ESC[6n (cursor position query) and blocks until we reply.
-	// Reply with cursor at 1,1 so it unblocks the child spawn.
-	// Only needed on Windows; on Unix/macOS this would corrupt stdin.
 	#[cfg(windows)]
-	{
+	let child_process_id = process.pid();
+
+	let child_pid = i32::try_from(child_process_id).ok();
+	if let Some(callback) = on_start.as_ref() {
+		callback.call(Ok(child_process_id), ThreadsafeFunctionCallMode::NonBlocking);
+	}
+	// No heartbeat check here: the child is now a real, already-`exec`'d OS
+	// process, and bailing out via `?` at this point would drop the master
+	// without ever killing or reaping it — the master hangup delivers SIGHUP
+	// to the child (it's the pty's session leader), which kills it almost
+	// immediately, but nothing calls wait() afterward, so it leaks as a
+	// permanent zombie. A cancellation here is instead delivered by the
+	// cancel forwarder below (immediately, for an already-aborted token) and
+	// handled by the control loop, which kills, and whose waiter thread
+	// reaps, correctly.
+
+	// Unix: plain dups of the master fd, so teardown writes nothing to the
+	// terminal (a newline written there after the child is gone would be
+	// echoed back into the output as a stray blank line).
+	#[cfg(unix)]
+	let io = {
+		let clone = |what: &str| {
+			master
+				.try_clone()
+				.map(File::from)
+				.map_err(|err| Error::from_reason(format!("Failed to create PTY {what}: {err}")))
+		};
+		let (reader, writer) = (clone("reader")?, clone("writer")?);
+		PtyIo {
+			master: PtyMaster(master),
+			reader,
+			writer,
+			child_pid,
+			wait: Box::new(move || child.wait().map(|status| status.code().unwrap_or(1))),
+		}
+	};
+	#[cfg(windows)]
+	let io = {
+		let conpty::Pty { console, input: mut writer, output: reader } = pty;
+		// ConPTY sends ESC[6n (cursor position query) and blocks until we reply.
+		// Reply with cursor at 1,1 so it unblocks the child spawn.
 		let _ = writer.write_all(b"\x1b[1;1R");
 		let _ = writer.flush();
+		PtyIo {
+			master: PtyMaster(console),
+			reader,
+			writer,
+			child_pid,
+			wait: Box::new(move || {
+				process
+					.wait()
+					.map(|code| i32::try_from(code).unwrap_or(i32::MAX))
+			}),
+		}
+	};
+	drive_pty(io, on_chunk, control_tx, control_rx, ct, handles)
+}
+
+/// Stream output, apply control messages, and tear down once the child exits
+/// or the run is terminated.
+fn drive_pty(
+	io: PtyIo,
+	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
+	control_tx: flume::Sender<ControlMessage>,
+	control_rx: flume::Receiver<ControlMessage>,
+	ct: task::CancelToken,
+	handles: &Mutex<PtyHandles>,
+) -> Result<PtyRunResult> {
+	let PtyIo { master, mut reader, mut writer, child_pid, wait } = io;
+	#[cfg(unix)]
+	let gate = Arc::new(
+		OutputGate::new()
+			.map_err(|err| Error::from_reason(format!("Failed to create PTY output gate: {err}")))?,
+	);
+	{
+		let mut handles = handles.lock();
+		handles.pid = child_pid;
+		#[cfg(unix)]
+		{
+			use std::os::fd::AsRawFd;
+			handles.master_fd = Some(master.0.as_raw_fd());
+			handles.output = Some(Arc::clone(&gate));
+		}
 	}
-	let mut reader = master
-		.try_clone_reader()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY reader: {err}")))?;
+	#[cfg(unix)]
+	let _gate_guard = GateGuard { gate: Arc::clone(&gate), handles };
 
 	// The reader→JS queue is bounded like the bash bridge (#4078): a full queue
 	// parks the reader's `send`, filling the OS PTY buffer and backpressuring
@@ -445,6 +1141,8 @@ fn run_pty_sync(
 	// waits on JS (input/resize/kill/exit stay live).
 	let (reader_tx, reader_rx) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
 	let queued = reader_tx.clone();
+	#[cfg(unix)]
+	let reader_gate = Arc::clone(&gate);
 	let reader_thread = std::thread::spawn(move || {
 		const BUF: usize = 65536;
 		let mut buf = vec![0u8; BUF];
@@ -453,12 +1151,50 @@ fn run_pty_sync(
 		// stall timeout) keep reading and discard: the child must not block on
 		// a full PTY buffer that nothing drains (#12657).
 		let mut forwarding = true;
+		// Text bytes handed to the pump, for pause delivery tracking.
+		#[cfg(unix)]
+		let mut sent = 0u64;
 		loop {
+			#[cfg(unix)]
+			{
+				use std::os::fd::AsRawFd;
+				if reader_gate.pause_requested() {
+					if forwarding {
+						let rest = decoder.finish();
+						if !rest.is_empty() {
+							sent += rest.len() as u64;
+							forwarding = reader_tx.send(ReaderEvent::Chunk(rest)).is_ok();
+						}
+					}
+					if !reader_gate.hold(sent, forwarding) {
+						// The run ended while paused: leave the rest unread.
+						return;
+					}
+					continue;
+				}
+				match reader_gate.wait_readable(reader.as_raw_fd()) {
+					Ok(true) => {},
+					Ok(false) => continue,
+					Err(_) => break,
+				}
+			}
 			match reader.read(&mut buf) {
-				Ok(0) | Err(_) => break,
+				Ok(0) => break,
+				Err(error)
+					if matches!(
+						error.kind(),
+						std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+					) => {},
+				Err(_) => break,
 				Ok(n) if forwarding => {
 					let text = decoder.push(&buf[..n]);
-					forwarding = text.is_empty() || reader_tx.send(ReaderEvent::Chunk(text)).is_ok();
+					if !text.is_empty() {
+						#[cfg(unix)]
+						{
+							sent += text.len() as u64;
+						}
+						forwarding = reader_tx.send(ReaderEvent::Chunk(text)).is_ok();
+					}
 				},
 				Ok(_) => {},
 			}
@@ -475,7 +1211,7 @@ fn run_pty_sync(
 
 	// Pin the kill targets before the waiter thread can reap the child: after
 	// the reap its pid may be recycled, and a pid-only signal (a lookup at
-	// cancellation time, or portable-pty's `clone_killer`) would hit whatever
+	// cancellation time, or a cloned killer handle) would hit whatever
 	// process took it (#4605). The child is only ever signalled through
 	// `pinned_child`.
 	let mut targets = ps::TerminationTargets::new();
@@ -494,7 +1230,7 @@ fn run_pty_sync(
 	// SIGKILL'd child (`std::process::Child` never waits on `Drop`).
 	let exit_tx = control_tx.clone();
 	std::thread::spawn(move || {
-		let _ = exit_tx.send(ControlMessage::Exited(child.wait()));
+		let _ = exit_tx.send(ControlMessage::Exited(wait()));
 	});
 	let cancel_tx = control_tx.clone();
 	let cancel_task = napi::tokio::spawn(async move {
@@ -505,23 +1241,34 @@ fn run_pty_sync(
 	let (pump_done_tx, pump_done_rx) = flume::bounded::<()>(1);
 	let pump_task = {
 		let in_js = Arc::clone(&in_js);
+		#[cfg(unix)]
+		let gate = Arc::clone(&gate);
+		#[cfg(unix)]
+		let pump_gate = Arc::clone(&gate);
 		napi::tokio::spawn(async move {
 			pump_chunks(
 				reader_rx,
 				FORWARD_STALL_TIMEOUT,
 				Some(in_js.as_ref()),
 				async move |payload| {
-					let Some(callback) = on_chunk.as_ref() else {
-						return true;
+					#[cfg(unix)]
+					let len = payload.len();
+					let ok = match on_chunk.as_ref() {
+						Some(callback) => callback.call_async(Ok(payload)).await.is_ok(),
+						None => true,
 					};
-					let ok = callback.call_async(Ok(payload)).await.is_ok();
 					if !ok {
 						let _ = control_tx.send(ControlMessage::JsGone);
+						return false;
 					}
-					ok
+					#[cfg(unix)]
+					pump_gate.delivered(len);
+					true
 				},
 			)
 			.await;
+			#[cfg(unix)]
+			gate.undeliverable();
 			let _ = pump_done_tx.send(());
 		})
 	};
@@ -548,7 +1295,7 @@ fn run_pty_sync(
 				false
 			},
 			Ok(ControlMessage::Resize { cols, rows }) => {
-				let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+				master.resize(cols, rows);
 				false
 			},
 			Ok(ControlMessage::Kill) => {
@@ -596,8 +1343,7 @@ fn run_pty_sync(
 	cancel_task.abort();
 	let exit_code = status
 		.transpose()
-		.map_err(|err| Error::from_reason(format!("Failed waiting PTY process: {err}")))?
-		.map(|status| i32::try_from(status.exit_code()).unwrap_or(i32::MAX));
+		.map_err(|err| Error::from_reason(format!("Failed waiting PTY process: {err}")))?;
 	// --- Teardown ---
 
 	// Step 1: Close the ConPTY input pipe first.
@@ -612,6 +1358,13 @@ fn run_pty_sync(
 	// reached `on_chunk` (#7421). A reader parked on backpressure is not
 	// aborted. A descendant holding the slave open is the existing no-join
 	// case and is the only path that may skip an unbounded wait.
+	// Cleared before the master closes: `awaits_input` uses the fd under this
+	// lock, and a closed fd number can be reused by an unrelated file.
+	{
+		let mut handles = handles.lock();
+		handles.master_fd = None;
+		handles.pid = None;
+	}
 	#[cfg(windows)]
 	{
 		let (drop_tx, drop_rx) = flume::unbounded::<()>();
@@ -862,6 +1615,112 @@ mod reader_queue_tests {
 	}
 }
 
+#[cfg(all(test, unix))]
+mod output_gate_tests {
+	use std::{
+		sync::Arc,
+		time::{Duration, Instant},
+	};
+
+	use super::OutputGate;
+
+	/// A pause whose output is already delivered resolves while the reader is
+	/// parked, not only once `resume` lets it go.
+	#[test]
+	fn delivered_pause_resolves_while_reader_is_held() {
+		let gate = Arc::new(OutputGate::new().unwrap());
+		gate.delivered(5);
+		let mut stopped = gate
+			.pause()
+			.expect("a running reader has a pause to wait for");
+		let reader = {
+			let gate = Arc::clone(&gate);
+			std::thread::spawn(move || gate.hold(5, true))
+		};
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while matches!(stopped.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)) {
+			assert!(Instant::now() < deadline, "pause never resolved while the reader was held");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		gate.resume();
+		assert!(reader.join().unwrap(), "resume releases the reader");
+	}
+}
+
+#[cfg(all(test, unix))]
+mod input_wait_tests {
+	use std::thread;
+
+	use super::*;
+
+	/// What `awaits_input` reports for `script` on a PTY, sampled every 50ms
+	/// for a second once the session started.
+	fn observe(script: &str) -> Vec<Option<bool>> {
+		let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+		let handles = Arc::new(Mutex::new(PtyHandles::default()));
+		let (tx, rx) = flume::unbounded();
+		let config = PtyRunConfig {
+			command: PtyCommand::Argv {
+				application: "/bin/sh".to_string(),
+				args:        vec!["-c".to_string(), script.to_string()],
+			},
+			cwd:     None,
+			env:     None,
+			cols:    80,
+			rows:    24,
+		};
+		let run = {
+			let handles = Arc::clone(&handles);
+			let tx = tx.clone();
+			let runtime = runtime.handle().clone();
+			// `run_pty_sync` spawns its pump on the ambient Tokio runtime.
+			thread::spawn(move || {
+				let _runtime = runtime.enter();
+				run_pty_sync(config, None, None, tx, rx, task::CancelToken::new(None, None), &handles)
+			})
+		};
+		while handles.lock().master_fd.is_none() {
+			thread::sleep(Duration::from_millis(10));
+		}
+		let samples = (0..20)
+			.map(|_| {
+				thread::sleep(Duration::from_millis(50));
+				input_wait::probe(&handles)
+			})
+			.collect();
+		let _ = tx.send(ControlMessage::Kill);
+		let _ = run.join();
+		samples
+	}
+
+	#[test]
+	fn echo_off_awaits_input() {
+		assert_eq!(observe("stty -echo; sleep 5").last(), Some(&Some(true)));
+	}
+
+	#[test]
+	fn line_prompt_awaits_input_where_detectable() {
+		let expected = if cfg!(target_os = "linux") {
+			Some(true)
+		} else {
+			None
+		};
+		assert_eq!(observe("printf 'Proceed? [y/N] '; read answer").last(), Some(&expected));
+	}
+
+	#[test]
+	fn busy_program_never_awaits_input() {
+		let samples = observe("sleep 5");
+		assert!(!samples.contains(&Some(true)), "{samples:?}");
+		let expected = if cfg!(target_os = "linux") {
+			Some(false)
+		} else {
+			None
+		};
+		assert_eq!(samples.last(), Some(&expected));
+	}
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod zombie_repro_tests {
 	//! Reproduces the leaked-zombie race fixed above: a PTY session cancelled
@@ -967,7 +1826,7 @@ mod zombie_repro_tests {
 			};
 			// Pre-spawn heartbeats bail with `Err`, so `Ok` means this iteration
 			// reached the post-spawn cancellation path.
-			if run_pty_sync(config, None, None, tx, rx, ct).is_ok() {
+			if run_pty_sync(config, None, None, tx, rx, ct, &Mutex::default()).is_ok() {
 				spawned += 1;
 			}
 		}

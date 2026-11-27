@@ -3,24 +3,27 @@
  * command gets, checked against a fixed backing, and the shell processes a named service and a pty
  * command run as, through `BashTool` with a real `local://` root.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as daemonClients from "@oh-my-pi/pi-coding-agent/daemon/client";
+import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import * as brokerClients from "@oh-my-pi/pi-coding-agent/launch/client";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { hostCommandUrls, type UrlBacking } from "@oh-my-pi/pi-coding-agent/tools/bash-host-urls";
-import { TUI } from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { initTheme, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
-import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import type { ProcSpec, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { SHELL_PROCESS_SELECTOR } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
+import { extensionTheme } from "../../src/ui/extensions/render-output";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 /** `local://<path>` is `/host/<path>`; `local://nope/…` is refused; nothing else is backed. */
 const backing: UrlBacking = async url => {
@@ -111,13 +114,16 @@ describe("hostCommandUrls", () => {
 
 type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
 
-/** A UI whose `custom()` mounts the pty overlay on a headless TUI and resolves with its result. */
+/** A UI whose `custom()` runs the pty console's factory on a headless 100×30 host and resolves with its result. */
 function headlessUi(): InteractiveUi {
-	const custom: InteractiveUi["custom"] = async <T>(
-		factory: (tui: TUI, uiTheme: Theme, keybindings: KeybindingsManager, done: (result: T) => void) => unknown,
-	): Promise<T> => {
-		const { promise, resolve } = Promise.withResolvers<T>();
-		await factory(new TUI(new VirtualTerminal(100, 30)), theme, KeybindingsManager.inMemory(), resolve);
+	const custom: InteractiveUi["custom"] = async (factory, _options) => {
+		const { promise, resolve } = Promise.withResolvers<never>();
+		await factory(
+			{ requestRender() {}, size: () => ({ columns: 100, rows: 30 }), suspend: run => run() },
+			extensionTheme(currentTheme()),
+			KeybindingsManager.inMemory(),
+			value => resolve(value as never),
+		);
 		return promise;
 	};
 	return { custom };
@@ -169,37 +175,40 @@ describe("bash internal URLs outside the embedded shell", () => {
 	});
 
 	it("starts a named service as a shell process that gets its command as written", async () => {
-		const daemon: DaemonSnapshot = {
-			name: "web",
+		const daemon: UnitSnapshot = {
 			id: "web-1",
+			kind: "proc",
+			scope: { kind: "project", dir: tempDir },
+			key: "web",
+			label: "web",
+			generation: "web-gen-1",
 			state: "running",
-			pid: 1,
+			pids: [1],
 			createdAt: 1,
 			startedAt: 1,
 			restartCount: 0,
 			outputBytes: 0,
 			owner: "bash-host-urls",
-			persist: false,
-			detached: false,
+			leases: 1,
+			policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
+			supervised: true,
 		};
-		let started: DaemonSpec | undefined;
-		const client: brokerClients.DaemonBrokerClient = {
-			projectDir: tempDir,
+		let started: ProcSpec | undefined;
+		const client = {
 			onCompletion: () => () => {},
 			onNotify: () => () => {},
+			onReconnect: () => () => {},
 			close() {},
-			async request(operation) {
-				if (operation.op === "start") {
-					started = operation.spec;
-					return { op: "start", daemon, readyTimedOut: false, notifyArmed: false };
+			async request(operation: { op: string; proc?: ProcSpec }) {
+				if (operation.op === "open") {
+					started = operation.proc;
+					return { unit: daemon, lease: "lease-1", created: true };
 				}
-				if (operation.op === "logs") {
-					return { op: "logs", name: "web", text: "", cursor: 0, timedOut: false, state: "running" };
-				}
-				throw new Error(`Unexpected broker op ${operation.op}`);
+				if (operation.op === "logs") return { text: "", terminalOutput: "", cursor: 0, unit: daemon };
+				throw new Error(`Unexpected daemon op ${operation.op}`);
 			},
-		};
-		vi.spyOn(brokerClients, "daemonClientForProject").mockResolvedValue(client);
+		} as unknown as DaemonClient;
+		vi.spyOn(daemonClients, "daemonClient").mockResolvedValue(client);
 
 		await new BashTool(session).execute("start-web", {
 			command: `SEED=local://data.txt uv run python local://serve.py --prompt "$(cat local://data.txt)" < local://data.txt; omp read local://data.txt:1-2`,
@@ -221,7 +230,6 @@ describe("bash internal URLs outside the embedded shell", () => {
 	});
 
 	it.skipIf(ptyUnavailable)("runs a pty command on the files its URLs alias", async () => {
-		initTheme();
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: "/bin/bash",
 			args: ["-c"],
@@ -250,7 +258,6 @@ describe("bash internal URLs outside the embedded shell", () => {
 	it.skipIf(ptyUnavailable)(
 		"runs a pty command in the session's shell: omp's jq on a local:// file, the session's functions and exports",
 		async () => {
-			initTheme();
 			vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 				shell: "/bin/bash",
 				args: ["-c"],

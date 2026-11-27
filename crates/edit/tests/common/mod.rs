@@ -33,11 +33,11 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use omp_edit::{
 	ApplyOutcome, ApplyRequest, EditError, EditMode, EditResult, EditStore, EditWriter, FileOp,
 	PathPolicy, Session, WriteRequest, WriteResponse, session::SessionConfig, store::Clipboard,
 };
+use parking_lot::Mutex;
 use serde_json::Value;
 
 pub type RewriteFn = Box<dyn Fn(&WriteRequest) -> String + Send + Sync>;
@@ -147,7 +147,7 @@ impl Workspace {
 		let key = omp_edit::path_policy::canonical_key(&self.cwd().join(rel));
 		self
 			.store
-			.record(&key, &omp_edit::text::normalize_to_lf(text), seen)
+			.record(&key.into(), &omp_edit::text::normalize_to_lf(text), seen)
 	}
 
 	pub fn session(&self) -> Session {

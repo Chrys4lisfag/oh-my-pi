@@ -15,14 +15,14 @@ The Eval `browser` facade opens, reuses, scripts, and closes named tabs in visib
 - Cmux backend: `packages/coding-agent/src/tools/browser/cmux/`
 - Tern backend: `packages/coding-agent/src/tools/browser/tern/`
 - WebKit backend (host process, discovery): `packages/coding-agent/src/tools/browser/webkit/`
-- Public helper types and options: `packages/coding-agent/src/tools/browser/declarations.d.ts`
+- Public helper types and options: the `TabApi` interface in `packages/coding-agent/src/tools/browser/tab-worker.ts`
 - Browser settings: `packages/coding-agent/src/tools/browser/settings.ts`
 
 The prelude exists only while Eval and `browser.enabled` are enabled (`browser.enabled` defaults to `true`). It is not an AgentTool.
 All browser host operations request exec-tier approval, including inspection helpers.
 
 `/browser` reports the enforced policy; it no longer toggles hidden mode. Saved `browser.headless` values remain readable but do not affect agent opens.
-After a conversation first calls the browser prelude, the session sends a short core of the browser guide as a hidden typed message at its next delivery point: after the tool batch or alongside a background job's result. The `firstCallDocumentation` property supplies the core; the Eval description keeps its one-line browser entry, and the full guide stays readable at `xd://eval/browser`. Every helper, option and parameter the core names must also appear in the full guide (`packages/coding-agent/test/tools/browser-prelude-documentation.test.ts`).
+After a conversation first calls the browser prelude, the session sends a short core of the browser guide as a hidden typed message at its next delivery point: after the tool batch or alongside a background job's result. The `firstCallDocumentation` property supplies the core; the Eval description keeps its one-line browser entry, and the full guide stays readable at `help://eval/browser`. Every helper, option and parameter the core names must also appear in the full guide (`packages/coding-agent/test/tools/browser-prelude-documentation.test.ts`).
 
 Only typed guide messages count as delivery. A compaction, rewind or shake that drops or shortens the guide sends it again at the next delivery point; a resumed session retaining the whole guide does not repeat it. A new conversation starts with no guide owed until it calls the prelude.
 
@@ -92,7 +92,7 @@ Reopening with init scripts, a download directory, a user-agent override, or `in
 
 ### Direct tab helpers
 
-Direct helpers cross the host bridge and return real structured values.
+Direct helpers cross the host bridge and return real structured values. The complete option types are in the `TabApi` interface in `browser/tab-worker.ts`.
 
 - Navigation: `url`, `title`, `goto`, `back`, `forward`, `reload`, `pushState` (SPA navigation without a document load).
 - Inspection: `observe({ includeAll?, viewportOnly?, selector?, compact? })`, `ariaSnapshot(selector?, { depth?, boxes?, interactive?, compact?, urls?, diff? })`, `a11y`, `screenshot`, `diffScreenshot`, `pdf`, `extract(format?, { selector?, outline?, filter? })`, `text`, `html`, `value`, `attr`, `count`, `box`, `styles`, `isVisible`, `isEnabled`, `isChecked`.
@@ -106,7 +106,7 @@ Direct helpers cross the host bridge and return real structured values.
 - Storage: `cookies`, `setCookies`, `clearCookies`, `storage`, `setStorage`, `clearStorage`, `saveState`, `loadState`.
 - Initialization/downloads: `addInitScript`, `removeInitScript`, `initScripts`, `waitForDownload`, `downloads`. `waitForDownload` holds the tab until a download finishes, so another call on the tab fails as busy while it waits, and on a tab opened without `downloads` a download started before the first wait is not tracked. Start the wait and the step that downloads in one run: `tab.run("const download = tab.waitForDownload(); await tab.click('#export'); return await download;")`. A finished download whose file is not on omp's machine, as with a browser reached through `app.cdp_url` that runs on another one, fails the wait with the path it looked for and is left out of `downloads()`.
 - Diagnostics: `console`, `errors`, `clearConsole`, `traceStart`, `traceStop`, `profileStart`, `profileStop`, `metrics`.
-- `console({ level?, since?, limit?, clear? })` and `errors({ since?, limit?, clear? })` return `{ entries, nextSeq, dropped }`: `entries` in capture order, `nextSeq` to pass as `since` for later entries, and `dropped` counting entries the bounded buffer evicted. Called directly from a JavaScript cell, array methods, `length` and iteration on the result throw a `TypeError` that says to read `.entries`.
+- `console({ level?, since?, limit?, clear? })` and `errors({ since?, limit?, clear? })` return `{ entries, nextSeq, dropped }`: `entries` in capture order, `nextSeq` to pass as `since` for later entries, and `dropped` counting entries the bounded buffer evicted. Local and dev pages (`file:`, `data:`, `about:`, `blob:`, `localhost` and `*.localhost`, `*.local`, loopback and private IP addresses) record console messages and uncaught exceptions from load. Public sites record them only after the tab's first `console()` or `errors()` call, since the browser's console recording is visible to page scripts and marks the tab as automated; from then on results carry `captureStartedAt`, the Unix-millisecond time recording began, and nothing earlier was recorded. Failed requests are recorded on every page from the start. Called directly from a JavaScript cell, array methods, `length` and iteration on the result throw a `TypeError` that says to read `.entries`.
 - Recording: `recordStart`, `recordStop`, `recordRestart`, `recording`.
 - Web Vitals/React: `vitals`, `reactEnable`, `reactTree`, `reactInspect`, `reactRenders`, `reactSuspense`; call `reactEnable` before other `react*` helpers (it installs the hook and reloads).
 - Network: `route`, `unroute`, `routes`, `requests`, `request`, `clearRequests`, `harStart`, `harStop`, `allowedDomains`.
@@ -178,6 +178,12 @@ const tab = await browser.open({ name: "existing", app: { relay: true, target: t
 await tab.observe();
 ```
 
+`PI_BROWSER_RELAY=only` (set for sessions started from the extension's side panel) makes the relay the session's only browser: every open, a subagent's included, drives the user's Chrome, and any `app` other than `"relay"` fails. The extension's native host serves the relay while Chrome runs; `omp browser-relay install` registers it.
+
+**Windows Chrome from WSL2:** Install the omp extension and native host on Windows and use [mirrored networking](https://learn.microsoft.com/windows/wsl/networking#mirrored-mode-networking). With `browser.relayUrl` unset and no local relay, fresh `app: "relay"` opens and target listings use Windows interop to discover the port and verify the relay's identity on WSL loopback. Reopening a named tab first checks its bound instance on loopback. If Chrome restarts, close the old handle before reusing its name.
+
+Automatic Windows discovery requires `wslinfo --networking-mode` to report `mirrored`; it does not require a firewall change or a network-facing listener. WSL2 NAT cannot use this transport; use omp on Windows instead.
+
 A subagent (a `task` child or an eval `agent()`) skips the configured relay for an open without `app`, even with `browser.relay` on or `PI_BROWSER_RELAY=1`; it needs explicit `app.relay: true` (or `app: "relay"`) to use the user's Chrome. A `/tan` clone (task depth 0) keeps its parent's defaults.
 
 Explicit `app: "webkit"` opens omp's WebKit engine (ABKit). When the engine is missing, omp downloads it before the open's deadline starts; an installed engine is checked for an update once per process, and a failed update is logged while the installed engine runs. WebKit is never selected automatically.
@@ -206,7 +212,7 @@ Chromium automatically saves persistent cookies, localStorage, IndexedDB, servic
 
 Headed profiles launch the installed Chrome/Edge/Chromium browser without Puppeteer's automation mode, basic password store, or mock keychain. The browser's native password manager can offer save/update prompts and autofill saved logins; credentials remain in its OS-backed store. First-run and default-browser prompts are suppressed. An installed browser (or explicit `PUPPETEER_EXECUTABLE_PATH`) is required; the headed path does not silently substitute Chrome for Testing.
 
-A broker-owned companion requests native cookie-store commits during browser operation, including after the agent disconnects. It flushes after cookie-bearing responses and on a one-second timer for manual or script changes. The commit stays inside Chromium's encrypted cookie database; OMP does not export or replay login cookies. Session cookies and partition keys retain Chromium semantics, and deleted cookies are not restored from snapshots. This removes reliance on graceful shutdown, but is not a zero-loss guarantee for writes racing a crash or a stalled browser.
+A daemon-supervised companion requests native cookie-store commits during browser operation, including after the agent disconnects. It flushes after cookie-bearing responses and on a one-second timer for manual or script changes. The commit stays inside Chromium's encrypted cookie database; OMP does not export or replay login cookies. Session cookies and partition keys retain Chromium semantics, and deleted cookies are not restored from snapshots. This removes reliance on graceful shutdown, but is not a zero-loss guarantee for writes racing a crash or a stalled browser.
 
 Existing project-scoped and headless profiles remain separate and untouched; their cookies are not copied into the headed global profile. All agent-managed opens share the same headed global profile, so clearing cookies/storage or logging out affects other projects using it.
 
@@ -247,7 +253,7 @@ Relay, connected, spawned, and cmux tabs are not auto-frozen or idle-closed. On 
 - Stale id/ref: call `observe` or `ariaSnapshot` again, then reacquire the handle. A click through a handle or an `aria-ref` whose element the page replaced fails at once; `tab.click`, `dblclick`, `check`, `uncheck`, `uploadFile` and `frame.click` given a selector look it up again instead.
 - Busy tab: await the active helper/run before issuing another.
 - Selector timeout: re-observe and use a supported selector.
-- Relay unavailable: install/start the relay, verify its Chrome extension connection, and check the `PI_BROWSER_RELAY` kill switch. Use `app.relay:false` only when the user wants a separate managed browser. For managed opens, clear incompatible configured CDP.
+- Relay unavailable: open Chrome with the omp extension; if its toolbar badge stays off, run `omp browser-relay install` to register the native host that serves the relay. Check the `PI_BROWSER_RELAY` kill switch. Use `app.relay:false` only when the user wants a separate managed browser. For managed opens, clear incompatible configured CDP.
 - Named tab belongs to another browser/profile: close it explicitly or choose another name; no automatic profile migration occurs.
 - Unresponsive WebKit renderer: if a quick read and an independent renderer probe both time out, further calls fail immediately. Explicitly `await browser.close({ name })`, then reopen the tab.
 - Attached target missing: inspect available pages and use a precise `target`.

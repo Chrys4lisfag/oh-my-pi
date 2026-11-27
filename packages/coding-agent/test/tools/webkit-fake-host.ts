@@ -28,7 +28,7 @@ export type FakeHostMode = "ok" | "exit-on-hello" | "fail-open" | "fail-navigati
 export interface FakeHost {
 	/** The engine directory. */
 	dir: string;
-	/** The `ABHost` executable inside it. */
+	/** The `ABHost` executable inside it (`ABHost.cmd` on Windows, which runs no shebang script). */
 	executable: string;
 	/** Every browser op the host received so far, in order. */
 	requests(): Promise<Array<Record<string, unknown>>>;
@@ -158,10 +158,15 @@ if (mode === "ignore-eof") setInterval(() => {}, 1000);
 /** Create a fake engine directory whose host behaves as `mode` says. */
 export async function createFakeHost(mode: FakeHostMode = "ok"): Promise<FakeHost> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "webkit-fake-"));
-	const executable = path.join(dir, "ABHost");
 	const script = path.join(dir, "host.cjs");
 	await Bun.write(script, HOST_SOURCE);
-	await Bun.write(executable, `#!/bin/sh\nexec "${process.execPath}" "${script}" ${mode}\n`);
+	const executable = path.join(dir, process.platform === "win32" ? "ABHost.cmd" : "ABHost");
+	await Bun.write(
+		executable,
+		process.platform === "win32"
+			? `@"${process.execPath}" "${script}" ${mode}\r\n`
+			: `#!/bin/sh\nexec "${process.execPath}" "${script}" ${mode}\n`,
+	);
 	await fs.chmod(executable, 0o755);
 	const read = async (name: string): Promise<string | null> => {
 		try {

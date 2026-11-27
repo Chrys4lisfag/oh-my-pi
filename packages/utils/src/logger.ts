@@ -12,8 +12,8 @@
  * on the first record written. Records are batched — one write per second or
  * per 64 KiB — while `warn`/`error` records are written at once together with
  * everything buffered before them; exit, fatal, and signal paths flush the
- * rest. `OMP_LOG_LEVEL` optionally limits the levels written to the file
- * (default: all).
+ * rest. `OMP_LOG_LEVEL` optionally limits the levels written to the file and
+ * the console (default: all).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
@@ -190,10 +190,10 @@ const RETAINED_STALE_LOG_DAYS = 5;
  * touched. The calendar-day boundary preserves daily diagnostic coverage while
  * bounding completed-process storage and scans.
  */
-function pruneStaleProcessLogs(dir: string): void {
+async function pruneStaleProcessLogs(dir: string): Promise<void> {
 	let entries: fs.Dirent[];
 	try {
-		entries = fs.readdirSync(dir, { withFileTypes: true });
+		entries = await fs.promises.readdir(dir, { withFileTypes: true });
 	} catch {
 		return;
 	}
@@ -205,53 +205,54 @@ function pruneStaleProcessLogs(dir: string): void {
 	cutoff.setHours(0, 0, 0, 0);
 	const cutoffMs = cutoff.getTime();
 
-	const staleLogsByProcessDay = new Map<string, Array<{ path: string; rollover: number }>>();
+	// A lone in-window log survives regardless of PID liveness. Only probe a PID or
+	// stat its files when there is something we might actually delete.
+	const logsByProcessDay = new Map<string, string | string[]>();
 	for (const entry of entries) {
 		if (!entry.isFile()) continue;
-		const entryPath = path.join(dir, entry.name);
-		const legacyMatch = LEGACY_LOG_PATTERN.exec(entry.name);
-		if (legacyMatch?.[1]) {
-			if (legacyMatch[1] < cutoffDate) removeBestEffort(entryPath);
+		const name = entry.name;
+		const log = PROCESS_LOG_PATTERN.exec(name);
+		if (log) {
+			const day = log[1]!;
+			if (day < cutoffDate || day > currentDate) {
+				if (!isPidAlive(Number(log[2]))) await removeBestEffort(path.join(dir, name));
+				continue;
+			}
+			const base = log[3] ? name.slice(0, -log[3].length - 1) : name;
+			const previous = logsByProcessDay.get(base);
+			if (previous === undefined) logsByProcessDay.set(base, name);
+			else if (typeof previous === "string") logsByProcessDay.set(base, [previous, name]);
+			else previous.push(name);
 			continue;
 		}
-		if (LEGACY_AUDIT_PATTERN.test(entry.name)) {
+		const audit = PROCESS_AUDIT_PATTERN.exec(name);
+		if (audit) {
+			if (!isPidAlive(Number(audit[1]))) await removeBestEffort(path.join(dir, name));
+			continue;
+		}
+		const legacy = LEGACY_LOG_PATTERN.exec(name);
+		if (legacy) {
+			if (legacy[1]! < cutoffDate) await removeBestEffort(path.join(dir, name));
+		} else if (LEGACY_AUDIT_PATTERN.test(name)) {
+			const file = path.join(dir, name);
 			try {
-				if (fs.statSync(entryPath).mtimeMs < cutoffMs) removeBestEffort(entryPath);
+				if ((await fs.promises.stat(file)).mtimeMs < cutoffMs) await removeBestEffort(file);
 			} catch {
 				// Another process may have pruned the same legacy audit.
 			}
-			continue;
 		}
-		const logMatch = PROCESS_LOG_PATTERN.exec(entry.name);
-		const auditMatch = PROCESS_AUDIT_PATTERN.exec(entry.name);
-		const pidText = logMatch?.[2] ?? auditMatch?.[1];
-		if (!pidText || isPidAlive(Number(pidText))) continue;
-
-		if (auditMatch) {
-			removeBestEffort(entryPath);
-			continue;
-		}
-		if (!logMatch?.[1]) continue;
-		if (logMatch[1] < cutoffDate || logMatch[1] > currentDate) {
-			removeBestEffort(entryPath);
-			continue;
-		}
-
-		const key = `${pidText}:${logMatch[1]}`;
-		const staleLogs = staleLogsByProcessDay.get(key) ?? [];
-		staleLogs.push({
-			path: entryPath,
-			rollover: Number(logMatch[3] ?? 0),
-		});
-		staleLogsByProcessDay.set(key, staleLogs);
 	}
 
-	for (const staleLogs of staleLogsByProcessDay.values()) {
-		if (staleLogs.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) continue;
+	for (const [base, names] of logsByProcessDay) {
+		if (typeof names === "string" || names.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) continue;
+		const pid = Number(PROCESS_LOG_PATTERN.exec(base)![2]);
+		if (isPidAlive(pid)) continue;
 		const ranked: Array<{ path: string; mtimeMs: number; rollover: number }> = [];
-		for (const stale of staleLogs) {
+		for (const name of names) {
+			const file = path.join(dir, name);
 			try {
-				ranked.push({ ...stale, mtimeMs: fs.statSync(stale.path).mtimeMs });
+				const { mtimeMs } = await fs.promises.stat(file);
+				ranked.push({ path: file, mtimeMs, rollover: Number(name.slice(base.length + 1)) });
 			} catch {
 				// Another process may have pruned the same stale namespace.
 			}
@@ -259,13 +260,16 @@ function pruneStaleProcessLogs(dir: string): void {
 		ranked.sort(
 			(a, b) => b.mtimeMs - a.mtimeMs || b.rollover - a.rollover || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
 		);
-		for (const stale of ranked.slice(RETAINED_STALE_LOGS_PER_PROCESS_DAY)) removeBestEffort(stale.path);
+		for (let i = RETAINED_STALE_LOGS_PER_PROCESS_DAY; i < ranked.length; i++) {
+			if (isPidAlive(pid)) break;
+			await removeBestEffort(ranked[i]!.path);
+		}
 	}
 }
 
-function removeBestEffort(filePath: string): void {
+async function removeBestEffort(filePath: string): Promise<void> {
 	try {
-		fs.rmSync(filePath, { force: true });
+		await fs.promises.unlink(filePath);
 	} catch {
 		// Retention is best-effort; another process may have pruned the same file.
 	}
@@ -277,9 +281,12 @@ const scheduledPruneDirs = new Set<string>();
 function schedulePruneStaleProcessLogs(dir: string): void {
 	if (scheduledPruneDirs.has(dir)) return;
 	scheduledPruneDirs.add(dir);
-	const immediate = setImmediate(() => {
-		scheduledPruneDirs.delete(dir);
-		pruneStaleProcessLogs(dir);
+	const immediate = setImmediate(async () => {
+		try {
+			await pruneStaleProcessLogs(dir);
+		} finally {
+			scheduledPruneDirs.delete(dir);
+		}
 	});
 	immediate.unref();
 }
@@ -457,10 +464,11 @@ const LOG_LEVEL_RANK: Record<LogLevel, number> = { error: 0, warn: 1, info: 2, d
 const IMMEDIATE_FLUSH_RANK = LOG_LEVEL_RANK.warn;
 
 /**
- * Rank of the most verbose level the file transport persists: `OMP_LOG_LEVEL`
- * (error|warn|info|debug, case-insensitive), default `debug` (everything).
+ * Rank of the most verbose level the local transports (file and console)
+ * write: `OMP_LOG_LEVEL` (error|warn|info|debug, case-insensitive), default
+ * `debug` (everything).
  */
-function resolveFileLevelRank(): number {
+function resolveLevelRank(): number {
 	const requested = process.env.OMP_LOG_LEVEL?.trim().toLowerCase();
 	return requested && Object.hasOwn(LOG_LEVEL_RANK, requested)
 		? LOG_LEVEL_RANK[requested as LogLevel]
@@ -491,18 +499,23 @@ let transportOpts: { console?: boolean; file?: boolean | string } = { file: true
 interface LocalTransports {
 	readonly file: RotatingFileSink | undefined;
 	readonly console: boolean;
-	/** Rank of the most verbose level written to {@link file}. */
-	readonly fileLevelRank: number;
+	/** Rank of the most verbose level written to {@link file} and the console. */
+	readonly levelRank: number;
 }
 
 /** Local transports, constructed lazily on first log emission. */
 let activeTransports: LocalTransports | undefined;
 
+/** The file holding the latest local log record; absent when file logging is inactive. */
+export function currentLogFile(): string | undefined {
+	return activeTransports?.file?.currentPath;
+}
+
 function buildTransports(opts: { console?: boolean; file?: boolean | string }): LocalTransports {
 	return {
 		file: opts.file ? makeFileTransport(typeof opts.file === "string" ? opts.file : undefined) : undefined,
 		console: opts.console === true,
-		fileLevelRank: resolveFileLevelRank(),
+		levelRank: resolveLevelRank(),
 	};
 }
 
@@ -525,12 +538,11 @@ function emitLocally(
 ): void {
 	const transports = getLocalTransports();
 	const rank = LOG_LEVEL_RANK[level];
-	const file = rank <= transports.fileLevelRank ? transports.file : undefined;
-	if (!file && !transports.console) return;
+	if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
 	const now = new Date();
 	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
 	const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
-	file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
+	transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
 	if (transports.console) fs.writeSync(1, `${line}${os.EOL}`);
 }
 
@@ -539,13 +551,13 @@ function emitLocally(
  * long-running services (the auth broker, etc.) that want their structured
  * logs piped into a process supervisor instead of the rotating file.
  * The previous file transport writes its buffered records before closing, and
- * the file level (`OMP_LOG_LEVEL`) is re-read on each reconfiguration.
+ * the level (`OMP_LOG_LEVEL`) is re-read on each reconfiguration.
  */
 export function setTransports(opts: { console?: boolean; file?: boolean | string }): void {
 	transportOpts = opts;
 	if (!activeTransports) return; // applied lazily when local logging is first initialized
 	const previousTransports = activeTransports;
-	activeTransports = { file: undefined, console: false, fileLevelRank: previousTransports.fileLevelRank };
+	activeTransports = { file: undefined, console: false, levelRank: previousTransports.levelRank };
 	previousTransports.file?.close();
 	activeTransports = buildTransports(opts);
 }

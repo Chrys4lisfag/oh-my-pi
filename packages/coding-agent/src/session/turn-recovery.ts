@@ -27,7 +27,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -43,11 +43,11 @@ import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redire
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
 	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
 	clampThinkingLevelToCeiling,
 	modelSupportsEffortCeiling,
 	resolveThinkingLevelForModel,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
@@ -84,7 +84,12 @@ import {
 	type ServingModel,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
-import { describeUsageFallback } from "./retry-fallback-reason";
+import {
+	describeFallbackCause,
+	describeUsageFallback,
+	failedTurnFallbackCause,
+	type RetryFallbackCause,
+} from "./retry-fallback-reason";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -186,6 +191,24 @@ function syntheticToolResultTailStart(messages: readonly AgentMessage[]): number
 	return index;
 }
 
+/**
+ * Index of the assistant turn ending at `tail` (a context index), looking back
+ * over the synthetic results the loop paired with its unrun tool calls. A real
+ * result means a call ran, so a mixed tail never resolves to the turn.
+ */
+function failedTurnStart(messages: readonly AgentMessage[], tail: number): number {
+	let index = tail;
+	while (index > 0 && isSyntheticToolResultMessage(messages[index])) index--;
+	const assistant = messages[index];
+	if (index === tail || assistant?.role !== "assistant") return index;
+	const callIds = new Set(assistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+	for (let i = index + 1; i <= tail; i++) {
+		const result = messages[i];
+		if (result.role !== "toolResult" || !callIds.has(result.toolCallId)) return tail;
+	}
+	return index;
+}
+
 function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
 	const turnEnd = syntheticToolResultTailStart(messages);
 	const message = messages[turnEnd - 1];
@@ -214,6 +237,11 @@ function unansweredPrompt(messages: readonly AgentMessage[], end: number): Agent
 	return undefined;
 }
 
+/** A result the loop wrote for a call it skipped rather than ran: a pending soft tool requirement refused it, so nothing failed. */
+function isSkippedToolResult(message: AgentMessage): boolean {
+	return isSyntheticToolResultMessage(message) && message.details?.source === "assistant_stop_skipped";
+}
+
 /** Whether `messages` ends in a failed/aborted turn whose most recent activity was a tool call. */
 function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
 	const turnEnd = retryableAssistantTurnEnd(messages);
@@ -221,7 +249,7 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
 	// Synthetic tool results only ever trail a turn that emitted tool calls.
 	if (isSyntheticToolResultMessage(messages[turnEnd])) return true;
 	const beforeTurn = messages[turnEnd - 2];
-	return beforeTurn?.role === "toolResult" && beforeTurn.isError === true;
+	return beforeTurn?.role === "toolResult" && beforeTurn.isError === true && !isSkippedToolResult(beforeTurn);
 }
 /**
  * Index of the first trailing failed tool result to strip for a tool replay,
@@ -237,6 +265,8 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
  * would repeat its side effects. Synthetic placeholder tails never qualify
  * either — their anchor is the aborted turn itself and its arguments may be
  * truncated, so those are re-generated via a fresh model call instead. Nor
+ * does a batch the loop skipped rather than ran (a pending soft tool
+ * requirement refused it): replaying it would run what the loop refused. Nor
  * does a tail carrying a delivery other than an eval snapshot: the strip
  * would erase it from history, while a fresh model call keeps it in context.
  */
@@ -267,6 +297,7 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 		if (result.role !== "toolResult" || result.isError !== true || !callIds.has(result.toolCallId)) {
 			return undefined;
 		}
+		if (isSkippedToolResult(result)) return undefined;
 	}
 	return start;
 }
@@ -1248,6 +1279,7 @@ export class TurnRecovery {
 		this.#emptyStopRetryCount++;
 		if (this.#emptyStopRetryCount > EMPTY_STOP_MAX_RETRIES) {
 			const attempts = this.#emptyStopRetryCount - 1;
+			this.#emptyStopRetryCount = 0;
 			const outputTokens = assistantMessage.usage.output;
 			const outputTokensExcludingKnownReasoning = Math.max(
 				0,
@@ -1302,6 +1334,18 @@ export class TurnRecovery {
 			content: [{ type: "text", text: this.#emptyStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
+		});
+		logger.info("Empty-stop retry scheduled", {
+			attempt: this.#emptyStopRetryCount,
+			maxAttempts: EMPTY_STOP_MAX_RETRIES,
+			model: assistantMessage.model,
+			provider: assistantMessage.provider,
+			stopReason: assistantMessage.stopReason,
+			durationMs: assistantMessage.duration,
+			ttftMs: assistantMessage.ttft,
+			errorMessage: assistantMessage.errorMessage,
+			errorStatus: assistantMessage.errorStatus,
+			outputTokens: assistantMessage.usage.output,
 		});
 		this.#host.scheduleAgentContinue({
 			source: "empty-stop-retry",
@@ -1431,9 +1475,12 @@ export class TurnRecovery {
 		// Rows kept out of context may trail the failed turn; they stay, the turn goes.
 		const index = lastContextIndex(messages);
 		const lastMessage = messages[index];
-		const lastAssistant: AssistantMessage | undefined = lastMessage?.role === "assistant" ? lastMessage : undefined;
+		// Synthetic results for its unrun tool calls trail the turn; drop them with it.
+		const start = failedTurnStart(messages, index);
+		const candidate = messages[start];
+		const lastAssistant: AssistantMessage | undefined = candidate?.role === "assistant" ? candidate : undefined;
 		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages(messages.toSpliced(index, 1));
+			this.#host.agent.replaceMessages(messages.toSpliced(start, index - start + 1));
 			return;
 		}
 		// A miss means the failed turn is still in active context (or was never
@@ -1788,6 +1835,9 @@ export class TurnRecovery {
 		// this either rotates the credential, switches model, or closes the saga.
 		if (AIError.is(id, AIError.Flag.AuthFailed)) return true;
 		if (AIError.is(id, AIError.Flag.AccountPolicy) || this.isClassifierRefusal(message)) return true;
+		// Admitted only so the retry handler can walk the fallback chain; it treats the
+		// flag as this model's spent budget and never replays the same model.
+		if (AIError.is(id, AIError.Flag.RetriesExhausted)) return true;
 		if (AIError.retriable(id)) return true;
 		// Anything else the PROVIDER refused still deserves the chain. A model
 		// the classifier cannot place (`400 no keys found that support model`,
@@ -2250,7 +2300,9 @@ export class TurnRecovery {
 		currentModel: Model | null | undefined = this.#host.model(),
 		options?: { pinnedRole?: string; roleHint?: string },
 	): string[] {
-		const pinnedRole = options?.pinnedRole ?? this.#activeRetryFallback?.role;
+		// An explicitly supplied pin (even undefined) belongs to a separate owner, e.g. an advisor;
+		// never inherit the main session's active fallback role for it.
+		const pinnedRole = options && "pinnedRole" in options ? options.pinnedRole : this.#activeRetryFallback?.role;
 		const current = this.resolveRetryFallbackRole(currentSelector, currentModel, options?.roleHint);
 		const pinned =
 			pinnedRole === undefined ||
@@ -2278,7 +2330,7 @@ export class TurnRecovery {
 		const configured = this.#host.settings.getModelRole(role);
 		if (!configured) return undefined;
 		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
-		return resolved.model && modelsAreEqual(resolved.model, currentModel) ? role : undefined;
+		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
 	}
 
 	/** Finds fallback candidates that follow the active selector. */
@@ -2316,7 +2368,7 @@ export class TurnRecovery {
 				signal,
 			});
 		} catch (error) {
-			if (signal.aborted || !modelsAreEqual(this.#host.model(), currentModel)) return false;
+			if (signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
 			logger.debug("Usage-aware runtime preflight failed open", {
 				provider: currentModel.provider,
 				model: currentModel.id,
@@ -2324,7 +2376,7 @@ export class TurnRecovery {
 			});
 			return false;
 		}
-		if (signal.aborted || !modelsAreEqual(this.#host.model(), currentModel)) return false;
+		if (signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
 		const selectedAccount = health.accounts.find(account => account.selected);
 		if (health.state === "healthy") {
 			// A healthy sibling does not end the selected account's reserve episode.
@@ -2382,7 +2434,7 @@ export class TurnRecovery {
 			if (
 				signal.aborted ||
 				this.#host.sessionManager.getSessionId() !== sessionId ||
-				!modelsAreEqual(this.#host.model(), currentModel)
+				!routedModelsAreEqual(this.#host.model(), currentModel)
 			)
 				return false;
 		}
@@ -2396,7 +2448,10 @@ export class TurnRecovery {
 			pinFallback: true,
 			apiKey: fallback.apiKey,
 			signal,
-			reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
+			cause: {
+				trigger: "usage-preflight",
+				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
+			},
 		});
 	}
 
@@ -2415,7 +2470,7 @@ export class TurnRecovery {
 		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
 			apiKey: fallback.apiKey,
 			signal,
-			reason: `no credential for ${currentModel.provider}`,
+			cause: { trigger: "missing-credential", reason: `no credential for ${currentModel.provider}` },
 		});
 	}
 
@@ -2425,7 +2480,7 @@ export class TurnRecovery {
 		currentModel: Model,
 		signal: AbortSignal,
 	): Promise<{ role: string; selector: RetryFallbackSelector; apiKey: string } | undefined> {
-		const stale = () => signal.aborted || !modelsAreEqual(this.#host.model(), currentModel);
+		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
 		const ceiling = this.#host.thinkingLevelCeiling();
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
@@ -2526,11 +2581,11 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options?: {
+		options: {
 			pinFallback?: boolean;
 			apiKey?: string;
 			signal?: AbortSignal;
-			reason?: string;
+			cause: RetryFallbackCause;
 			durationMs?: number;
 			refusalWalk?: boolean;
 		},
@@ -2545,12 +2600,12 @@ export class TurnRecovery {
 		if (this.#isRetryFallbackPrimary(candidate, options?.refusalWalk)) return false;
 		if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.model()?.provider) return false;
 		const apiKey =
-			options?.apiKey ??
-			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options?.signal }));
+			options.apiKey ??
+			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options.signal }));
 		if (!apiKey) {
 			throw new Error(`No API key for retry fallback ${selector.raw}`);
 		}
-		if (options?.signal?.aborted) return false;
+		if (options.signal?.aborted) return false;
 
 		// Capture the configured selector (auto-aware) so a fallback chain preserves
 		// `auto` instead of collapsing it to the level it resolved to this turn.
@@ -2580,7 +2635,7 @@ export class TurnRecovery {
 		this.#markFallbackRouted();
 		if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
 		await this.#host.setModelWithProviderSessionReset(candidate);
-		if (options?.signal?.aborted) {
+		if (options.signal?.aborted) {
 			this.#fallbackRoutedFor = routedBeforeSwap;
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
 			if (previousModel && this.#host.model() === candidate) {
@@ -2593,7 +2648,9 @@ export class TurnRecovery {
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
 			return false;
 		}
-		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: currentSelector, ...options.cause },
+		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
 		if (!this.#activeRetryFallback) {
@@ -2602,13 +2659,13 @@ export class TurnRecovery {
 				originalSelector: currentSelector,
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
-				pinned: options?.pinFallback === true,
+				pinned: options.pinFallback === true,
 				startedAt: Date.now(),
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.chainExhausted = false;
-			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options?.pinFallback === true;
+			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
 		}
 		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
 		await this.#host.emitSessionEvent({
@@ -2616,8 +2673,9 @@ export class TurnRecovery {
 			from: currentSelector,
 			to: selector.raw,
 			role,
-			reason: options?.reason,
-			durationMs: options?.durationMs,
+			// One line for the notice; the full cause stays on the model_change entry.
+			reason: describeFallbackReason(describeFallbackCause(options.cause)),
+			durationMs: options.durationMs,
 		});
 		return true;
 	}
@@ -2822,7 +2880,7 @@ export class TurnRecovery {
 				const previousTools = [...this.#host.agent.state.tools];
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
-					reason: describeFallbackReason(failedMessage.errorMessage),
+					cause: failedTurnFallbackCause(failedMessage),
 					durationMs: failedMessage.duration,
 				});
 				// Redemption replays the refused request's frozen `system` and `tools`. If the
@@ -2987,7 +3045,10 @@ export class TurnRecovery {
 		// chain: the base model must not be reported as the configured primary.
 		this.#markFallbackRouted();
 		await this.#host.setModelWithProviderSessionReset(baseModel);
-		this.#host.sessionManager.appendModelChange(baseSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		const cause = failedTurnFallbackCause(failedMessage);
+		this.#host.sessionManager.appendModelChange(baseSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: currentSelector, ...cause },
+		});
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
 		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
 		await this.#host.emitSessionEvent({
@@ -2995,7 +3056,11 @@ export class TurnRecovery {
 			from: currentSelector,
 			to: baseSelector,
 			role: "fireworks-fast",
-			reason: "Request rejected by the Fast tier. Retrying on the Standard tier.",
+			// The loop, not the Fast tier, ended the turn: say why, and that the tier still changes.
+			reason:
+				cause.trigger === "agent-loop"
+					? `${describeFallbackCause(cause)?.replace(/\.?$/, ".")} Retrying on the Standard tier.`
+					: "Request rejected by the Fast tier. Retrying on the Standard tier.",
 			durationMs: failedMessage.duration,
 		});
 		return true;
@@ -3166,11 +3231,15 @@ export class TurnRecovery {
 		const maxRetries = this.#isBoundedThinkingStreamClose(message)
 			? Math.min(retrySettings.maxRetries, 1)
 			: retrySettings.maxRetries;
-		const retryBudgetExhausted =
-			this.#retryAttempt > maxRetries || this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
-
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		// The transport already spent this model's retry budget on the status:
+		// no same-model replay, but the fallback chain still gets its turn.
+		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
+		const retryBudgetExhausted =
+			transportRetriesExhausted ||
+			this.#retryAttempt > maxRetries ||
+			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
@@ -3225,6 +3294,7 @@ export class TurnRecovery {
 			if (reasonBackoffMs > delayMs) delayMs = reasonBackoffMs;
 		}
 		let switchedCredential = false;
+		let poolUnavailableReason: string | undefined;
 		let switchedModel = false;
 		// Set when a usage-limit error pinned the wait to credential
 		// availability — suppresses the generic retry-after bump below.
@@ -3374,15 +3444,19 @@ export class TurnRecovery {
 			this.#retryAbortController?.abort();
 			this.#retryAbortController = rotateAbortController;
 			try {
-				switchedCredential = (
-					await this.#host.modelRegistry.authStorage.limits.rotate(currentModel.provider, this.#host.sessionId(), {
-						error: errorMessage,
+				const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
+					currentModel.provider,
+					this.#host.sessionId(),
+					{
+						error: message.errorClassificationMessage ?? errorMessage,
 						modelId: currentModel.id,
 						baseUrl: currentModel.baseUrl,
 						signal: rotateAbortController.signal,
 						waitForSibling: rotationsRemaining > 0,
-					})
-				).switched;
+					},
+				);
+				switchedCredential = rotation.switched;
+				poolUnavailableReason = rotation.poolUnavailableReason;
 				// Rotation is advisory: expired blocks or a repeatedly offered sibling
 				// must not retry beyond one pool traversal in this saga.
 				switchedCredential &&= rotationsRemaining > 0;
@@ -3433,7 +3507,10 @@ export class TurnRecovery {
 		// A failure only a different model can fix: it never consumed a same-model
 		// retry, so the budget-exhausted rewrite must not relabel it, and its walk
 		// may wrap around the chain.
-		const fallbackOnlyFailure = !AIError.retriable(id) && this.#isFallbackOnlyFailure(message, id);
+		// A transport-exhausted status already spent this model's budget and keeps
+		// upstream's budget-exhausted path.
+		const fallbackOnlyFailure =
+			!AIError.retriable(id) && !transportRetriesExhausted && this.#isFallbackOnlyFailure(message, id);
 		// Fail-fast cap: if the provider asks us to wait longer than
 		// retry.maxDelayMs and we have no fallback credential or model to
 		// switch to, surface the error instead of sleeping. Defends against
@@ -3453,16 +3530,10 @@ export class TurnRecovery {
 		// by the stated wait so an unrelated large backoff cannot sneak
 		// through.
 		const maxDelayMs = retrySettings.maxDelayMs;
-		// An account out of money has no reset to wait for: the QUOTA_EXHAUSTED
-		// heuristic backoff is a guess at a clock that does not exist, and a
-		// `retry.maxDelayMs` set at or above it (the 30-minute default ceiling
-		// users raise) would sleep through the whole guess. Surface the provider
-		// error instead, so the user tops up and the error frame's Retry
-		// re-attempts at once rather than idling in a retry the session cannot
-		// finish.
-		const billingCap = isBillingCapUsageLimit(message.errorStatus, errorMessage);
+		// An out-of-credit account has no reset to wait for. Even when the
+		// 30-minute quota heuristic fits the cap, only a fallback can recover it.
+		const billingCap = !staleUsageLimit && isBillingCapUsageLimit(message.errorStatus, errorMessage);
 		const exceedsDelayCap = (waitMs: number): boolean => {
-			if (billingCap && !staleUsageLimit) return true;
 			const waitForUsageReset =
 				retrySettings.waitForUsageReset === true &&
 				recordedUsageLimitOutcome !== undefined &&
@@ -3546,7 +3617,7 @@ export class TurnRecovery {
 				!staleUsageLimit &&
 				!thinkingLoop &&
 				!sameModelSteerReplay &&
-				!waitForSiblingCredential &&
+				(!waitForSiblingCredential || billingCap) &&
 				!refusalWalkRepeats &&
 				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
 			) {
@@ -3591,6 +3662,7 @@ export class TurnRecovery {
 							(options?.fireworksFastFallback || options?.hardErrorFallback) &&
 							!this.isRetryableError(message)
 						) &&
+						!billingCap &&
 						!exceedsDelayCap(
 							usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
 								? parsedRetryAfterMs
@@ -3617,6 +3689,8 @@ export class TurnRecovery {
 		// it: that branch aggregates the superseded attempts onto one terminal
 		// event, which the transcript renders as a single budget-labeled error.
 		const skipBudgetRewrite = fallbackOnlyFailure && !classifierRefusal && !accountPolicyDenial && !authFailure;
+		const terminalError = poolUnavailableReason ? `${errorMessage}\n\n${poolUnavailableReason}` : errorMessage;
+
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
@@ -3626,9 +3700,13 @@ export class TurnRecovery {
 		} else if (retryBudgetExhausted && !skipBudgetRewrite) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
-				message.errorMessage = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${errorMessage}`;
+				// A transport-exhausted failure was never retried here; its own message already says what happened.
+				message.errorMessage =
+					transportRetriesExhausted && attempt === 0
+						? terminalError
+						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`;
 				await this.#closeRetrySaga(
-					{ success: false, attempt, finalError: errorMessage },
+					{ success: false, attempt, finalError: terminalError },
 					{ terminalTurn: message, retryErrors: { status: "superseded" } },
 				);
 				return false;
@@ -3648,6 +3726,7 @@ export class TurnRecovery {
 			!stripDemotedReasoning &&
 			!resampleMidStreamRefusal
 		) {
+			if (poolUnavailableReason) message.errorMessage = terminalError;
 			// A prior attempt in this saga already announced `auto_retry_start`
 			// (retryAttempt was incremented for each call to this method, so > 1
 			// means at least one earlier attempt started the loop) but this
@@ -3657,7 +3736,7 @@ export class TurnRecovery {
 			// an announcement that never resolves.
 			if (this.#retryAttempt > 1) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: errorMessage },
+					{ success: false, attempt: this.#retryAttempt - 1, finalError: terminalError },
 					{ terminalTurn: message },
 				);
 			}
@@ -3688,7 +3767,7 @@ export class TurnRecovery {
 		}
 
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
-		if (exceedsDelayCap(delayMs) && !switchedCredential && !switchedModel) {
+		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
 			await this.#closeRetrySaga(
@@ -3699,7 +3778,7 @@ export class TurnRecovery {
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
 						? errorMessage
-						: `Provider requested ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${errorMessage}`,
+						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${errorMessage}`,
 				},
 				{ terminalTurn: message },
 			);
@@ -3808,7 +3887,8 @@ export class TurnRecovery {
 	/**
 	 * Positional backstop for {@link removeAssistantMessageFromActiveContext}:
 	 * when the identity check missed, the failed assistant turn is still the
-	 * active tail and the scheduled continue() would reject it. An
+	 * active tail (ahead of any synthetic results for its unrun tool calls) and
+	 * the scheduled continue() would reject or replay it. An
 	 * error/aborted-stopped assistant tail is never legal continuation input
 	 * and no recovery path wants it replayed on the wire, so drop it by
 	 * position; any healthy tail is left untouched.
@@ -3816,14 +3896,15 @@ export class TurnRecovery {
 	#stripFailedAssistantTail(): void {
 		const messages = this.#host.agent.state.messages;
 		const index = lastContextIndex(messages);
-		const tail = messages[index];
+		const start = failedTurnStart(messages, index);
+		const tail = messages[start];
 		if (tail?.role !== "assistant") return;
 		if (tail.stopReason !== "error" && tail.stopReason !== "aborted") return;
 		logger.debug("agent active context failed assistant tail stripped positionally", {
 			stopReason: tail.stopReason,
 			timestamp: tail.timestamp,
 		});
-		this.#host.agent.replaceMessages(messages.toSpliced(index, 1));
+		this.#host.agent.replaceMessages(messages.toSpliced(start, index - start + 1));
 	}
 
 	/**
@@ -3974,8 +4055,15 @@ export class TurnRecovery {
 	 * tool execution). Drives the TUI's idle "F5 to Retry" status row;
 	 * {@link retry} is the matching action.
 	 */
-	get hasAbortedToolCallTail(): boolean {
+	hasAbortedToolCallTail(prunedTerminalFailure?: AssistantMessage): boolean {
 		const active = this.#host.agent.state.messages;
+		if (prunedTerminalFailure) {
+			if (prunedTerminalFailure.stopReason !== "error" && prunedTerminalFailure.stopReason !== "aborted")
+				return false;
+			if (prunedTerminalFailure.content.some(block => block.type === "toolCall")) return true;
+			const tail = active[conversationEnd(active) - 1];
+			return tail?.role === "toolResult" && tail.isError && !isSkippedToolResult(tail);
+		}
 		if (abortedToolCallTail(active)) return true;
 		// A trailing assistant message is authoritative for a live session: a
 		// settled successful turn leaves nothing to retry.

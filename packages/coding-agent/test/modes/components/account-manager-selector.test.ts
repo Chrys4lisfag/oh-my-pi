@@ -1,7 +1,11 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { AccountManagerSelectorComponent } from "@oh-my-pi/pi-tui/overlays/account-manager-selector";
-import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import {
+	AccountManagerSelector,
+	type AccountManagerSelectorProps,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/account-manager-selector";
+import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
+import { initTheme } from "../../../src/ui/theme/service";
+import { type LayerTerminal, mountLayer } from "../../helpers/layer-terminal";
 
 beforeAll(() => initTheme());
 
@@ -13,11 +17,26 @@ const account = (credentialId: number, active = false): LogoutAccount => ({
 	type: "oauth",
 	active,
 });
-const render = (component: AccountManagerSelectorComponent) =>
-	component
-		.render(160)
-		.map(line => Bun.stripANSI(line))
-		.join("\n");
+
+/** Lets the selector's awaited callback and its follow-up state update run. */
+async function settle(): Promise<void> {
+	for (let i = 0; i < 5; i++) await Promise.resolve();
+}
+
+/** The account manager mounted on a scripted terminal; `input` feeds a key and lets its mutation settle. */
+function mountManager(props: Omit<AccountManagerSelectorProps, "provider">) {
+	const term: LayerTerminal = mountLayer(() => AccountManagerSelector({ provider: "Anthropic", ...props }), {
+		columns: 160,
+	});
+	return {
+		render: () => term.text(160),
+		async input(raw: string): Promise<void> {
+			term.handleInput(raw);
+			await settle();
+		},
+		dispose: () => term.dispose(),
+	};
+}
 
 describe("account manager priority interactions", () => {
 	it("edits the selected account, returns to Auto, and keeps Enter as the routing toggle", async () => {
@@ -25,97 +44,111 @@ describe("account manager priority interactions", () => {
 		const priorities: [number, number | undefined][] = [];
 		const routing: [number, boolean][] = [];
 		let closed = false;
-		const component = new AccountManagerSelectorComponent(
-			"Anthropic",
+		const manager = mountManager({
 			accounts,
-			(row, disabled) => {
+			onToggle: (row, disabled) => {
 				routing.push([row.credentialId, disabled]);
 			},
-			(row, priority) => {
+			onPriority: (row, priority) => {
 				priorities.push([row.credentialId, priority]);
 			},
-			() => {
+			onClose: () => {
 				closed = true;
 			},
-			() => {},
-		);
-		await component.handleInput("+");
-		await component.handleInput("=");
-		expect(render(component)).toContain("priority 2");
-		await component.handleInput("-");
-		await component.handleInput("a");
-		await component.handleInput("\r");
-		expect(routing).toEqual([[2, true]]);
-		expect(render(component)).toContain("routing off");
-		await component.handleInput("\x1b[A");
-		await component.handleInput("+");
-		await component.handleInput("-");
-		expect(priorities).toEqual([
-			[2, 1],
-			[2, 2],
-			[2, 1],
-			[2, undefined],
-			[1, 1],
-			[1, undefined],
-		]);
-		expect(accounts.map(row => row.priority)).toEqual([undefined, undefined]);
-		await component.handleInput("\x1b");
-		expect(closed).toBe(true);
+		});
+		try {
+			await manager.input("+");
+			await manager.input("=");
+			expect(manager.render()).toContain("priority 2");
+			await manager.input("-");
+			await manager.input("a");
+			await manager.input("\r");
+			expect(routing).toEqual([[2, true]]);
+			expect(manager.render()).toContain("routing off");
+			await manager.input("\x1b[A");
+			await manager.input("+");
+			await manager.input("-");
+			expect(priorities).toEqual([
+				[2, 1],
+				[2, 2],
+				[2, 1],
+				[2, undefined],
+				[1, 1],
+				[1, undefined],
+			]);
+			expect(accounts.map(row => row.priority)).toEqual([undefined, undefined]);
+			await manager.input("\x1b");
+			expect(closed).toBe(true);
+		} finally {
+			manager.dispose();
+		}
 	});
 
 	it("does not show an uncommitted priority and ignores repeated edits while saving", async () => {
 		const row = { ...account(1), priority: 4 };
 		const { promise: save, reject: rejectSave } = Promise.withResolvers<void>();
-		const component = new AccountManagerSelectorComponent(
-			"Anthropic",
-			[row],
-			() => {},
-			() => save,
-			() => {},
-			() => {},
-		);
-		const pending = component.handleInput("+");
-		await component.handleInput("a");
-		expect(row.priority).toBe(4);
-		expect(render(component)).toContain("priority 4");
-		rejectSave(new Error("Disk full"));
-		await pending;
-		expect(row.priority).toBe(4);
-		expect(render(component)).toContain("Disk full");
+		let saves = 0;
+		const manager = mountManager({
+			accounts: [row],
+			onToggle: () => {},
+			onPriority: () => {
+				saves++;
+				return save;
+			},
+			onClose: () => {},
+		});
+		try {
+			await manager.input("+");
+			await manager.input("a");
+			expect(saves).toBe(1);
+			expect(row.priority).toBe(4);
+			expect(manager.render()).toContain("priority 4");
+			rejectSave(new Error("Disk full"));
+			await settle();
+			expect(row.priority).toBe(4);
+			expect(manager.render()).toContain("priority 4");
+			expect(manager.render()).toContain("Disk full");
+		} finally {
+			manager.dispose();
+		}
 	});
 
 	it("preserves routing state when a routing change throws", async () => {
 		const row = account(1);
-		const component = new AccountManagerSelectorComponent(
-			"Anthropic",
-			[row],
-			() => {
+		const manager = mountManager({
+			accounts: [row],
+			onToggle: () => {
 				throw new Error("Read only");
 			},
-			() => {},
-			() => {},
-			() => {},
-		);
-		await component.handleInput(" ");
-		expect(row.routingDisabled).toBeUndefined();
-		expect(render(component)).toContain("routing on");
-		expect(render(component)).toContain("Read only");
+			onPriority: () => {},
+			onClose: () => {},
+		});
+		try {
+			await manager.input(" ");
+			expect(row.routingDisabled).toBeUndefined();
+			expect(manager.render()).toContain("routing on");
+			expect(manager.render()).toContain("Read only");
+		} finally {
+			manager.dispose();
+		}
 	});
 
 	it("does not offer API keys a misleading account priority", async () => {
 		const row = { ...account(1), type: "api_key" as const };
-		const component = new AccountManagerSelectorComponent(
-			"Anthropic",
-			[row],
-			() => {},
-			() => {
+		const manager = mountManager({
+			accounts: [row],
+			onToggle: () => {},
+			onPriority: () => {
 				throw new Error("unexpected priority mutation");
 			},
-			() => {},
-			() => {},
-		);
-		await component.handleInput("+");
-		expect(render(component)).toContain("priority N/A");
-		expect(render(component)).toContain("only for OAuth accounts");
+			onClose: () => {},
+		});
+		try {
+			await manager.input("+");
+			expect(manager.render()).toContain("priority N/A");
+			expect(manager.render()).toContain("only for OAuth accounts");
+		} finally {
+			manager.dispose();
+		}
 	});
 });

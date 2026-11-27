@@ -7,18 +7,17 @@
  * snapshot it already has. The first open therefore showed the config as it was
  * at startup; by the second open the async refresh had landed.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { stripVTControlCharacters } from "node:util";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme/theme";
-import type { TUI } from "@oh-my-pi/pi-tui";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ModelHubComponent } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
+import { initTheme } from "../src/ui/theme/service";
+import { mountLayer } from "./helpers/layer-terminal";
 
 function providerBlock(id: string, host: string): string {
 	return [
@@ -39,9 +38,7 @@ describe("models.yml edits without restarting omp", () => {
 	let registry: ModelRegistry;
 
 	beforeEach(async () => {
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("Failed to load dark theme");
-		setThemeInstance(theme);
+		initTheme();
 		tempDir = TempDir.createSync("@pi-models-yml-live-");
 		modelsYml = path.join(tempDir.path(), "models.yml");
 		await Bun.write(modelsYml, `providers:\n${providerBlock("first-vuln", "first.example")}`);
@@ -67,6 +64,26 @@ describe("models.yml edits without restarting omp", () => {
 		await Bun.write(modelsYml, current + providerBlock("second-vuln", "second.example"));
 	}
 
+	/** Paints the hub's first frame, before any async discovery the hub starts can land. */
+	function firstHubPaint(): string {
+		const hub = mountLayer(
+			() =>
+				ModelHub({
+					source: createModelBrowserSource(Settings.isolated({})),
+					registry,
+					scopedModels: [],
+					callbacks: { onAssign: () => {}, onUnassign: () => {}, onLoginRequest: () => {}, onCancel: () => {} },
+					terminalRows: () => 40,
+				}),
+			{ columns: 220, rows: 40 },
+		);
+		try {
+			return hub.text();
+		} finally {
+			hub.dispose();
+		}
+	}
+
 	it("reloadConfigFromDisk picks up a new provider without any network work", async () => {
 		expect(registry.getDiscoverableProviders()).toContain("first-vuln");
 		expect(registry.getDiscoverableProviders()).not.toContain("second-vuln");
@@ -82,24 +99,9 @@ describe("models.yml edits without restarting omp", () => {
 	it("shows a provider added while omp was running on the FIRST hub open", async () => {
 		await addSecondProvider();
 
-		const ui = { requestRender: vi.fn(), terminal: { rows: 40 } } as unknown as TUI;
-		const hub = new ModelHubComponent(ui, createModelBrowserSource(Settings.isolated({})), registry, [], {
-			onAssign: () => {},
-			onUnassign: () => {},
-			onLoginRequest: () => {},
-			onCancel: () => {},
-		});
-		try {
-			// First paint only — no awaiting the async discovery that used to be
-			// the only thing that re-read the file.
-			const rendered = hub
-				.render(220)
-				.map(line => stripVTControlCharacters(line))
-				.join("\n");
-			expect(rendered).toContain("second-vuln");
-		} finally {
-			hub.dispose();
-		}
+		// First paint only — no awaiting the async discovery that used to be
+		// the only thing that re-read the file.
+		expect(firstHubPaint()).toContain("second-vuln");
 	});
 
 	it("forces the first hub paint to reload even when an edit preserves mtime", async () => {
@@ -114,21 +116,6 @@ describe("models.yml edits without restarting omp", () => {
 		fs.utimesSync(modelsYml, before.atime, before.mtime);
 		expect(fs.statSync(modelsYml).mtimeMs).toBe(before.mtimeMs);
 
-		const ui = { requestRender: vi.fn(), terminal: { rows: 40 } } as unknown as TUI;
-		const hub = new ModelHubComponent(ui, createModelBrowserSource(Settings.isolated({})), registry, [], {
-			onAssign: () => {},
-			onUnassign: () => {},
-			onLoginRequest: () => {},
-			onCancel: () => {},
-		});
-		try {
-			const rendered = hub
-				.render(220)
-				.map(line => stripVTControlCharacters(line))
-				.join("\n");
-			expect(rendered).toContain("second-vuln");
-		} finally {
-			hub.dispose();
-		}
+		expect(firstHubPaint()).toContain("second-vuln");
 	});
 });

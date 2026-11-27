@@ -1,4 +1,3 @@
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -17,6 +16,7 @@ import * as registry from "../../src/tools/browser/registry";
 import * as shared from "../../src/tools/browser/shared-daemon";
 import * as supervisor from "../../src/tools/browser/tab-supervisor";
 import type { ToolSession } from "../../src/tools/index";
+import { ToolError } from "../../src/tools/tool-errors";
 
 const roots: string[] = [];
 

@@ -222,7 +222,7 @@ describe("session provider policy", () => {
 			enableMCP: false,
 			enableLsp: false,
 			skipPythonPreflight: true,
-			cacheWarming: false,
+			cacheWarming: "off" as const,
 		};
 		await expect(createAgentSession({ ...options, model })).rejects.toBeInstanceOf(ProviderForbiddenError);
 		const result = await createAgentSession(options);

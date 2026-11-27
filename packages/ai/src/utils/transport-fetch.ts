@@ -1,6 +1,15 @@
 import { resolveExtraCa, withExtraCaInit, withInsecureTlsInit } from "@oh-my-pi/pi-utils";
-import { coworkFetch } from "../providers/cowork-fetch";
+import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+
+// Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
+// off CLI startup until an Anthropic Messages request actually runs.
+let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
+const lazyCoworkFetch: FetchImpl = async (input, init) => {
+	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
+	const fn = await coworkFetchPromise;
+	return fn(input, init);
+};
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -53,8 +62,10 @@ function transportIdentity(model: Model<Api>): string {
  * lands beside `tls.ca` rather than replacing it: a private gateway can carry
  * a custom CA and still skip hostname/expiry verification.
  *
- * `beforeDispatch` runs for every HTTP attempt, including retries, before
- * dispatch bookkeeping; a thrown refusal prevents that attempt.
+ * A request whose signal already aborted is refused with the signal's reason,
+ * as `fetch` refuses it, before `beforeDispatch` and without calling
+ * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
+ * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
  *
  * Idempotent PER MODEL: the built fetch is stamped with its model identity and
  * returned as-is when re-entered for the SAME model. `streamSimple` re-enters
@@ -83,11 +94,15 @@ export function transportFetch(
 	const unwrapped = fetchImpl as TransportFetch | undefined;
 	const base =
 		unwrapped ??
-		(model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : globalThis.fetch);
+		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	const configuredExtraBody = getConfiguredExtraBody(model);
 
 	const fetch: TransportFetch = async (input, init) => {
+		// A wrapper above the transport (body compression) can still be preparing
+		// when the caller aborts; a fetch that ignores the signal would send anyway.
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+		signal?.throwIfAborted();
 		await assertConfiguredNoLogRequest(input, init, configuredExtraBody);
 		beforeDispatch?.();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {

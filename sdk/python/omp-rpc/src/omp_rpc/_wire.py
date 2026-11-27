@@ -158,6 +158,11 @@ _CACHE_WARMING_PHASE_VALUES: Final[frozenset[str]] = frozenset({"streaming", "id
 _decode_cache_warming_phase = cast("Decoder[CacheWarmingPhase]", literal(_CACHE_WARMING_PHASE_VALUES))
 
 
+CacheWarmingMethod: TypeAlias = Literal["prewarm", "replay"]
+_CACHE_WARMING_METHOD_VALUES: Final[frozenset[str]] = frozenset({"prewarm", "replay"})
+_decode_cache_warming_method = cast("Decoder[CacheWarmingMethod]", literal(_CACHE_WARMING_METHOD_VALUES))
+
+
 CacheWarmingOutcome: TypeAlias = Literal["hit", "miss", "error", "aborted"]
 _CACHE_WARMING_OUTCOME_VALUES: Final[frozenset[str]] = frozenset({"hit", "miss", "error", "aborted"})
 _decode_cache_warming_outcome = cast("Decoder[CacheWarmingOutcome]", literal(_CACHE_WARMING_OUTCOME_VALUES))
@@ -193,8 +198,8 @@ _WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"aboveEditor", "bel
 _decode_widget_placement = cast("Decoder[WidgetPlacement]", literal(_WIDGET_PLACEMENT_VALUES))
 
 
-ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
-_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
+ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
+_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
 _decode_extension_ui_method = cast("Decoder[ExtensionUiMethod]", literal(_EXTENSION_UI_METHOD_VALUES))
 
 
@@ -277,6 +282,9 @@ class Usage(TypedDict):
     cttl: NotRequired[JsonObject]
     server: NotRequired[JsonObject]
     credits: NotRequired[JsonObject]
+    aiu: NotRequired[JsonObject]
+    aiuMissing: NotRequired[bool]
+    """The model reports AI credits and this call's billing frame never arrived."""
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
@@ -579,11 +587,11 @@ class ContextUsage:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class QueuedMessagesState:
-    """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`."""
+    """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."""
     steering: tuple[str, ...]
     follow_up: tuple[str, ...]
     live_steered: int = 0
-    """Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them."""
+    """Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -648,6 +656,10 @@ class SessionState:
     session_id: str
     model: ModelInfo | None = None
     thinking_level: ThinkingLevel | None = None
+    configured_thinking_level: ConfiguredThinkingLevel | None = None
+    """The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`."""
+    thinking_levels: tuple[ConfiguredThinkingLevel, ...] | None = None
+    """Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts."""
     is_streaming: bool = False
     is_compacting: bool = False
     steering_mode: QueueMode = "one-at-a-time"
@@ -711,6 +723,10 @@ class BashResult:
     artifact_error: JsonObject | None = None
     minimized: JsonObject | None = None
     working_dir: str | None = None
+    moved_cwd: bool | None = None
+    """The command ended in another directory than it started in; the next command starts in its own cwd."""
+    errexit: bool | None = None
+    """The command ended with `set -e` on; the next command starts with it off."""
     images: tuple[ImageContent, ...] | None = None
     trace: JsonObject | None = None
     """The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."""
@@ -747,6 +763,45 @@ class CompactionResult:
     details: JsonValue | None = None
     preserve_data: JsonObject | None = None
     provider_replay_through_entry_id: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPickerRole:
+    """A role a model holds, as picker rows chip it."""
+    role: str
+    label: str
+    """The role's display tag."""
+    auto: bool | None = None
+    """Auto-selected: the role has no configured model."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPickerRow:
+    """One row of omp's session model picker."""
+    provider: str
+    id: str
+    name: str
+    role: str | None = None
+    """The quick role this row applies (`@` search); pass it to `set_model`."""
+    roles: tuple[ModelPickerRole, ...] | None = None
+    """Visible roles the model holds, built-in order first."""
+    thinking: tuple[ConfiguredThinkingLevel, ...] | None = None
+    """Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick."""
+    thinking_level: ConfiguredThinkingLevel | None = None
+    """Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry."""
+    over_context: bool | None = None
+    """The session's context exceeds the model's window."""
+    current: bool | None = None
+    """The session runs this row: its model, or under `@` its active quick role."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPickerResult:
+    rows: tuple[ModelPickerRow, ...]
+    recent: int
+    """Leading rows that are recently used or role-held (the picker's Recent block); 0 when there is no such split."""
+    total: int
+    """Matching rows before `limit`."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -846,6 +901,14 @@ class SessionCredits:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SessionAiu:
+    nano: float
+    """Reported charge in nano-AIU (1e9 = 1 AI credit)."""
+    unknown_calls: int
+    """Calls whose billing frame never arrived; positive makes `nano` a lower bound."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionStats:
     session_id: str
     user_messages: int
@@ -858,6 +921,8 @@ class SessionStats:
     cost: float
     session_file: str | None = None
     credits: SessionCredits | None = None
+    aiu: SessionAiu | None = None
+    """Server-reported AI credits of the session and its subagent tree."""
     routed_models: dict[str, float] | None = None
     edit_rejections: dict[str, float] | None = None
     """Failed edits by the engine's `errorKind`."""
@@ -1160,6 +1225,7 @@ class CacheWarmingStartEvent:
     """A prompt-cache refresh was handed to the provider."""
     type: Literal["cache_warming_start"] = "cache_warming_start"
     phase: CacheWarmingPhase
+    method: CacheWarmingMethod
     provider: str
     model: str
 
@@ -1169,6 +1235,7 @@ class CacheWarmingEndEvent:
     """Outcome of the refresh announced by the matching `cache_warming_start`."""
     type: Literal["cache_warming_end"] = "cache_warming_end"
     phase: CacheWarmingPhase
+    method: CacheWarmingMethod
     provider: str
     model: str
     outcome: CacheWarmingOutcome
@@ -1275,7 +1342,7 @@ class QueueUpdateEvent:
     steering: tuple[str, ...]
     follow_up: tuple[str, ...]
     live_steered: int = 0
-    """Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them."""
+    """Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1573,6 +1640,16 @@ class AskUiRequest:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class FormUiRequest:
+    """The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required."""
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["form"] = "form"
+    html: str
+    timeout: int | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class CancelUiRequest:
     """Close the dialog opened by request `targetId`; a later answer to it is ignored."""
     type: Literal["extension_ui_request"] = "extension_ui_request"
@@ -1660,6 +1737,7 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     prefill: str | None = None
     prompt_style: bool | None = None
     questions: tuple[AskQuestion, ...] | None = None
+    html: str | None = None
     target_id: str | None = None
     notify_type: NotifyType | None = None
     status_key: str | None = None
@@ -1707,6 +1785,16 @@ class NegotiateProtocolResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AbortAndDeliverQueueResult:
+    aborted: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ClearContextResult:
+    dropped_count: float
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
     voice: str
     sdp_answer: str
@@ -1721,6 +1809,7 @@ class GetSessionLeaseResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LogoutResult:
     remaining_source: str | None = None
+    sign_out_error: str | None = None
 
 
 UserContent: TypeAlias = TextContent | ImageContent
@@ -2064,6 +2153,8 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         session_id=required(payload, "sessionId", decode_str, path),
         model=optional(payload, "model", parse_model_info, path),
         thinking_level=optional(payload, "thinkingLevel", _decode_thinking_level, path),
+        configured_thinking_level=optional(payload, "configuredThinkingLevel", _decode_configured_thinking_level, path),
+        thinking_levels=optional(payload, "thinkingLevels", array(_decode_configured_thinking_level), path),
         is_streaming=defaulted(payload, "isStreaming", decode_bool, path, False),
         is_compacting=defaulted(payload, "isCompacting", decode_bool, path, False),
         steering_mode=defaulted(payload, "steeringMode", _decode_queue_mode, path, "one-at-a-time"),
@@ -2115,6 +2206,8 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         artifact_error=optional(payload, "artifactError", decode_json_object, path),
         minimized=optional(payload, "minimized", decode_json_object, path),
         working_dir=optional(payload, "workingDir", decode_str, path),
+        moved_cwd=optional(payload, "movedCwd", decode_bool, path),
+        errexit=optional(payload, "errexit", decode_bool, path),
         images=optional(payload, "images", array(parse_image_content), path),
         trace=optional(payload, "trace", decode_json_object, path),
         fork=optional(payload, "fork", parse_shell_fork_outcome, path),
@@ -2155,6 +2248,39 @@ def parse_compaction_result(value: object, path: str = "CompactionResult") -> Co
         details=optional(payload, "details", decode_json, path),
         preserve_data=optional(payload, "preserveData", decode_json_object, path),
         provider_replay_through_entry_id=optional(payload, "providerReplayThroughEntryId", decode_str, path),
+    )
+
+
+def parse_model_picker_role(value: object, path: str = "ModelPickerRole") -> ModelPickerRole:
+    payload = expect_object(value, path)
+    return ModelPickerRole(
+        role=required(payload, "role", decode_str, path),
+        label=required(payload, "label", decode_str, path),
+        auto=optional(payload, "auto", decode_bool, path),
+    )
+
+
+def parse_model_picker_row(value: object, path: str = "ModelPickerRow") -> ModelPickerRow:
+    payload = expect_object(value, path)
+    return ModelPickerRow(
+        provider=required(payload, "provider", decode_str, path),
+        id=required(payload, "id", decode_str, path),
+        name=required(payload, "name", decode_str, path),
+        role=optional(payload, "role", decode_str, path),
+        roles=optional(payload, "roles", array(parse_model_picker_role), path),
+        thinking=optional(payload, "thinking", array(_decode_configured_thinking_level), path),
+        thinking_level=optional(payload, "thinkingLevel", _decode_configured_thinking_level, path),
+        over_context=optional(payload, "overContext", decode_bool, path),
+        current=optional(payload, "current", decode_bool, path),
+    )
+
+
+def parse_model_picker_result(value: object, path: str = "ModelPickerResult") -> ModelPickerResult:
+    payload = expect_object(value, path)
+    return ModelPickerResult(
+        rows=required(payload, "rows", array(parse_model_picker_row), path),
+        recent=required(payload, "recent", decode_int, path),
+        total=required(payload, "total", decode_int, path),
     )
 
 
@@ -2271,6 +2397,14 @@ def parse_session_credits(value: object, path: str = "SessionCredits") -> Sessio
     )
 
 
+def parse_session_aiu(value: object, path: str = "SessionAiu") -> SessionAiu:
+    payload = expect_object(value, path)
+    return SessionAiu(
+        nano=required(payload, "nano", decode_float, path),
+        unknown_calls=required(payload, "unknownCalls", decode_int, path),
+    )
+
+
 def parse_session_stats(value: object, path: str = "SessionStats") -> SessionStats:
     payload = expect_object(value, path)
     return SessionStats(
@@ -2285,6 +2419,7 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         cost=defaulted(payload, "cost", decode_float_or_zero, path, 0),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
+        aiu=optional(payload, "aiu", parse_session_aiu, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
         edit_rejections=optional(payload, "editRejections", record(decode_float), path),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
@@ -2619,6 +2754,7 @@ def parse_cache_warming_start_event(value: object, path: str = "CacheWarmingStar
     required(payload, "type", cast('Decoder[Literal["cache_warming_start"]]', literal(frozenset({"cache_warming_start"}))), path)
     return CacheWarmingStartEvent(
         phase=required(payload, "phase", _decode_cache_warming_phase, path),
+        method=required(payload, "method", _decode_cache_warming_method, path),
         provider=required(payload, "provider", decode_str, path),
         model=required(payload, "model", decode_str, path),
     )
@@ -2629,6 +2765,7 @@ def parse_cache_warming_end_event(value: object, path: str = "CacheWarmingEndEve
     required(payload, "type", cast('Decoder[Literal["cache_warming_end"]]', literal(frozenset({"cache_warming_end"}))), path)
     return CacheWarmingEndEvent(
         phase=required(payload, "phase", _decode_cache_warming_phase, path),
+        method=required(payload, "method", _decode_cache_warming_method, path),
         provider=required(payload, "provider", decode_str, path),
         model=required(payload, "model", decode_str, path),
         outcome=required(payload, "outcome", _decode_cache_warming_outcome, path),
@@ -3083,6 +3220,17 @@ def parse_ask_ui_request(value: object, path: str = "AskUiRequest") -> AskUiRequ
     )
 
 
+def parse_form_ui_request(value: object, path: str = "FormUiRequest") -> FormUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["form"]]', literal(frozenset({"form"}))), path)
+    return FormUiRequest(
+        id=required(payload, "id", decode_str, path),
+        html=required(payload, "html", decode_str, path),
+        timeout=optional(payload, "timeout", decode_int, path),
+    )
+
+
 def parse_cancel_ui_request(value: object, path: str = "CancelUiRequest") -> CancelUiRequest:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
@@ -3179,6 +3327,7 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         prefill=optional(payload, "prefill", decode_str, path),
         prompt_style=optional(payload, "promptStyle", decode_bool, path),
         questions=optional(payload, "questions", array(parse_ask_question), path),
+        html=optional(payload, "html", decode_str, path),
         target_id=optional(payload, "targetId", decode_str, path),
         notify_type=optional(payload, "notifyType", _decode_notify_type, path),
         status_key=optional(payload, "statusKey", decode_str, path),
@@ -3232,6 +3381,20 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
     )
 
 
+def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
+    payload = expect_object(value, path)
+    return AbortAndDeliverQueueResult(
+        aborted=required(payload, "aborted", decode_bool, path),
+    )
+
+
+def parse_clear_context_result(value: object, path: str = "ClearContextResult") -> ClearContextResult:
+    payload = expect_object(value, path)
+    return ClearContextResult(
+        dropped_count=required(payload, "droppedCount", decode_float, path),
+    )
+
+
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
@@ -3252,6 +3415,7 @@ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResu
     payload = expect_object(value, path)
     return LogoutResult(
         remaining_source=optional(payload, "remainingSource", decode_str, path),
+        sign_out_error=optional(payload, "signOutError", decode_str, path),
     )
 
 
@@ -3424,12 +3588,27 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_abort_and_restore_queue_result(self._command("abort_and_restore_queue", params), "abort_and_restore_queue")
 
+    def abort_and_deliver_queue(self) -> AbortAndDeliverQueueResult:
+        """Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input."""
+        params: dict[str, object] = {}
+        return parse_abort_and_deliver_queue_result(self._command("abort_and_deliver_queue", params), "abort_and_deliver_queue")
+
+    def resume(self) -> None:
+        """Continue the agent (the TUI's `.`/`c` shortcut), interrupting a running turn first; queued input continues the run in place of the continue directive. Acknowledged once the continuation is under way."""
+        params: dict[str, object] = {}
+        self._command("resume", params)
+
     def new_session(self, parent_session: str | None = None) -> CancellationResult:
         """Start a new session."""
         params: dict[str, object] = {}
         if parent_session is not None:
             params["parentSession"] = parent_session
         return parse_cancellation_result(self._command("new_session", params), "new_session")
+
+    def clear_context(self) -> ClearContextResult:
+        """Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs."""
+        params: dict[str, object] = {}
+        return parse_clear_context_result(self._command("clear_context", params), "clear_context")
 
     def open_session(self, session_dir: str | Path, *, provider: str | None = None, model_id: str | None = None) -> OpenSessionResult:
         """Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request."""
@@ -3574,11 +3753,15 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("dictation_stop", params, timeout=600), "dictation_stop"), "text", decode_str, "dictation_stop")
 
-    def set_model(self, provider: str, model_id: str) -> ModelInfo:
+    def set_model(self, provider: str, model_id: str, *, thinking_level: ConfiguredThinkingLevel | None = None, role: str | None = None) -> ModelInfo:
         """Select a model by provider and id."""
         params: dict[str, object] = {}
         params["provider"] = provider
         params["modelId"] = model_id
+        if thinking_level is not None:
+            params["thinkingLevel"] = thinking_level
+        if role is not None:
+            params["role"] = role
         return parse_model_info(self._command("set_model", params), "set_model")
 
     def cycle_model(self) -> ModelCycleResult | None:
@@ -3592,7 +3775,16 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_available_models", params), "get_available_models"), "models", array(parse_model_info), "get_available_models")
 
-    def set_thinking_level(self, level: ThinkingLevel) -> None:
+    def get_model_picker(self, *, query: str | None = None, limit: int | None = None) -> ModelPickerResult:
+        """Model picker rows ordered and ranked as omp's session model picker shows them; a query starting with `@` lists quick roles."""
+        params: dict[str, object] = {}
+        if query is not None:
+            params["query"] = query
+        if limit is not None:
+            params["limit"] = limit
+        return parse_model_picker_result(self._command("get_model_picker", params), "get_model_picker")
+
+    def set_thinking_level(self, level: ConfiguredThinkingLevel) -> None:
         """Set the thinking level."""
         params: dict[str, object] = {}
         params["level"] = level
@@ -3785,7 +3977,7 @@ class WireClient:
         return required(expect_object(self._command("get_logout_accounts", params), "get_logout_accounts"), "accounts", array(parse_logout_account), "get_logout_accounts")
 
     def logout(self, provider_id: str, credential_id: int) -> LogoutResult:
-        """Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies."""
+        """Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless)."""
         params: dict[str, object] = {}
         params["providerId"] = provider_id
         params["credentialId"] = credential_id
@@ -4049,6 +4241,7 @@ class WireClient:
 
 
 __all__ = [
+    "AbortAndDeliverQueueResult",
     "AbortAndRestoreQueueResult",
     "AdvisorCostChangedEvent",
     "AdvisorYieldedEvent",
@@ -4097,12 +4290,14 @@ __all__ = [
     "BtwRecordEvent",
     "BtwStatus",
     "CacheWarmingEndEvent",
+    "CacheWarmingMethod",
     "CacheWarmingMode",
     "CacheWarmingOutcome",
     "CacheWarmingPhase",
     "CacheWarmingStartEvent",
     "CancelUiRequest",
     "CancellationResult",
+    "ClearContextResult",
     "CommandOutputEvent",
     "CompactionResult",
     "CompactionSummaryMessage",
@@ -4125,6 +4320,7 @@ __all__ = [
     "FastModeResult",
     "FileMentionItem",
     "FileMentionMessage",
+    "FormUiRequest",
     "GetSessionLeaseResult",
     "Goal",
     "GoalModeState",
@@ -4163,6 +4359,9 @@ __all__ = [
     "ModelCost",
     "ModelCycleResult",
     "ModelInfo",
+    "ModelPickerResult",
+    "ModelPickerRole",
+    "ModelPickerRow",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
     "NoticeEvent",
@@ -4192,6 +4391,7 @@ __all__ = [
     "RpcNotification",
     "SelectOptionDetail",
     "SelectUiRequest",
+    "SessionAiu",
     "SessionCredits",
     "SessionEntries",
     "SessionInfoUpdateEvent",
@@ -4252,6 +4452,7 @@ __all__ = [
     "UserContent",
     "UserMessage",
     "WidgetPlacement",
+    "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
     "parse_advisor_cost_changed_event",
     "parse_advisor_yielded_event",
@@ -4298,6 +4499,7 @@ __all__ = [
     "parse_cache_warming_start_event",
     "parse_cancel_ui_request",
     "parse_cancellation_result",
+    "parse_clear_context_result",
     "parse_command_output_event",
     "parse_compaction_result",
     "parse_compaction_summary_message",
@@ -4317,6 +4519,7 @@ __all__ = [
     "parse_fast_mode_result",
     "parse_file_mention_item",
     "parse_file_mention_message",
+    "parse_form_ui_request",
     "parse_get_session_lease_result",
     "parse_goal",
     "parse_goal_mode_state",
@@ -4348,6 +4551,9 @@ __all__ = [
     "parse_model_cost",
     "parse_model_cycle_result",
     "parse_model_info",
+    "parse_model_picker_result",
+    "parse_model_picker_role",
+    "parse_model_picker_row",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
     "parse_notice_event",
@@ -4373,6 +4579,7 @@ __all__ = [
     "parse_rpc_frame_error_event",
     "parse_select_option_detail",
     "parse_select_ui_request",
+    "parse_session_aiu",
     "parse_session_credits",
     "parse_session_entries",
     "parse_session_info_update_event",

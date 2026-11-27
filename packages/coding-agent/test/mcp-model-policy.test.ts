@@ -10,6 +10,7 @@ import { isMcpServerAllowed } from "../src/mcp/model-policy";
 import { cfgMcpDisableForModels, cfgMcpDisabledForMatchingModels } from "../src/mcp/settings";
 import { SessionManager } from "../src/session/session-manager";
 import { SessionTools, type SessionToolsHost } from "../src/session/session-tools";
+import type { ToolCommandState } from "../src/tools/tool-commands";
 
 function policySettings(): Settings {
 	const settings = Settings.isolated();
@@ -18,7 +19,7 @@ function policySettings(): Settings {
 	return settings;
 }
 
-function fixture(settings = policySettings(), mounted = false) {
+function fixture(settings = policySettings(), commandsEnabled = false) {
 	let model = { provider: "test", id: "ordinary" } as Model;
 	let calls = 0;
 	const agent = new Agent();
@@ -45,6 +46,7 @@ function fixture(settings = policySettings(), mounted = false) {
 		clearMemoryPromotionSnapshot: () => {},
 		captureMemoryPromotionSnapshot: () => {},
 		emitNotice: () => {},
+		mcpStartupMount: () => false,
 		notifyCommandMetadataChanged: () => {},
 		localProtocolOptions: () => ({}),
 		evalPreludes: () => [],
@@ -52,23 +54,28 @@ function fixture(settings = policySettings(), mounted = false) {
 		waitForUser: dialog => dialog(),
 	};
 	const registry = new Map<string, AgentTool>();
-	if (mounted) {
-		for (const name of ["read", "write"])
-			registry.set(name, {
-				name,
-				label: name,
-				description: name,
-				parameters: Type.Object({}),
-				execute: async () => ({ content: [] }),
-			});
+	let toolCommands: ToolCommandState | undefined;
+	if (commandsEnabled) {
+		// `bash` hosts tool commands; discoverable MCP tools mount as commands inside it.
+		registry.set("bash", {
+			name: "bash",
+			label: "bash",
+			description: "bash",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [] }),
+		});
 		agent.setTools([...registry.values()]);
+		toolCommands = {
+			tools: registry,
+			mountedNames: new Set(),
+			builtInNames: new Set(["bash"]),
+			isActive: name => tools.getActiveToolNames().includes(name),
+		};
 	}
-	const tools = new SessionTools(host, {
+	const tools: SessionTools = new SessionTools(host, {
 		toolRegistry: registry,
-		builtInToolNames: mounted ? ["read", "write"] : [],
-		xdev: mounted
-			? { tools: registry, mountedNames: new Set(), builtInNames: new Set(), isActive: () => false }
-			: undefined,
+		builtInToolNames: commandsEnabled ? ["bash"] : [],
+		toolCommands,
 		baseSystemPrompt: [],
 		rebuildSystemPrompt: async names => ({ systemPrompt: [names.join(",")] }),
 	});
@@ -79,6 +86,7 @@ function fixture(settings = policySettings(), mounted = false) {
 		parameters: Type.Object({}),
 		mcpServerName: "alpha",
 		mcpToolName: "run",
+		loadMode: "discoverable" as const,
 		execute: async () => {
 			calls++;
 			return { content: [{ type: "text" as const, text: "ok" }] };
@@ -96,19 +104,20 @@ function fixture(settings = policySettings(), mounted = false) {
 }
 
 describe("model-scoped MCP exclusions", () => {
-	it("does not announce revoked mounts after a fresh transcript and model switch", async () => {
+	it("does not announce revoked tool command mounts after a fresh transcript and model switch", async () => {
 		const f = fixture(policySettings(), true);
 		await f.tools.refreshMCPTools([f.tool]);
-		expect(f.tools.peekPendingXdevMountNotice({ baseCatalogDelivered: false })?.notice?.details?.added).toContain(
-			f.tool.name,
-		);
+		expect(f.tools.getMountedToolCommandNames()).toContain(f.tool.name);
+		expect(
+			f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false })?.notice?.details?.added,
+		).toContain(f.tool.name);
 		f.switchModel("restricted");
 		f.tools.resetAnnouncedMounts();
 		// Projection must enforce the new policy before asynchronous reconciliation.
-		expect(f.tools.peekPendingXdevMountNotice({ baseCatalogDelivered: false })?.notice).toBeUndefined();
+		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false })?.notice).toBeUndefined();
 		await f.tools.syncAfterModelChange("none");
-		expect(f.tools.peekPendingXdevMountNotice({ baseCatalogDelivered: false })?.notice).toBeUndefined();
-		expect(f.tools.getMountedXdevToolNames()).not.toContain(f.tool.name);
+		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false })?.notice).toBeUndefined();
+		expect(f.tools.getMountedToolCommandNames()).not.toContain(f.tool.name);
 	});
 	it("uses literal model substrings and exact configured server names", () => {
 		const settings = policySettings();

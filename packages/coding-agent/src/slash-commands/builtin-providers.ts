@@ -1,7 +1,8 @@
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { continuesConversation, conversationPosition } from "../modes/utils/conversation-position";
 import { clearSubmittedText } from "./helpers/draft";
-import { commandConsumed, errorMessage, parseSubcommand } from "./helpers/parse";
+import { commandConsumed, parseSubcommand } from "./helpers/parse";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 
 const PROVIDER_USAGE = "Usage: /provider [status|forbid <provider-id>...|forbid none]";
@@ -166,10 +167,7 @@ export const BUILTIN_PROVIDER_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = 
 			const commandRuntime: ProviderRuntime = {
 				session: ctx.session,
 				output: text => ctx.showStatus(text),
-				notifyConfigChanged: () => {
-					ctx.statusLine.invalidate();
-					ctx.ui.requestRender();
-				},
+				notifyConfigChanged: () => ctx.statusLine.refresh(),
 			};
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "forbid" && !rest) {
@@ -192,10 +190,7 @@ export const BUILTIN_PROVIDER_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = 
 			return handleFallbackCommand(command.args, {
 				session: ctx.session,
 				output: text => ctx.showStatus(text),
-				notifyConfigChanged: () => {
-					ctx.statusLine.invalidate();
-					ctx.ui.requestRender();
-				},
+				notifyConfigChanged: () => ctx.statusLine.refresh(),
 			});
 		},
 	},

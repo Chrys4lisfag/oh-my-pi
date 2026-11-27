@@ -1,0 +1,274 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { bubbleEvent, bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
+import type { BranchVariantPath } from "../../../../src/modes/view-model/overlays/rewind-selector";
+import type { TranscriptEntryLike } from "../../../../src/session/transcript/transcript-entry";
+import { RewindSelector, type RewindSelectorProps } from "../../../../src/ui/overlays/pickers/rewind-selector";
+import { keyFromRaw, pickerSuite } from "./harness";
+
+const e = (id: string, parentId: string | null, message: unknown): TranscriptEntryLike =>
+	({ type: "message", id, parentId, timestamp: "2024-01-01T00:00:00Z", message }) as unknown as TranscriptEntryLike;
+const user = (t: string) => ({ role: "user", content: t, timestamp: 1 });
+const asst = (t: string, call?: string) => ({
+	role: "assistant",
+	content: [
+		{ type: "text", text: t },
+		...(call ? [{ type: "toolCall", id: call, name: "bash", arguments: { command: "ls" } }] : []),
+	],
+	stopReason: "stop",
+	usage: {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+	timestamp: 2,
+});
+const result = (call: string) => ({
+	role: "toolResult",
+	toolCallId: call,
+	toolName: "bash",
+	content: [{ type: "text", text: "file.txt" }],
+	timestamp: 3,
+});
+const ENTRIES = [
+	e("u1", null, user("first prompt")),
+	e("a1", "u1", asst("Running a command.", "c1")),
+	e("t1", "a1", result("c1")),
+	e("u2", "t1", user("打开文件后输出你好世界")),
+	e("a2", "u2", asst("done with a long answer ".repeat(8))),
+	e("u3", "a2", user("third prompt")),
+];
+const LONG = Array.from({ length: 120 }, (_, i) => e(`u${i}`, i ? `u${i - 1}` : null, user(`prompt ${i}`)));
+const noop = (): void => {};
+
+test("the rewind screen's title uses the ASCII rewind icon", () => {
+	createRoot(dispose => {
+		try {
+			const [node] = resolveChildren(
+				<RewindSelector entries={ENTRIES} terminalRows={() => 30} onSelect={noop} onCancel={noop} />,
+			)();
+			const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
+			const rows = paintNode(staticEnvironment(theme), node!, 100).rows.map(stripEscapes);
+			expect(rows.find(row => row.includes("pick the point"))).toContain("<- Rewind");
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("the terminal look opens a long branch on its recent turns", () => {
+	// One prompt, then 700 replies: the look once drew all 701 turns at open, freezing on long sessions.
+	const entries = [e("u", null, user("run the sweep"))];
+	for (let i = 0; i < 700; i++) entries.push(e(`a${i}`, entries.at(-1)!.id, asst(`step ${i}`)));
+	createRoot(dispose => {
+		try {
+			const [node] = resolveChildren(
+				<RewindSelector entries={entries} terminalRows={() => 30} onSelect={noop} onCancel={noop} />,
+			)();
+			const screen = stripEscapes(paintNode(staticEnvironment(loadThemeSync("dark")), node!, 160).rows.join("\n"));
+			expect(screen).toContain("600/600");
+			expect(screen).toContain("a earlier turns");
+		} finally {
+			dispose();
+		}
+	});
+});
+
+describe("rewind message editing and deletion", () => {
+	let previous = getKeybindings();
+	beforeEach(() => {
+		previous = getKeybindings();
+		setKeybindings(KeybindingsManager.inMemory());
+	});
+	afterEach(() => setKeybindings(previous));
+
+	const CTRL_G = "\x07";
+	const CTRL_X = "\x18";
+	const CTRL_DELETE = "\x1b[3;5~";
+	const RIGHT = "\x1b[C";
+
+	interface Rewind {
+		press(raw: string): void;
+		type(text: string): void;
+		act(id: string): void;
+		described(): string;
+		screen(): string;
+		edits: [string, string][];
+		deletes: [string, string][];
+		rewound: string[];
+	}
+
+	function withRewind(
+		options: Partial<RewindSelectorProps> & { edit?: boolean; remove?: boolean; siblings?: BranchVariantPath[] },
+		run: (rewind: Rewind) => void,
+	): void {
+		const edits: [string, string][] = [];
+		const deletes: [string, string][] = [];
+		const rewound: string[] = [];
+		createRoot(dispose => {
+			try {
+				const [root] = resolveChildren(
+					<RewindSelector
+						entries={options.entries ?? ENTRIES}
+						siblingPaths={options.siblings ? id => (id === "u3" ? options.siblings! : []) : undefined}
+						terminalRows={() => 30}
+						onSelect={id => rewound.push(id)}
+						onCancel={noop}
+						onEdit={options.edit === false ? undefined : (id, filter) => edits.push([id, filter])}
+						onDelete={options.remove ? (id, filter) => deletes.push([id, filter]) : undefined}
+						initialSelectedEntryId={options.initialSelectedEntryId}
+						initialFilter={options.initialFilter}
+					/>,
+				)();
+				const env = staticEnvironment(loadThemeSync("dark"));
+				const press = (raw: string) => void bubbleKey([root!], keyFromRaw(raw));
+				run({
+					press,
+					type: text => {
+						for (const char of text) press(char);
+					},
+					act: id => void bubbleEvent([root!], { type: "action", key: "", act: id, mods: [] }),
+					described: () => JSON.stringify(describeTree(root!, env)),
+					screen: () => stripEscapes(paintNode(env, root!, 400).rows.join("\n")),
+					edits,
+					deletes,
+					rewound,
+				});
+			} finally {
+				dispose();
+			}
+		});
+	}
+
+	test("Ctrl+G and the edit button edit the outlined entry without rewinding", () => {
+		withRewind({ initialSelectedEntryId: "a2" }, rewind => {
+			rewind.press(CTRL_G);
+			rewind.act("edit-message");
+			expect(rewind.edits).toEqual([
+				["a2", ""],
+				["a2", ""],
+			]);
+			expect(rewind.rewound).toEqual([]);
+			expect(rewind.described()).toContain("Edit message");
+			expect(rewind.screen()).toContain("edit message");
+		});
+	});
+
+	test("a reply's turn edits its folded tool result record", () => {
+		withRewind({ initialSelectedEntryId: "a1" }, rewind => {
+			rewind.press(CTRL_G);
+			expect(rewind.edits.map(([id]) => id)).toEqual(["t1"]);
+		});
+	});
+
+	test("an entry outside the opening tail is restored", () => {
+		withRewind({ entries: LONG, initialSelectedEntryId: "u0" }, rewind => {
+			rewind.press(CTRL_G);
+			expect(rewind.edits.map(([id]) => id)).toEqual(["u0"]);
+		});
+	});
+
+	test("Ctrl+Delete deletes the outlined sibling by its own entry id", () => {
+		withRewind(
+			{ remove: true, siblings: [{ rootId: "u3b", entries: [e("u3b", "a2", user("alternate"))] }] },
+			rewind => {
+				rewind.press(RIGHT);
+				rewind.press(CTRL_DELETE);
+				rewind.act("delete-message");
+				expect(rewind.deletes.map(([id]) => id)).toEqual(["u3b", "u3b"]);
+				expect(rewind.rewound).toEqual([]);
+				expect(rewind.described()).toContain("Delete message");
+				expect(rewind.screen()).toContain("delete message");
+			},
+		);
+	});
+
+	test("a restored filter rests on a match, reports its query and acts only on matches", () => {
+		withRewind({ initialSelectedEntryId: "u1", initialFilter: "third", remove: true }, rewind => {
+			rewind.press(CTRL_G);
+			expect(rewind.edits).toEqual([["u3", "third"]]);
+			rewind.press("\x7f");
+			rewind.press(CTRL_DELETE);
+			expect(rewind.deletes).toEqual([]);
+			rewind.type("d");
+			rewind.press(CTRL_DELETE);
+			expect(rewind.deletes).toEqual([["u3", "third"]]);
+			rewind.type("zzz");
+			rewind.press(CTRL_G);
+			rewind.act("edit-message");
+			expect(rewind.edits).toEqual([["u3", "third"]]);
+		});
+	});
+
+	test("remapped and unbound keys", () => {
+		setKeybindings(KeybindingsManager.inMemory({ "app.editor.external": "ctrl+x", "app.message.delete": [] }));
+		withRewind({ remove: true }, rewind => {
+			rewind.press(CTRL_G);
+			rewind.press(CTRL_DELETE);
+			expect(rewind.edits).toEqual([]);
+			expect(rewind.deletes).toEqual([]);
+			rewind.press(CTRL_X);
+			expect(rewind.edits).toEqual([["u3", ""]]);
+			expect(rewind.screen()).not.toContain("delete message");
+			rewind.act("delete-message");
+			expect(rewind.deletes).toEqual([["u3", ""]]);
+		});
+	});
+
+	test("no callbacks, no controls", () => {
+		withRewind({ edit: false }, rewind => {
+			rewind.press(CTRL_DELETE);
+			rewind.act("delete-message");
+			rewind.act("edit-message");
+			expect(rewind.rewound).toEqual([]);
+			expect(rewind.described()).not.toContain("Edit message");
+			expect(rewind.described()).not.toContain("Delete message");
+			expect(rewind.screen()).not.toContain("edit message");
+			expect(rewind.screen()).not.toContain("delete message");
+		});
+	});
+});
+
+pickerSuite({
+	dir: "overlays/rewind-selector",
+	mount(caseName) {
+		const entries = caseName === "long" ? LONG : ENTRIES;
+		const siblingPaths =
+			caseName === "strip"
+				? (id: string) =>
+						id === "u2"
+							? [
+									{
+										rootId: "alt",
+										entries: [e("alt", "t1", user("alternate path")), e("alt2", "alt", asst("alt answer"))],
+									},
+								]
+							: []
+				: undefined;
+		return {
+			view: () => (
+				<RewindSelector
+					entries={entries}
+					siblingPaths={siblingPaths as never}
+					terminalRows={() => 30}
+					onSelect={noop}
+					onCancel={noop}
+				/>
+			),
+			focus: d => d.root,
+			steps: {
+				"native rewind": d => void d.emit({ type: "action", key: "", act: "rewind", mods: [] }),
+				screen: noop,
+			},
+		};
+	},
+});

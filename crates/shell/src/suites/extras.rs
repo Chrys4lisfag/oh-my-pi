@@ -14,8 +14,8 @@ use std::{
 
 use async_trait::async_trait;
 use bstr::BString;
-use parking_lot::Mutex;
 use omp_vfs::{FileHandle, FileSystem, FileType, Metadata, OpenOptions, Permissions, ReadDir};
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -326,6 +326,15 @@ async fn find_exec_runs_commands() {
 	let mut s = session_in(dir.path(), &[]);
 	assert_eq!(out(&mut s, "find . -name x -exec echo {} \\;").await, "./x\n");
 	assert_eq!(out(&mut s, "find . -name x -exec cat {} +").await, "hello\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fd_exec_runs_commands() {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::write(dir.path().join("x"), "hello\n").unwrap();
+	let mut s = session_in(dir.path(), &[]);
+	assert_eq!(out(&mut s, "fd -x echo {/}").await, "x\n");
+	assert_eq!(out(&mut s, "fd -X cat").await, "hello\n");
 }
 
 /// awk's command strings are command lines of the shell itself, so pi's

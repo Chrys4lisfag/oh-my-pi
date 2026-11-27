@@ -33,7 +33,7 @@ import {
 } from "../native/loader-state.js";
 import packageJson from "../package.json" with { type: "json" };
 
-const winNodeModulesNativeDir = "C:\\Users\\Admin\\node_modules\\@oh-my-pi\\omp-natives\\native";
+const winNodeModulesNativeDir = "C:\\Users\\Admin\\node_modules\\@oh-my-pi\\pi-natives\\native";
 const winWorkspaceNativeDir = "C:\\Users\\Admin\\dev\\oh-my-pi\\packages\\natives\\native";
 const posixNodeModulesNativeDir = "/home/u/proj/node_modules/@oh-my-pi/pi-natives/native";
 
@@ -114,6 +114,28 @@ describe("windows native addon staging", () => {
 		// addon anyway).
 		const userDataBaseline = path.join(userDataDir, "pi_natives.win32-x64-baseline.node");
 		expect(candidates).not.toContain(userDataBaseline);
+	});
+
+	it("keeps Windows staging ahead of leaf package and core nativeDir candidates", () => {
+		const versionedDir = "/home/u/.omp/natives/15.5.15";
+		const leafPackageDir = "/app/node_modules/@oh-my-pi/pi-natives-win32-x64";
+		const nativeDir = "/app/node_modules/@oh-my-pi/pi-natives/native";
+		const candidates = resolveLoaderCandidates({
+			addonFilenames: getAddonFilenames({ tag: "win32-x64", arch: "x64", variant: "baseline" }),
+			isCompiledBinary: false,
+			stageFromNodeModules: true,
+			leafPackageDir,
+			nativeDir,
+			execDir: "/app/node_modules/.bin",
+			versionedDir,
+			userDataDir: "/home/u/AppData/Local/omp",
+		});
+
+		const stagedBaseline = path.join(versionedDir, "pi_natives.win32-x64-baseline.node");
+		const leafBaseline = path.join(leafPackageDir, "pi_natives.win32-x64-baseline.node");
+		const coreBaseline = path.join(nativeDir, "pi_natives.win32-x64-baseline.node");
+		expect(candidates.indexOf(stagedBaseline)).toBeLessThan(candidates.indexOf(leafBaseline));
+		expect(candidates.indexOf(leafBaseline)).toBeLessThan(candidates.indexOf(coreBaseline));
 	});
 
 	it("classifies only Windows node_modules paths case-insensitively", () => {

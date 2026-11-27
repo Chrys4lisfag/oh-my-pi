@@ -3,8 +3,8 @@ import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { resolveAdvisorPickerModels } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { buildBrowserItems } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import { buildBrowserItems } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
+import { resolveAdvisorPickerModels } from "../src/ui/overlays/advisor-config/model";
 
 function model(provider: string, id: string, name = id): Model<Api> {
 	return buildModel({
@@ -50,6 +50,8 @@ describe("advisor configure model picker", () => {
 
 	test("uses all live models when the session has no scoped model list", () => {
 		const live = [model("one", "a"), model("two", "b")];
-		expect(resolveAdvisorPickerModels(live, [])).toBe(live);
+		const choices = resolveAdvisorPickerModels(live, []);
+		expect(choices).toHaveLength(live.length);
+		choices.forEach((choice, index) => expect(choice).toBe(live[index]!));
 	});
 });

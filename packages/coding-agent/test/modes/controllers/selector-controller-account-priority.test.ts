@@ -10,10 +10,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { setAccountPriority } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/account-priority";
 import type { StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
-import { AccountManagerSelectorComponent } from "@oh-my-pi/pi-tui/overlays/account-manager-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { type LayerTerminal, mountLayer } from "../../helpers/layer-terminal";
 
 beforeAll(() => initTheme());
 
@@ -47,7 +48,9 @@ describe("account priority persistence", () => {
 			},
 		]);
 	});
+	const mounted: LayerTerminal[] = [];
 	afterEach(async () => {
+		for (const term of mounted.splice(0)) term.dispose();
 		sync?.stop();
 		sync = undefined;
 		await settings.dispose();
@@ -58,19 +61,40 @@ describe("account priority persistence", () => {
 		dir.removeSync();
 	});
 
-	async function open(): Promise<AccountManagerSelectorComponent> {
+	interface OpenManager {
+		text(): string;
+		/**
+		 * Press `raw` and wait for the manager to report the outcome in its status line. The save
+		 * reloads credentials and flushes settings to disk, so completion is real I/O the test
+		 * cannot drive with fake timers; it polls the painted status instead.
+		 */
+		press(raw: string, status: string): Promise<void>;
+	}
+
+	async function open(): Promise<OpenManager> {
+		let view: (() => JSXNode) | undefined;
 		const controller = new SelectorController(
-			createInteractiveModeContext({ settings, session: { modelRegistry: { authStorage: auth } } }),
+			createInteractiveModeContext({
+				settings,
+				session: { modelRegistry: { authStorage: auth } },
+				showEditorAreaDialog: (factory: () => JSXNode) => {
+					view = factory;
+					return { close: () => {} } as never;
+				},
+			}),
 		);
-		let selector: AccountManagerSelectorComponent | undefined;
-		vi.spyOn(controller, "showSelector").mockImplementation(create => {
-			const component = create(() => {}).component;
-			if (!(component instanceof AccountManagerSelectorComponent)) throw new Error("Expected account manager");
-			selector = component;
-		});
 		await controller.showAccountsSelector("anthropic");
-		if (!selector) throw new Error("Account manager was not opened");
-		return selector;
+		if (!view) throw new Error("Account manager was not opened");
+		const term = mountLayer(view, { columns: 160 });
+		mounted.push(term);
+		return {
+			text: () => term.text(160),
+			async press(raw, status) {
+				term.handleInput(raw);
+				for (let attempt = 0; attempt < 500 && !term.text(160).includes(status); attempt++) await Bun.sleep(2);
+				expect(term.text(160)).toContain(status);
+			},
+		};
 	}
 
 	it("allows a single routing-disabled account to receive a priority without enabling it", async () => {
@@ -85,7 +109,7 @@ describe("account priority persistence", () => {
 		const row = auth.credentials.list("anthropic")[0]!;
 		auth.credentials.setRoutingEnabled("anthropic", row.id, false);
 		const component = await open();
-		await component.handleInput("+");
+		await component.press("+", ": priority 1");
 		expect(cfgAuthAccountPolicies.get(settings)).toEqual([
 			{ provider: "anthropic", account: { email: "single@example.test", accountId: "single" }, priority: 1 },
 		]);
@@ -108,25 +132,20 @@ describe("account priority persistence", () => {
 			orgId: "personal",
 		});
 		const component = await open();
-		await component.handleInput("+");
+		await component.press("+", ": priority 1");
 		expect(cfgAuthAccountPolicies.get(settings)).toEqual([{ ...reserve, priority: 1 }, unrelated]);
 		await sync.settled();
 		expect(auth.oauth.policy("anthropic", { email: "shared@example.test", orgId: "personal" })?.priority).toBe(1);
 		expect(auth.oauth.policy("anthropic", { email: "shared@example.test", orgId: "team" })).toBeUndefined();
 		const reopened = await open();
-		expect(
-			reopened
-				.render(160)
-				.map(line => Bun.stripANSI(line))
-				.join("\n"),
-		).toContain("priority 1");
+		expect(reopened.text()).toContain("priority 1");
 		const saved = await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() });
 		try {
 			expect(cfgAuthAccountPolicies.get(saved)).toEqual([{ ...reserve, priority: 1 }, unrelated]);
 		} finally {
 			await saved.dispose();
 		}
-		await reopened.handleInput("a");
+		await reopened.press("a", ": priority Auto");
 		await sync.settled();
 		expect(cfgAuthAccountPolicies.get(settings)).toEqual([reserve, unrelated]);
 		expect(auth.oauth.policy("anthropic", { email: "shared@example.test", orgId: "personal" })).toEqual(reserve);

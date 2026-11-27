@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude, resolveBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
@@ -236,6 +236,27 @@ describe("browser open options CDP helpers", () => {
 		expect(await Bun.file(saved).text()).toBe("bytes");
 	});
 
+	it("publishes under the suggested name after a transient Windows share lock", async () => {
+		const { directory, elsewhere, complete } = await fakeDownloads();
+		const guid = crypto.randomUUID();
+		const saved = path.join(elsewhere, guid);
+		const target = path.join(directory, "report.txt");
+		await Bun.write(saved, "download bytes");
+		const platform = process.platform;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		const rename = spyOn(nodeFs.promises, "rename").mockImplementationOnce(async () => {
+			throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" });
+		});
+		try {
+			expect(await complete(guid, saved)).toBe(target);
+		} finally {
+			rename.mockRestore();
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
+		}
+		expect(await Bun.file(target).text()).toBe("download bytes");
+		expect(await Bun.file(saved).exists()).toBe(false);
+	});
+
 	it("keeps the same-named file when a cross-device move fails to copy", async () => {
 		const { directory, elsewhere, complete } = await fakeDownloads();
 		const guid = crypto.randomUUID();
@@ -440,31 +461,31 @@ describe("browser global state options", () => {
 		{ args: ["--user-data-dir=personal"] },
 	];
 	for (const globalState of [undefined, false, true]) {
-		it.each(incompatibleApps)(`rejects incompatible app options with globalState=${globalState}: %j`, app => {
-			expect(() => resolveBrowserKind({ action: "open", globalState, app }, session(), {})).toThrow(
+		it.each(incompatibleApps)(`rejects incompatible app options with globalState=${globalState}: %j`, async app => {
+			await expect(resolveBrowserKind({ action: "open", globalState, app }, session(), {})).rejects.toThrow(
 				/app.path, app.cdp_url, app.tern:true, and app.args are incompatible/,
 			);
 		});
 	}
 
-	it("rejects configured CDP without a scope fallback", () => {
+	it("rejects configured CDP without a scope fallback", async () => {
 		for (const globalState of [undefined, false, true]) {
-			expect(() =>
+			await expect(
 				resolveBrowserKind(
 					{ action: "open", globalState },
 					session({ "browser.cdpUrl": "http://127.0.0.1:9222" }),
 					{},
 				),
-			).toThrow(/configured browser.cdpUrl is incompatible/);
+			).rejects.toThrow(/configured browser.cdpUrl is incompatible/);
 		}
 	});
 
 	it.each([{}, { CMUX_SOCKET_PATH: "/tmp/cmux.sock" }, { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" }])(
 		"ignores automatic native backends and forces headed global Chromium: %j",
-		env => {
+		async env => {
 			for (const flags of [{}, { headed: false, globalState: false, persist: false }]) {
 				expect(
-					resolveBrowserKind({ action: "open", ...flags }, session({ "browser.headless": true }), env),
+					await resolveBrowserKind({ action: "open", ...flags }, session({ "browser.headless": true }), env),
 				).toMatchObject({
 					kind: "headless",
 					headless: false,
@@ -474,27 +495,29 @@ describe("browser global state options", () => {
 		},
 	);
 
-	it("rejects a target without relay and process-only file access", () => {
-		expect(() => resolveBrowserKind({ action: "open", app: { target: "Account" } }, session(), {})).toThrow(
+	it("rejects a target without relay and process-only file access", async () => {
+		await expect(resolveBrowserKind({ action: "open", app: { target: "Account" } }, session(), {})).rejects.toThrow(
 			/app.target requires an enabled relay/,
 		);
-		expect(() => resolveBrowserKind({ action: "open", allow_file_access: true }, session(), {})).toThrow(
+		await expect(resolveBrowserKind({ action: "open", allow_file_access: true }, session(), {})).rejects.toThrow(
 			/allow_file_access:true is incompatible/,
 		);
 	});
 
-	it("keeps target inspection independent of the managed-open policy", () => {
-		expect(resolveBrowserKind({ action: "targets", app: { relay: true } }, session(), {}).kind).toBe("relay");
+	it("keeps target inspection independent of the managed-open policy", async () => {
+		expect((await resolveBrowserKind({ action: "targets", app: { relay: true } }, session(), {})).kind).toBe("relay");
 		expect(
-			resolveBrowserKind({ action: "targets", app: { target: "" } }, session({ "browser.tern": false }), {
-				TERN_PANE_SOCKET: "/tmp/tern.sock",
-				TERN_PANE: "42",
-			}).kind,
+			(
+				await resolveBrowserKind({ action: "targets", app: { target: "" } }, session({ "browser.tern": false }), {
+					TERN_PANE_SOCKET: "/tmp/tern.sock",
+					TERN_PANE: "42",
+				})
+			).kind,
 		).toBe("tern");
 	});
 
-	it("allows relay and Tern opt-outs while retaining the enforced global headed profile", () => {
-		const kind = resolveBrowserKind(
+	it("allows relay and Tern opt-outs while retaining the enforced global headed profile", async () => {
+		const kind = await resolveBrowserKind(
 			{ action: "open", globalState: true, headed: true, app: { relay: false, tern: false } },
 			session({ "browser.relay": true }),
 			{ TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" },
@@ -1007,5 +1030,17 @@ await Promise.withResolvers().promise;`;
 		const download = returnedValue(await invoke({ action: "run", name, code })) as { path: string };
 		tempDirs.push(path.dirname(download.path));
 		expect(await Bun.file(download.path).text()).toBe("export payload");
+	});
+});
+
+describe("buildHeadlessLaunchArgs window placement", () => {
+	const OFFSCREEN = "--window-position=-10000,-10000";
+	const vp = { width: 800, height: 600 };
+
+	it("moves only the Windows headless window off-screen", () => {
+		expect(buildHeadlessLaunchArgs(vp, { headless: true, platform: "win32" })).toContain(OFFSCREEN);
+		expect(buildHeadlessLaunchArgs(vp, { headless: false, platform: "win32" })).not.toContain(OFFSCREEN);
+		expect(buildHeadlessLaunchArgs(vp, { headless: true, platform: "linux" })).not.toContain(OFFSCREEN);
+		expect(buildHeadlessLaunchArgs(vp, { headless: true, platform: "darwin" })).not.toContain(OFFSCREEN);
 	});
 });

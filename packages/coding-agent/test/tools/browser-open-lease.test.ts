@@ -21,11 +21,12 @@ import * as orphanRegistry from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-
 import * as shared from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
 import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import type { UnitLease } from "@oh-my-pi/pi-coding-agent/tools/browser/unit-lease";
 import * as probe from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { getTabsMapForTest, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import type { Browser } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { acquireExternalTab } from "./acquire-external-tab";
@@ -39,6 +40,8 @@ function makeSession(): ToolSession {
 		settings: Settings.isolated({
 			"browser.enabled": true,
 			"browser.cmux": false,
+			// Relay tests stub the relay probe; never discover a real user's browser.
+			"browser.relayUrl": "http://127.0.0.1:1",
 			"browser.tern": false,
 			"browser.relay": false,
 			"tools.maxTimeout": 0,
@@ -92,7 +95,7 @@ class ManagedWorker extends EventTarget {
 				this.#emit({
 					type: "ready",
 					info: { targetId: this.targetId, url: "about:blank", title: "", viewport: launch.DEFAULT_VIEWPORT },
-				});
+});
 			});
 		} else if (message.type === "close") {
 			if (!message.keepPage) this.pages.delete(this.targetId);
@@ -210,6 +213,7 @@ function managedChromium(deferTargetClose = false) {
 		daemonName: "omp.browser.headed",
 		projectDir: "/test-only-browser-lease",
 		runtimeDir: "/test-only-browser-lease",
+		lease: { release: async () => {} } as unknown as UnitLease,
 	});
 	spyOn(orphanRegistry, "reapOrphanSharedTargets").mockResolvedValue(0);
 	spyOn(orphanRegistry, "recordSharedTarget").mockResolvedValue(undefined);
@@ -256,7 +260,7 @@ afterEach(async () => {
 		for (const cleanup of fixtureCleanup.splice(0)) await cleanup();
 		await drainAllTabs();
 	} finally {
-		vi.restoreAllMocks();
+	vi.restoreAllMocks();
 	}
 });
 
@@ -361,7 +365,7 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 		managed.connect
 			.mockImplementationOnce(async () => {
 				entered.resolve();
-				await stalledConnect.promise;
+			await stalledConnect.promise;
 				return abandoned.browser;
 			})
 			.mockResolvedValue(replacement.browser);
@@ -616,8 +620,8 @@ describe("browser open — relay failures never launch a substitute profile", ()
 			expect(acquire).not.toHaveBeenCalled();
 			expect(executable).not.toHaveBeenCalled();
 			expect(getTabsMapForTest().has("rejected-relay")).toBe(false);
-		},
-	);
+			},
+		);
 
 	it("does not acquire any browser when explicit relay is disabled by the environment", async () => {
 		const previousRelay = process.env.PI_BROWSER_RELAY;
@@ -635,7 +639,7 @@ describe("browser open — relay failures never launch a substitute profile", ()
 			if (previousRelay === undefined) delete process.env.PI_BROWSER_RELAY;
 			else process.env.PI_BROWSER_RELAY = previousRelay;
 		}
-	});
+		});
 
 	it("surfaces an unavailable relay without a Chromium or private-window fallback", async () => {
 		const previousRelay = process.env.PI_BROWSER_RELAY;
@@ -650,7 +654,7 @@ describe("browser open — relay failures never launch a substitute profile", ()
 		try {
 			await expect(
 				createBrowserHost()({ action: "open", name: "broken-relay", app: { relay: true } }),
-			).rejects.toThrow(/browser relay is not reachable/);
+			).rejects.toThrow(/Nothing serves the omp browser relay/);
 			expect(notice).toHaveBeenCalledTimes(1);
 			expect(executable).not.toHaveBeenCalled();
 			expect(sharedLaunch).not.toHaveBeenCalled();
@@ -661,6 +665,6 @@ describe("browser open — relay failures never launch a substitute profile", ()
 		} finally {
 			if (previousRelay === undefined) delete process.env.PI_BROWSER_RELAY;
 			else process.env.PI_BROWSER_RELAY = previousRelay;
-		}
+			}
 	});
 });

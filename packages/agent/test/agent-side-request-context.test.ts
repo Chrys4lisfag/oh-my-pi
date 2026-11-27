@@ -137,7 +137,7 @@ describe("Agent — buildSideRequestContext", () => {
 
 			expect(mainContext?.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
 			expect(sideContext.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
-			const snapshotted = await agent.buildSideRequestContext([], ["system"], { model: cursorModel, tools: [tool] });
+			const snapshotted = await agent.buildSideRequestContext([], ["system"], undefined, { model: cursorModel, tools: [tool] });
 			expect(snapshotted.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
 		});
 	});
@@ -169,7 +169,7 @@ describe("Agent — buildSideRequestContext", () => {
 				systemPrompt: [selected === target ? "side" : "main"],
 			}),
 		});
-		const result = await agent.buildSideRequestContext([], ["request"], {
+		const result = await agent.buildSideRequestContext([], ["request"], undefined, {
 			model: target,
 			tools: [],
 			includeInactiveTools: false,

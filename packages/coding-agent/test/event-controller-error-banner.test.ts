@@ -7,20 +7,29 @@
  * `agent_start` via `ctx.clearPinnedError`. Aborts and normal stops must NOT
  * pin a banner.
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { ErrorBannerComponent } from "@oh-my-pi/pi-tui/overlays/error-banner";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { Loader } from "@oh-my-pi/pi-tui";
-import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
+import { workingMessage, type WorkingSpec } from "../src/ui/dock/working";
+import { initTheme } from "../src/ui/theme/service";
+import type { AssistantView } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { blockText, transcriptText } from "./helpers/transcript-text";
+import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 import { cfgDisplaySmoothStreaming } from "@oh-my-pi/pi-coding-agent/modes/settings";
+
+/** The key the event controller files a retry-superseded reply under (its private `messagePersistenceKey`). */
+function persistenceKey(view: AssistantView): string {
+	const message = view.message.peek();
+	if (!message) throw new Error("Expected an assistant message on the view");
+	return ["assistant", message.timestamp, message.provider, message.model, message.responseId ?? "", message.stopReason].join(
+		":",
+	);
+}
 
 function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -43,8 +52,8 @@ function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): Assist
 	};
 }
 
-beforeAll(async () => {
-	await initTheme(false);
+beforeAll(() => {
+	initTheme();
 });
 
 beforeEach(async () => {
@@ -55,25 +64,11 @@ beforeEach(async () => {
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	setSystemTime();
 	resetSettingsForTest();
 });
 
 function createFixture(streamingMessage?: AssistantMessage) {
-	const componentCalls: string[] = [];
-	const streamingComponent = new AssistantMessageComponent();
-	const updateContentImpl = streamingComponent.updateContent.bind(streamingComponent);
-	vi.spyOn(streamingComponent, "updateContent").mockImplementation((message, opts) => {
-		componentCalls.push("update");
-		updateContentImpl(message, opts);
-	});
-	const setHideThinkingBlockImpl = streamingComponent.setHideThinkingBlock.bind(streamingComponent);
-	vi.spyOn(streamingComponent, "setHideThinkingBlock").mockImplementation(hide => {
-		componentCalls.push(`hide:${hide}`);
-		setHideThinkingBlockImpl(hide);
-	});
-	const setErrorPinned = vi.spyOn(streamingComponent, "setErrorPinned");
-	vi.spyOn(streamingComponent, "messagePersistenceKey").mockReturnValue("test-persistence-key");
-	vi.spyOn(streamingComponent, "applyRetryRecovery");
 	const sessionState = { isStreaming: false };
 	let hasDisplayableThinkingContent = false;
 	const noteDisplayableThinkingContent = vi.fn((message: AssistantMessage) => {
@@ -85,7 +80,6 @@ function createFixture(streamingMessage?: AssistantMessage) {
 		return true;
 	});
 	const ctx = createInteractiveModeContext({
-		streamingComponent: streamingMessage ? streamingComponent : undefined,
 		streamingMessage,
 		session: {
 			get isStreaming() {
@@ -100,7 +94,10 @@ function createFixture(streamingMessage?: AssistantMessage) {
 			return !hasDisplayableThinkingContent;
 		},
 	});
-	vi.spyOn(ctx.statusContainer, "disposeChildren");
+	// The streaming reply the turn ends on.
+	const streaming = ctx.presentAssistant();
+	if (streamingMessage) ctx.streaming = streaming;
+	const setErrorPinned = vi.spyOn(streaming.errorPinned, "set");
 
 	const showPinnedError = vi.spyOn(ctx, "showPinnedError");
 	const clearPinnedError = vi.spyOn(ctx, "clearPinnedError");
@@ -112,9 +109,8 @@ function createFixture(streamingMessage?: AssistantMessage) {
 		showPinnedError,
 		clearPinnedError,
 		showError,
-		streamingComponent,
+		streaming,
 		setErrorPinned,
-		componentCalls,
 		sessionState,
 	};
 }
@@ -151,7 +147,7 @@ describe("EventController error banner", () => {
 		>);
 
 		expect(showPinnedError).toHaveBeenCalledTimes(1);
-		const banner = Bun.stripANSI(new ErrorBannerComponent(showPinnedError.mock.calls[0][0]).render(120).join("\n"));
+		const banner = String(showPinnedError.mock.calls[0][0]);
 		expect(banner).toContain(`${message.provider}/${message.model}`);
 		expect(banner).toContain(errorMessage);
 		// The same error is mirrored in the banner, so the transcript's inline
@@ -159,12 +155,39 @@ describe("EventController error banner", () => {
 		expect(setErrorPinned).toHaveBeenCalledWith(true);
 	});
 
+	it("shows the same Beijing-time quota reset in the banner and retry row", async () => {
+		setSystemTime(new Date("2026-01-05T00:00:00Z"));
+		const errorMessage = "Usage limit reached. Your limit will reset at 2026-01-05 09:00:00";
+		const message = makeAssistantMessage({
+			provider: "zai",
+			stopReason: "error",
+			errorId: AIError.create(AIError.Flag.UsageLimit),
+			errorMessage,
+		});
+		const { controller, ctx, showPinnedError } = createFixture(message);
+		await controller.handleEvent({ type: "message_end", message });
+		const label = "Zai account usage limit reached; resets in 1h";
+		expect(showPinnedError).toHaveBeenCalledWith(label);
+		await controller.handleEvent({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 3_600_000,
+			errorMessage,
+			errorId: message.errorId,
+		});
+		expect(ctx.showWorking).toHaveBeenCalledWith(
+			"retry",
+			expect.objectContaining({ variant: expect.objectContaining({ reason: label }) }),
+		);
+	});
+
 	it("suppresses a recoverable empty-output error while session continuation starts", async () => {
 		const message = makeAssistantMessage({
 			content: [{ type: "thinking", thinking: "Reasoning finished without final output." }],
 			stopReason: "error",
 			errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.EmptyResponse),
-			errorMessage: "Cloud Code Assist API returned a thought-only response without final output",
+			errorMessage: "Gemini API returned a thought-only response without final output",
 		});
 		const { controller, showPinnedError, setErrorPinned } = createFixture(message);
 
@@ -187,7 +210,7 @@ describe("EventController error banner", () => {
 			content: [{ type: "thinking", thinking: "Reasoning finished without final output." }],
 			stopReason: "error",
 			errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.EmptyResponse),
-			errorMessage: "Cloud Code Assist API returned a thought-only response without final output",
+			errorMessage: "Gemini API returned a thought-only response without final output",
 		});
 		const { controller, showPinnedError, clearPinnedError, showError } = createFixture(message);
 
@@ -212,9 +235,7 @@ describe("EventController error banner", () => {
 
 		expect(clearPinnedError).not.toHaveBeenCalled();
 		expect(showError).not.toHaveBeenCalled();
-		const banner = Bun.stripANSI(
-			new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(160).join("\n"),
-		);
+		const banner = String(showPinnedError.mock.calls.at(-1)![0]);
 		expect(banner).toContain(`${message.provider}/${message.model}`);
 		expect(banner).toContain(finalError);
 	});
@@ -231,9 +252,9 @@ describe("EventController error banner", () => {
 				errorMessage: `${provider} rejected request`,
 			}),
 		);
-		const components: AssistantMessageComponent[] = [];
+		const views: AssistantView[] = [];
 		const assertVisible = (count: number) => {
-			const transcript = Bun.stripANSI(ctx.chatContainer.render(200).join("\n"));
+			const transcript = transcriptText(ctx.shell, 200);
 			for (const message of failures.slice(0, count)) {
 				expect(transcript).toContain(`${message.provider}/${message.model}`);
 				expect(transcript).toContain(message.errorMessage!);
@@ -245,13 +266,11 @@ describe("EventController error banner", () => {
 				type: "message_start",
 				message: { ...message, stopReason: "stop", errorMessage: undefined },
 			});
-			const component = ctx.streamingComponent;
-			if (!(component instanceof AssistantMessageComponent)) throw new Error("Expected assistant component");
-			components.push(component);
+			const view = ctx.streaming;
+			if (!view) throw new Error("Expected a streaming assistant view");
+			views.push(view);
 			await controller.handleEvent({ type: "message_end", message });
-			const banner = Bun.stripANSI(
-				new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(200).join("\n"),
-			);
+			const banner = String(showPinnedError.mock.calls.at(-1)![0]);
 			expect(banner).toContain(`${message.provider}/${message.model}`);
 			expect(banner).toContain(message.errorMessage!);
 			if (index < failures.length - 1) {
@@ -271,10 +290,10 @@ describe("EventController error banner", () => {
 			success: false,
 			attempt: 2,
 			finalError: failures[2].errorMessage,
-			retryErrors: components.slice(0, 2).map((component, index) => ({
+			retryErrors: views.slice(0, 2).map((view, index) => ({
 				entryId: `retry-${index}`,
 				note: "switched provider; retried",
-				persistenceKey: component.messagePersistenceKey(),
+				persistenceKey: persistenceKey(view),
 				retryRecovery: {
 					kind: "auto-retry",
 					status: index === 0 ? "recovered" : "superseded",
@@ -286,9 +305,7 @@ describe("EventController error banner", () => {
 			})),
 		});
 		assertVisible(2);
-		const banner = Bun.stripANSI(
-			new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(200).join("\n"),
-		);
+		const banner = String(showPinnedError.mock.calls.at(-1)![0]);
 		expect(banner).toContain("provider-c/shared-model");
 		expect(banner).toContain(failures[2].errorMessage!);
 	});
@@ -316,9 +333,7 @@ describe("EventController error banner", () => {
 		} as Extract<AgentSessionEvent, { type: "auto_retry_end" }>);
 
 		expect(showError).not.toHaveBeenCalled();
-		const banner = Bun.stripANSI(
-			new ErrorBannerComponent(showPinnedError.mock.calls.at(-1)![0]).render(120).join("\n"),
-		);
+		const banner = String(showPinnedError.mock.calls.at(-1)![0]);
 		expect(banner).toContain(`${message.provider}/${message.model}`);
 		expect(banner).toContain(errorMessage);
 		expect(banner).toContain("3 attempts");
@@ -345,8 +360,8 @@ describe("EventController error banner", () => {
 			errorMessage: providerError,
 			errorId: message.errorId,
 		} as Extract<AgentSessionEvent, { type: "auto_retry_start" }>);
+		expect(clearPinnedError).toHaveBeenCalled();
 		showPinnedError.mockClear();
-		clearPinnedError.mockClear();
 		showError.mockClear();
 		setErrorPinned.mockClear();
 
@@ -359,7 +374,6 @@ describe("EventController error banner", () => {
 		} as Extract<AgentSessionEvent, { type: "auto_retry_end" }>);
 
 		expect(showPinnedError).not.toHaveBeenCalled();
-		expect(clearPinnedError).toHaveBeenCalledTimes(1);
 		expect(setErrorPinned).toHaveBeenCalledWith(false);
 		const failure = showError.mock.calls.at(-1)![0];
 		expect(failure).toContain(`${message.provider}/${message.model}`);
@@ -399,14 +413,15 @@ describe("EventController error banner", () => {
 		expect(setErrorPinned).toHaveBeenCalledWith(false);
 	});
 
-	it("clears retryable thinking-loop banners without restoring the dropped inline error", async () => {
-		const errorMessage = "loop guard stopped repeated reasoning";
+	it("keeps a recovered attempt's error out of the banner and transcript", async () => {
+		const errorMessage = "The socket connection was closed unexpectedly before the response completed";
 		const message = makeAssistantMessage({
+			content: [{ type: "thinking", thinking: "Partial reasoning" }],
 			stopReason: "error",
 			errorMessage,
-			errorId: AIError.create(AIError.Flag.ThinkingLoop),
+			errorId: AIError.create(AIError.Flag.Transient),
 		});
-		const { controller, clearPinnedError, setErrorPinned } = createFixture(message);
+		const { controller, ctx, clearPinnedError, setErrorPinned, streaming } = createFixture(message);
 
 		await controller.handleEvent({ type: "message_end", message } as Extract<
 			AgentSessionEvent,
@@ -415,22 +430,48 @@ describe("EventController error banner", () => {
 		clearPinnedError.mockClear();
 		setErrorPinned.mockClear();
 
+		// The retry row counts its delay down from the wall clock, which runs on between the retry's
+		// start and this render; hold the clock still so the row shows the whole delay on any machine.
+		setSystemTime(Date.now());
 		await controller.handleEvent({
 			type: "auto_retry_start",
 			attempt: 1,
-			maxAttempts: 2,
-			delayMs: 0,
+			maxAttempts: 3,
+			delayMs: 500,
 			errorMessage,
-			errorId: AIError.create(AIError.Flag.ThinkingLoop),
+			errorId: message.errorId,
 		} as Extract<AgentSessionEvent, { type: "auto_retry_start" }>);
 
 		expect(clearPinnedError).toHaveBeenCalledTimes(1);
+		expect(ctx.working).toBe("retry");
+		const showWorking = ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } };
+		const spec = showWorking.mock.calls.at(-1)![1];
+		const status = workingMessage(spec, spec.startedAt, key => key);
+		expect(status).toContain("Retrying (1/3) in 500ms · The socket connection was closed");
+
+		await controller.handleEvent({ type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>);
 		expect(setErrorPinned).not.toHaveBeenCalledWith(false);
+
+		const retryRecovery = {
+			kind: "auto-retry",
+			status: "recovered",
+			attempt: 1,
+			recovery: "plain",
+			note: "error; retried",
+		} as const;
 		await controller.handleEvent({
 			type: "auto_retry_end",
 			success: true,
 			attempt: 1,
+			retryErrors: [
+				{ entryId: "entry", persistenceKey: "test-persistence-key", note: "error; retried", retryRecovery },
+			],
 		} as Extract<AgentSessionEvent, { type: "auto_retry_end" }>);
+
+		expect(streaming.message.peek()?.retryRecovery as unknown).toEqual(retryRecovery);
+		const transcript = blockText(streaming.block);
+		expect(transcript).not.toContain(errorMessage);
+		expect(transcript).toContain("error; retried");
 	});
 
 	it("does not pin a banner for a normal assistant stop", async () => {
@@ -474,19 +515,17 @@ describe("EventController error banner", () => {
 			type: "message_start",
 			message: initial,
 		} as Extract<AgentSessionEvent, { type: "message_start" }>);
-		const component = ctx.streamingComponent;
-		if (!(component instanceof AssistantMessageComponent)) {
-			throw new Error("Expected streaming assistant component");
-		}
+		const view = ctx.streaming;
+		if (!view) throw new Error("Expected the streaming reply");
 
-		component.updateContent(
+		view.message.set(
 			makeAssistantMessage({
 				content: [],
 				stopReason: "error",
 				errorMessage,
 			}),
 		);
-		const rendered = Bun.stripANSI(component.render(120).join("\n"));
+		const rendered = blockText(view.block);
 		expect(rendered).toContain("provider error detail line 29");
 		expect(rendered).not.toContain("more lines");
 	});
@@ -504,10 +543,8 @@ describe("EventController thinking visibility", () => {
 			type: "message_start",
 			message: initial,
 		} as Extract<AgentSessionEvent, { type: "message_start" }>);
-		const component = ctx.streamingComponent;
-		if (!(component instanceof AssistantMessageComponent)) {
-			throw new Error("Expected streaming assistant component");
-		}
+		const view = ctx.streaming;
+		if (!view) throw new Error("Expected the streaming reply");
 
 		await controller.handleEvent({
 			type: "message_update",
@@ -519,20 +556,14 @@ describe("EventController thinking visibility", () => {
 			},
 		} as Extract<AgentSessionEvent, { type: "message_update" }>);
 
-		expect(Bun.stripANSI(component.render(80).join("\n"))).toContain("server-side reasoning");
+		expect(blockText(view.block, 80)).toContain("server-side reasoning");
 	});
 });
 
-describe("EventController working loader reconciliation", () => {
-	it("restores the working loader after compaction clears status while the focused session streams", async () => {
+describe("EventController working row reconciliation", () => {
+	it("restores the working row after compaction while the focused session streams", async () => {
 		const { controller, ctx, sessionState } = createFixture();
-		const loader = new Loader(
-			ctx.ui,
-			text => text,
-			text => text,
-		);
-		const stop = vi.spyOn(loader, "stop");
-		ctx.autoCompactionLoader = loader;
+		ctx.showWorking("compaction", { label: "Compacting…", startedAt: 0, variant: { kind: "compaction" } });
 		sessionState.isStreaming = true;
 
 		await controller.handleEvent({
@@ -544,13 +575,13 @@ describe("EventController working loader reconciliation", () => {
 			skipped: true,
 		} as Extract<AgentSessionEvent, { type: "auto_compaction_end" }>);
 
-		expect(stop).toHaveBeenCalledTimes(1);
-		expect(ctx.statusContainer.disposeChildren).toHaveBeenCalledTimes(1);
+		expect(ctx.clearWorking).toHaveBeenCalledWith("compaction");
 		expect(ctx.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
-		expect(ctx.ensureLoadingAnimation).toHaveBeenCalledTimes(1);
+		expect(ctx.ensureWorkingRow).toHaveBeenCalledTimes(1);
+		expect(ctx.working).toBe("turn");
 	});
 
-	it("self-heals missing working loader on live tool updates", async () => {
+	it("self-heals a missing working row on live tool updates", async () => {
 		const { controller, ctx, sessionState } = createFixture();
 		sessionState.isStreaming = true;
 
@@ -560,20 +591,14 @@ describe("EventController working loader reconciliation", () => {
 			partialResult: {},
 		} as Extract<AgentSessionEvent, { type: "tool_execution_update" }>);
 
-		expect(ctx.ensureLoadingAnimation).toHaveBeenCalledTimes(1);
+		expect(ctx.ensureWorkingRow).toHaveBeenCalledTimes(1);
 	});
 
-	it("self-heals missing working loader when a task subagent finishes mid-turn (#3858)", async () => {
-		// `task` subagents run inside the parent's streaming turn. While the task is
-		// running a transient overlay (auto-compaction / auto-retry) can drop the
-		// working loader by clearing the status container, and the overlay's end
-		// handler is the only restorer keyed off the missing loader. If the task
-		// finishes between the overlay's start and end (or any other branch where
-		// the loader was nulled without a follow-up overlay-end), `tool_execution_end`
-		// is the next streaming event that lands and must heal the loader, mirroring
-		// the `tool_execution_update` reconciler. Without this the spinner stays
-		// gone for the remainder of the parent turn even though the agent keeps
-		// streaming (the user-visible regression in #3858).
+	it("self-heals a missing working row when a task subagent finishes mid-turn (#3858)", async () => {
+		// `task` subagents run inside the parent's streaming turn. A transient row
+		// (auto-compaction / auto-retry) can take the working row down while the
+		// task runs; `tool_execution_end` is the next streaming event that lands and
+		// must restore it, mirroring the `tool_execution_update` reconciler.
 		const { controller, ctx, sessionState } = createFixture();
 		sessionState.isStreaming = true;
 
@@ -585,17 +610,16 @@ describe("EventController working loader reconciliation", () => {
 			result: { content: [{ type: "text", text: "ok" }], details: {} },
 		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
 
-		expect(ctx.ensureLoadingAnimation).toHaveBeenCalledTimes(1);
+		expect(ctx.ensureWorkingRow).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not restore the working loader while an overlay loader (auto-retry) owns the status container at tool_execution_end", async () => {
+	it("does not restore the working row while a retry countdown holds it at tool_execution_end", async () => {
 		const { controller, ctx, sessionState } = createFixture();
-		const loader = new Loader(
-			ctx.ui,
-			text => text,
-			text => text,
-		);
-		ctx.retryLoader = loader;
+		ctx.showWorking("retry", {
+			label: "Retrying",
+			startedAt: 0,
+			variant: { kind: "retry", attempt: 1, max: 3, delayMs: 1000 },
+		});
 		sessionState.isStreaming = true;
 
 		await controller.handleEvent({
@@ -606,18 +630,17 @@ describe("EventController working loader reconciliation", () => {
 			result: { content: [{ type: "text", text: "ok" }], details: {} },
 		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
 
-		expect(ctx.ensureLoadingAnimation).not.toHaveBeenCalled();
-		loader.stop();
+		expect(ctx.ensureWorkingRow).not.toHaveBeenCalled();
+		expect(ctx.working).toBe("retry");
 	});
 
-	it("keeps transient retry status exclusive while a retry loader is visible", async () => {
+	it("keeps the retry countdown exclusive on tool updates", async () => {
 		const { controller, ctx, sessionState } = createFixture();
-		const loader = new Loader(
-			ctx.ui,
-			text => text,
-			text => text,
-		);
-		ctx.retryLoader = loader;
+		ctx.showWorking("retry", {
+			label: "Retrying",
+			startedAt: 0,
+			variant: { kind: "retry", attempt: 1, max: 3, delayMs: 1000 },
+		});
 		sessionState.isStreaming = true;
 
 		await controller.handleEvent({
@@ -626,50 +649,32 @@ describe("EventController working loader reconciliation", () => {
 			partialResult: {},
 		} as Extract<AgentSessionEvent, { type: "tool_execution_update" }>);
 
-		expect(ctx.ensureLoadingAnimation).not.toHaveBeenCalled();
-		loader.stop();
+		expect(ctx.ensureWorkingRow).not.toHaveBeenCalled();
+		expect(ctx.working).toBe("retry");
 	});
 });
 
-describe("ErrorBannerComponent", () => {
-	it("caps an oversized multi-line error to a few rows and points at expansion", () => {
-		const huge = Array.from({ length: 50 }, (_, i) => `error detail line ${i}`).join("\n");
-		const banner = new ErrorBannerComponent(huge);
-		const rendered = Bun.stripANSI(banner.render(120).join("\n"));
-		const detailLines = rendered.split("\n").filter(line => line.includes("error detail line"));
-		expect(detailLines.length).toBe(4);
-		expect(rendered).toMatch(/\+46 more lines \(.+ to expand\)/);
-	});
-
-	it("wraps a long single-line error across rows instead of cutting it", () => {
-		const body = `400 ${JSON.stringify({ error: { message: "The requested model is not supported.", code: "model_not_supported", param: "model", type: "invalid_request_error" } })}`;
-		const banner = new ErrorBannerComponent(body);
-		const rendered = Bun.stripANSI(banner.render(60).join("\n"));
-		expect(rendered.replace(/\n\s*/g, "")).toContain('"type":"invalid_request_error"}}');
-		expect(rendered).not.toContain("more line");
-	});
-});
-
-describe("AssistantMessageComponent error pinning", () => {
+describe("assistant reply error pinning", () => {
 	it("hides the inline error while pinned and restores it afterwards", () => {
 		const message = makeAssistantMessage({
 			content: [],
 			stopReason: "error",
 			errorMessage: "400 invalid reasoning value",
 		});
-		const component = new AssistantMessageComponent(message);
+		const { ctx } = createFixture();
+		const view = ctx.presentAssistant(message);
 
-		const initial = Bun.stripANSI(component.render(120).join("\n"));
+		const initial = blockText(view.block);
 		expect(initial).toContain(`${message.provider}/${message.model}`);
 		expect(initial).toContain(message.errorMessage!);
 
-		component.setErrorPinned(true);
-		const pinned = Bun.stripANSI(component.render(120).join("\n"));
+		view.errorPinned.set(true);
+		const pinned = blockText(view.block);
 		expect(pinned).not.toContain(`${message.provider}/${message.model}`);
 		expect(pinned).not.toContain(message.errorMessage!);
 
-		component.setErrorPinned(false);
-		const restored = Bun.stripANSI(component.render(120).join("\n"));
+		view.errorPinned.set(false);
+		const restored = blockText(view.block);
 		expect(restored).toContain(`${message.provider}/${message.model}`);
 		expect(restored).toContain(message.errorMessage!);
 	});

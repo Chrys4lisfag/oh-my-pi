@@ -1042,20 +1042,21 @@ describe("requestCompactionV2Streaming", () => {
 		let requestBody: { model: string; input: Array<Record<string, unknown>>; prompt_cache_key?: string } | undefined;
 		let sessionHeader: string | undefined;
 		let clientRequestHeader: string | undefined;
-		let legacySessionHeader: string | undefined;
+		let underscoreSessionHeader: string | undefined;
 		let betaFeaturesHeader: string | undefined;
 		const fetchMock: FetchImpl = async (input, init) => {
 			expect(String(input)).toBe("https://compact.example/v1/responses");
 			if (!init?.headers || init.headers instanceof Headers || Array.isArray(init.headers)) {
 				throw new Error("Expected V2 compaction to send headers as a plain object");
 			}
-			const rawSessionHeader = init.headers.session_id;
+			const rawSessionHeader = init.headers["session-id"];
 			const rawClientRequestHeader = init.headers["x-client-request-id"];
-			const rawLegacySessionHeader = init.headers["session-id"];
+			const rawUnderscoreSessionHeader = init.headers.session_id;
 			const rawBetaFeaturesHeader = init.headers["x-codex-beta-features"];
 			sessionHeader = typeof rawSessionHeader === "string" ? rawSessionHeader : undefined;
 			clientRequestHeader = typeof rawClientRequestHeader === "string" ? rawClientRequestHeader : undefined;
-			legacySessionHeader = typeof rawLegacySessionHeader === "string" ? rawLegacySessionHeader : undefined;
+			underscoreSessionHeader =
+				typeof rawUnderscoreSessionHeader === "string" ? rawUnderscoreSessionHeader : undefined;
 			betaFeaturesHeader = typeof rawBetaFeaturesHeader === "string" ? rawBetaFeaturesHeader : undefined;
 			requestBody = JSON.parse(String(init.body)) as {
 				model: string;
@@ -1089,7 +1090,7 @@ describe("requestCompactionV2Streaming", () => {
 
 		expect(sessionHeader).toBe("session-1");
 		expect(clientRequestHeader).toBe("session-1");
-		expect(legacySessionHeader).toBeUndefined();
+		expect(underscoreSessionHeader).toBeUndefined();
 		expect(betaFeaturesHeader).toBeUndefined();
 		expect(requestBody?.model).toBe("gpt-5-compact");
 		expect(requestBody?.prompt_cache_key).toBe("cache-1");
@@ -2694,6 +2695,52 @@ describe("compact() remote compaction failure handling", () => {
 		} finally {
 			server.stop(true);
 		}
+	});
+
+	test.each(["v1", "v2"])("reports the billed usage of each remote compaction request (%s)", async protocol => {
+		const streaming = protocol === "v2";
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteStreamingV2Enabled: streaming };
+		const model = makeOpenAiModel({
+			cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+			remoteCompaction: { enabled: true, v2StreamingEnabled: streaming },
+		});
+		const usage = {
+			input_tokens: 1_000,
+			input_tokens_details: { cached_tokens: 800, cache_write_tokens: 150 },
+			output_tokens: 40,
+			output_tokens_details: { reasoning_tokens: 30 },
+			total_tokens: 1_040,
+		};
+		const item = { type: "compaction", encrypted_content: "history" };
+		const fetchMock: FetchImpl = async () =>
+			streaming
+				? sseResponse([
+						{ type: "response.output_item.done", output_index: 0, item },
+						{ type: "response.completed", response: { usage } },
+					])
+				: Response.json({ output: [item], usage });
+		const reported: AssistantMessage[] = [];
+
+		await compact(preparation, model, "test-key", undefined, undefined, {
+			fetch: fetchMock,
+			onRemoteUsage: message => reported.push(message),
+		});
+
+		expect(reported).toHaveLength(1);
+		const [message] = reported;
+		expect([message.api, message.provider, message.model]).toEqual(["openai-responses", "openai", "gpt-5"]);
+		const { cost, ...tokens } = message.usage;
+		// Cached and cache-written input is billed apart from fresh input.
+		expect(tokens).toEqual({
+			input: 50,
+			output: 40,
+			cacheRead: 800,
+			cacheWrite: 150,
+			totalTokens: 1_040,
+			reasoningTokens: 30,
+		});
+		expect(cost.total).toBeCloseTo((50 * 2 + 800 * 0.2 + 150 * 2.5 + 40 * 10) / 1_000_000, 12);
 	});
 
 	test.each(["v1", "v2", "codex-v2"])(

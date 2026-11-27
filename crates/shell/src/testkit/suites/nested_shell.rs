@@ -58,13 +58,36 @@ fn takes_its_name_and_arguments() {
 	assert_eq!(out, "own pid\n");
 }
 
-/// The nested shell's exit status (after its EXIT trap) is the command's.
+/// A nested script must resolve files beside itself through `BASH_SOURCE`, not
+/// the caller's directory.
+#[test]
+fn nested_script_resolves_its_own_directory() {
+	let fs = MemFs::new();
+	fs.add_file("/sub/probe.sh", b"source \"${BASH_SOURCE[0]%/*}/helper.sh\"\n", 0o644);
+	fs.add_file("/sub/helper.sh", b"echo loaded\n", 0o644);
+	let out = run_script(FakeHost::new().with_fs(fs), b"bash sub/probe.sh", &[], Fault::None);
+	assert_eq!(
+		(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr), out.status),
+		("loaded\n".into(), "".into(), 0)
+	);
+}
+
+/// The nested shell's exit status (after its EXIT trap) is the command's;
+/// the trap runs on `exit`, `set -e` and at the end of its input alike.
 #[test]
 fn exit_status_and_exit_trap() {
 	let (out, ..) = run("bash -c 'trap \"echo bye\" EXIT; exit 3'; echo $?");
 	assert_eq!(out, "bye\n3\n");
 	let (out, ..) = run("bash -e -c 'false; echo no'; echo $?");
 	assert_eq!(out, "1\n");
+	let (out, ..) = run("bash -c 'trap \"echo bye; exit 4\" EXIT; echo hi'; echo $?");
+	assert_eq!(out, "hi\nbye\n4\n");
+	let (out, ..) = run("echo 'trap \"echo bye\" EXIT; echo hi; false' | sh; echo $?");
+	assert_eq!(out, "hi\nbye\n1\n");
+	let fs = MemFs::new();
+	fs.add_file("/t.sh", b"trap 'echo bye' EXIT\necho hi\n", 0o644);
+	let out = run_script(FakeHost::new().with_fs(fs), b"bash /t.sh; echo $?", &[], Fault::None);
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\nbye\n0\n");
 }
 
 /// Invocation flags: set flags, inherited `SHELLOPTS`, `sh` is posix mode.

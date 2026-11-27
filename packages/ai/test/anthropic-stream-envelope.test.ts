@@ -193,6 +193,15 @@ function createOtherInvalidRequestError(): Error {
 	return error;
 }
 
+function createVertexStructuredOutputsPolicyError(message?: string): Error {
+	const error = new Error(
+		message ??
+			"400 FAILED_PRECONDITION: Organization Policy constraint constraints/vertexai.allowedPartnerModelFeatures violated for `projects/123456789012` attempting to use a disallowed feature structured_outputs for Partner model claude-opus-5-5. Please contact your organization administrator to ask for the feature to be allowed.",
+	);
+	(error as Error & { status: number }).status = 400;
+	return error;
+}
+
 function getStrictFlags(params: unknown): boolean[] {
 	const tools = (params as { tools?: Array<{ strict?: unknown }> }).tools ?? [];
 	return tools.map(tool => tool.strict === true);
@@ -1410,6 +1419,7 @@ describe("anthropic stream envelope handling", () => {
 				{ status: 400 },
 			),
 		],
+		["a Vertex org-policy denial of structured outputs", createVertexStructuredOutputsPolicyError()],
 	])("retries without strict tools when the endpoint rejects %s", async (_case, rejection) => {
 		const toolContext: Context = {
 			...context,
@@ -1484,6 +1494,27 @@ describe("anthropic stream envelope handling", () => {
 		expect(countEvents(events, "done")).toBe(0);
 		expect(strictFlags).toEqual([[true]]);
 		expect(anthropicStrictToolsDisabled(providerSessionState)).toBe(false);
+	});
+
+	it("flags only the Vertex org-policy denial of structured_outputs as a strict-tools rejection", () => {
+		expect(AIError.isGrammarError(createVertexStructuredOutputsPolicyError())).toBe(true);
+		// Another partner feature denied by the same org policy says nothing about `strict`.
+		expect(
+			AIError.isGrammarError(
+				createVertexStructuredOutputsPolicyError(
+					"400 FAILED_PRECONDITION: Organization Policy constraint constraints/vertexai.allowedPartnerModelFeatures violated for `projects/123456789012` attempting to use a disallowed feature web_search for Partner model claude-opus-5-5.",
+				),
+			),
+		).toBe(false);
+		// Both words present but not as the denied feature.
+		expect(
+			AIError.isGrammarError(
+				createVertexStructuredOutputsPolicyError(
+					"400 INVALID_ARGUMENT: disallowed characters in tool name; structured_outputs beta header is malformed.",
+				),
+			),
+		).toBe(false);
+		expect(AIError.isGrammarError(createOtherInvalidRequestError())).toBe(false);
 	});
 
 	it("finalizes a tool call with malformed argument JSON as best-effort content instead of erroring", async () => {
@@ -1795,6 +1826,69 @@ describe("anthropic stream envelope handling", () => {
 		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(false);
 	});
 
+	it("gives an in-band rate limit or overload the HTTP status of the same refusal", async () => {
+		// The API reports a rate limit or an overload either as an HTTP 429/529 or as
+		// an `error` frame inside a 200 stream. Without the status, the streamed one
+		// reaches the caller as an unclassified stream error, so anything that reads
+		// `errorStatus` (rate-limit waits, slow mode) misses it.
+		for (const [type, message, status] of [
+			["rate_limit_error", "Number of request tokens has exceeded your per-minute rate limit", 429],
+			["overloaded_error", "Overloaded", 529],
+		] as const) {
+			vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(
+				() => createRawSseRequest([sseFrame("error", { type: "error", error: { type, message } })]) as never,
+			);
+
+			const stream = streamAnthropic(model, context, {
+				apiKey: "sk-ant-test",
+				providerRetryWait: async () => {},
+			});
+			const events: AssistantMessageEvent[] = [];
+			for await (const event of stream) {
+				events.push(event);
+			}
+			const result = await stream.result();
+
+			expect(countEvents(events, "error")).toBe(1);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorStatus).toBe(status);
+			expect(result.errorMessage).toBe(`Anthropic stream error (${type}): ${message}`);
+			expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("keeps an in-band rate limit inside an open message a 429 instead of a cut stream", async () => {
+		// Turn recovery continues a stream truncation after visible text as if the
+		// wire had dropped. A rate limit is the provider refusing the request, not a
+		// dropped wire, so the caller must see the 429 rather than a truncation.
+		const message = "Number of request tokens has exceeded your per-minute rate limit";
+		const frames = createOpenMessageSseFrames("Here is the first half");
+		frames.push(sseFrame("error", { type: "error", error: { type: "rate_limit_error", message } }));
+		let created = 0;
+		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => {
+			created += 1;
+			return createRawSseRequest(frames) as never;
+		});
+
+		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of stream) {
+			events.push(event);
+		}
+		const result = await stream.result();
+
+		expect(created).toBe(1);
+		expect(countEvents(events, "done")).toBe(0);
+		expect(countEvents(events, "error")).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(result.errorMessage).toBe(`Anthropic stream error (rate_limit_error): ${message}`);
+		expect(AIError.isStreamEnvelopeTruncationText(result.errorMessage ?? "")).toBe(false);
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
+		expect(JSON.parse(JSON.stringify(result.content))).toEqual([{ type: "text", text: "Here is the first half" }]);
+	});
+
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
 		const successEvents = createTextSuccessEvents("recovered");
 		let attempt = 0;
@@ -1825,6 +1919,27 @@ describe("anthropic stream envelope handling", () => {
 		expect(countEvents(events, "done")).toBe(1);
 		expect(result.stopReason).toBe("stop");
 		expect(JSON.parse(JSON.stringify(result.content))).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
+	it("does not keep an earlier attempt's request id when the retry fails before its stream opens", async () => {
+		let attempt = 0;
+		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => {
+			attempt += 1;
+			// The first attempt opens a stream (request id `req_mock`) that dies before any content, so it is retried.
+			if (attempt === 1) return createMockRequest([createTextSuccessEvents("unused")[0]]) as never;
+			return createRejectedMockRequest(createOtherInvalidRequestError()) as never;
+		});
+
+		const stream = streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			providerRetryWait: async () => {},
+		});
+		const result = await stream.result();
+
+		expect(attempt).toBe(2);
+		expect(result.stopReason).toBe("error");
+		// `req_mock` belongs to the request that was retried, not to the one that failed.
+		expect(result.requestId).toBeUndefined();
 	});
 
 	it("fails the turn instead of finalizing a clean stop when the stream dies mid-generation", async () => {
@@ -1991,6 +2106,8 @@ describe("anthropic stream envelope handling", () => {
 		expect(result.stopDetails).toEqual({ type: "refusal" });
 		expect(result.errorMessage).toContain("Refusal (no details provided)");
 		expect(result.errorMessage).not.toContain("An unknown error occurred");
+		// Support asks for the request id of a refused request, so it must survive on the error turn.
+		expect(result.requestId).toBe("req_mock");
 		expect(countEvents(events, "error")).toBe(1);
 		expect(countEvents(events, "done")).toBe(0);
 	});

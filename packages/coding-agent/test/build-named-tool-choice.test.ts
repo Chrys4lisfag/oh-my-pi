@@ -50,7 +50,7 @@ describe("buildNamedToolChoice", () => {
 		// constraint engine compiles a grammar over every declared function
 		// when no allowedFunctionNames filter is given; on subagent stacks
 		// aggregating ~270 MCP tools the state machine exceeds serving limits.
-		for (const api of ["google-generative-ai", "google-gemini-cli", "google-vertex"] as const) {
+		for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			expect(buildNamedToolChoice("yield", model(api))).toEqual({
 				type: "tool",
 				name: "yield",
@@ -58,8 +58,8 @@ describe("buildNamedToolChoice", () => {
 		}
 	});
 
-	it("falls back to bare 'required' for ollama-chat (which has no named-tool form)", () => {
-		expect(buildNamedToolChoice("yield", model("ollama-chat"))).toBe("required");
+	it("emits a named function choice for ollama-chat", () => {
+		expect(buildNamedToolChoice("yield", model("ollama-chat"))).toEqual({ type: "function", name: "yield" });
 	});
 
 	it("returns undefined for unknown APIs", () => {

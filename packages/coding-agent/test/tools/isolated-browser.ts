@@ -5,6 +5,7 @@ import { Process } from "@oh-my-pi/pi-natives";
 import { launchHeadlessBrowser, type LaunchHeadlessResult } from "../../src/tools/browser/launch";
 import * as shared from "../../src/tools/browser/shared-daemon";
 import * as supervisor from "../../src/tools/browser/tab-supervisor";
+import type { UnitLease } from "../../src/tools/browser/unit-lease";
 
 /** Keep page-behavior suites off the user's persistent global profile; visibility has its own smoke. */
 export function isolateBrowserOpens(): void {
@@ -19,6 +20,8 @@ export function isolateBrowserOpens(): void {
 				daemonName: "isolated-browser",
 				projectDir: userDataDir,
 				runtimeDir: path.join(userDataDir, "test-runtime"),
+				// The disposable Chromium is closed by this fixture, not by a daemon lease.
+				lease: { release: async () => {} } as unknown as UnitLease,
 			};
 		});
 		spyOn(supervisor, "showManagedTab").mockResolvedValue(undefined);

@@ -9,9 +9,9 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
-import { isReplyWrite, toolResultReplies } from "@oh-my-pi/pi-tui/chat/reply-write";
-import { parseMCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
+import { parseMCPProgress } from "../../tools/mcp-progress";
+import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 import { findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
@@ -27,18 +27,22 @@ import { EVAL_JUDGMENT_BRIDGE_NAME, type EvalJudgmentResult, runEvalJudgment } f
 import { EVAL_SHELL_BRIDGE_NAME, type EvalShellResult, runEvalShell } from "../shell-bridge";
 import {
 	EVAL_CANCEL_BRIDGE_NAME,
-	type EvalHandleSnapshot,
 	EVAL_STATUS_BRIDGE_NAME,
 	EVAL_WAIT_BRIDGE_NAME,
+	type EvalHandleSnapshot,
 	runEvalCancel,
 	runEvalStatus,
 	runEvalWait,
 } from "../handle-bridge";
-import type { EvalShadowCellSession } from "../speculation/cell-session";
-import { getActiveEvalShadowCell } from "../speculation/runtime-context";
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
-import type { RuntimeCallIdentity } from "./shared/runtime";
+import {
+	EVAL_MCP_BRIDGE_NAME,
+	isEvalNamespaceTool,
+	type MCPNamespaceValue,
+	mcpNamespaceValue,
+	parseMCPNamespaceCall,
+} from "../../mcp/eval-namespaces";
 import type { JsStatusEvent } from "./shared/types";
 
 const NO_REPLY_SINK =
@@ -48,12 +52,11 @@ export type { JsStatusEvent } from "./shared/types";
 
 export interface ToolBridgeOptions {
 	session: ToolSession;
+	parentToolCallId?: string;
 	signal?: AbortSignal;
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
 	emitStatus?: (event: JsStatusEvent) => void;
-	identity?: RuntimeCallIdentity;
-	shadowCell?: EvalShadowCellSession;
 	/**
 	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
 	 * `details.replies` of a call whose commands wrote there. Throws to refuse a reply. Absent: nothing
@@ -72,6 +75,7 @@ type ToolValue =
 	| EvalJudgmentBatchResult
 	| EvalHandleSnapshot
 	| EvalWorkpoolResult
+	| MCPNamespaceValue
 	| { items: EvalHandleSnapshot[] }
 	| { cancelled: boolean }
 	| {
@@ -203,30 +207,8 @@ export function bridgeValueFromToolResult(
 	return value;
 }
 
-function waitForSpeculativeClaim<T>(claim: Promise<T>, signal?: AbortSignal): Promise<T> {
-	if (!signal) return claim;
-	signal.throwIfAborted();
-	const { promise, resolve, reject } = Promise.withResolvers<T>();
-	let settled = false;
-	let onAbort: () => void = () => {};
-	const finish = (settle: () => void): void => {
-		if (settled) return;
-		settled = true;
-		signal.removeEventListener("abort", onAbort);
-		settle();
-	};
-	onAbort = (): void =>
-		finish(() => reject(signal.reason ?? new DOMException("Speculative claim was interrupted", "AbortError")));
-	signal.addEventListener("abort", onAbort, { once: true });
-	void claim.then(
-		value => finish(() => resolve(value)),
-		error => finish(() => reject(error)),
-	);
-	return promise;
-}
-
 export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
-	return withEvalBridgeToolCall(options.session.xdev, () => dispatchSessionTool(name, args, options));
+	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
 }
 
 async function dispatchSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
@@ -292,9 +274,41 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	if (name === EVAL_WORKPOOL_BRIDGE_NAME) {
 		return await runEvalWorkpool(args, options);
 	}
-	const tool = getTool(options.session, name);
+	if (name === EVAL_MCP_BRIDGE_NAME) {
+		return await runEvalMcpCall(args, options);
+	}
+	const call = await runSessionTool(getTool(options.session, name), args, options);
+	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
+}
+
+/** An MCP eval namespace method (`github.search(…)`): the tool's own call, mapped by `mcpNamespaceValue`. */
+async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promise<MCPNamespaceValue> {
+	const request = parseMCPNamespaceCall(args);
+	const tool = getTool(options.session, request.tool);
+	if (!isEvalNamespaceTool(tool)) throw new ToolError(`${request.label} is not an MCP namespace method`);
+	const { result } = await runSessionTool(tool, request.args, options);
+	try {
+		const value = await mcpNamespaceValue(request.label, result, options.session.localProtocolOptions ?? {});
+		options.emitStatus?.({ op: request.label });
+		return value;
+	} catch (error) {
+		options.emitStatus?.({ op: request.label, error: error instanceof Error ? error.message : String(error) });
+		throw error;
+	}
+}
+
+/**
+ * Validate, authorize and run one session tool for a cell, as its direct call
+ * would; reports failures as status events. Returns the canonical name and the
+ * validated args with the result.
+ */
+async function runSessionTool(
+	tool: AgentTool,
+	args: unknown,
+	options: ToolBridgeOptions,
+): Promise<{ name: string; args: unknown; result: AgentToolResult }> {
 	// Wire aliases share every guard, status and bookkeeping path with the canonical tool.
-	name = tool.name;
+	const name = tool.name;
 	if (!isEvalBridgeToolCallable(tool)) {
 		throw new ToolError(`\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`);
 	}
@@ -332,15 +346,6 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
 		throw new ToolError(NO_REPLY_SINK);
 	}
-	const shadowCell = options.shadowCell ?? getActiveEvalShadowCell();
-	if (shadowCell && options.identity) {
-		const claimed = await waitForSpeculativeClaim(
-			shadowCell.claim(name, validatedArgs, options.identity, Number.MAX_SAFE_INTEGER, options.signal),
-			options.signal,
-		);
-		options.signal?.throwIfAborted();
-		if (claimed) return bridgeValueFromToolResult(name, validatedArgs, claimed, options.emitStatus);
-	}
 	let settled = false;
 	const isMcpTool = "mcpServerName" in tool && typeof tool.mcpServerName === "string";
 	const onUpdate: AgentToolUpdateCallback | undefined =
@@ -365,7 +370,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 					validatedArgs,
 					options.signal,
 					onUpdate,
-					context && { ...context, programmatic: true },
+					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
 				);
 			} finally {
 				settled = true;
@@ -383,7 +388,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
 			for (const text of replies) options.onReply(text);
 		}
-		return bridgeValueFromToolResult(name, validatedArgs, result, options.emitStatus);
+		return { name, args: validatedArgs, result };
 	} catch (error) {
 		options.emitStatus?.({
 			op: name,

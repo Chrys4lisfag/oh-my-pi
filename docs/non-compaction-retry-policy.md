@@ -250,7 +250,10 @@ until the earliest reported future reset when available,
 and state that no request was sent to the source model for that attempt.
 Startup quota skips use the same explanation in `modelFallbackMessage`.
 Request-failure notices include the provider's error instead of implying a
-preflight skip.
+preflight skip. A turn the agent loop ended itself (for example, after the
+model kept missing a soft tool requirement) reads `Turn stopped: …` instead of
+`Request failed: …`, since no request failed. Each switch also records its
+cause on the fallback's `model_change` entry (see `docs/session.md`).
 When the failed response records a request duration, `durationMs` carries that
 measurement and the TUI displays `Fallback after 30.2s: source -> target`.
 It excludes subsequent recovery/backoff and is not cumulative across chain hops.
@@ -289,7 +292,7 @@ A new retry chain can still start later on a future retryable error after counte
 ## Operational caveats
 
 - Classification uses normalized `AIError` flags/status plus provider-aware text fallback; it is not limited to structured errors or to regex matching alone.
-- Retry strips the failing assistant error from **runtime context** before re-continue, but session history still keeps the full error entry. When the retry chain eventually succeeds, each persisted error entry from the chain is marked with a `retryRecovery` marker (`status: "recovered"`, plus kind/attempt/note and the superseding message; entries whose error was rendered moot carry `status: "superseded"` instead). Provider failures retain their full sanitized, `[provider/model]`-labelled body in the display transcript, including OAuth account labels when available; recovery metadata does not replace that body with a one-line note. Automatic empty-response/thinking-loop recovery may retain compact or hidden presentation. Marked entries are excluded when the LLM context is rebuilt.
+- Retry strips the failing assistant error from **runtime context** before re-continue, but session history still keeps the full error entry. When the retry chain eventually succeeds, each persisted error entry from the chain is marked with a `retryRecovery` marker (`status: "recovered"`, plus kind/attempt/note and the superseding message; entries whose error was rendered moot carry `status: "superseded"` instead). Provider failures retain their full sanitized, `[provider/model]`-labelled body in the display transcript, including OAuth account labels when available; recovery metadata does not replace that body with a one-line note. Automatic empty-response/thinking-loop recovery may retain compact or hidden presentation. For model fallback, recovery metadata names the successful request's provider/model route, not the upstream model chosen by that provider, both live (via the success event's `retryErrors`) and after reopening the session. Marked entries are excluded when the LLM context is rebuilt.
 - `RpcSessionState` currently exposes `autoCompactionEnabled` but not an `autoRetryEnabled` field; RPC callers must track their own toggle state or query settings through other APIs.
 - Model fallback changes append temporary `model_change` entries. With `retry.fallbackRevertPolicy: "cooldown-expiry"`, restoration runs only at an existing prompt/continuation boundary after at least 12 minutes from the first hop, once a fallback succeeded or the chain exhausted its usable candidates, and after the primary's cooldown expires. Pinned refusal fallbacks do not auto-restore. Candidate rejection reasons are logged when no usable fallback remains.
 - Resuming after a transient fallback restores the bound profile's current primary (or the durable session selection for an unbound session); temporary fallback hops are not promoted to saved defaults. Explicit temporary model selections remain authoritative.

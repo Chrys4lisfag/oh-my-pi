@@ -1,11 +1,11 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { getWebKitHostPath, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
-import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes";
+import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
 import type { ToolSession } from "../sdk";
-import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { CmuxUnavailableError, resolveCmuxKind } from "./browser/cmux/rpc";
-import { type CdpTarget, describeCdpTargets, listCdpTargets, resolveSpawnArgs } from "./browser/attach";
+import { enforceInlineByteCap } from "./streaming-output";
+import { resolveCmuxKind } from "./browser/cmux/rpc";
+import { type CdpTarget, describeCdpTargets, listCdpTargets, normalizeAppArgs } from "./browser/attach";
 import {
 	acquireBrowser,
 	browserKey,
@@ -19,7 +19,10 @@ import { ensureChromiumExecutable } from "./browser/launch";
 import { type EmulationViewport, viewportSchema } from "./browser/emulation";
 import { sameAddress } from "./browser/navigation";
 import { resolveInitScriptSources } from "./browser/open-options";
-import { resolveRelayKind } from "./browser/relay/kind";
+import type { BrowserRelayGuidance } from "./browser/prelude-definition";
+import { isRelayOnly, type RelayKind, resolveRelayEndpoint, selectRelayKind } from "./browser/relay/kind";
+import { relayExtensionNotice, resolveWslRelay } from "./browser/relay/probe";
+import { getWslNetworkingMode } from "./browser/relay/wsl-networking";
 import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./browser/tern/blocks";
 import { resolveTernKind } from "./browser/tern/kind";
 import { ownsTerminal } from "./browser/terminal-owner";
@@ -27,7 +30,7 @@ import { installWebKitEngine, webKitEngineToInstall } from "./browser/webkit/ins
 import { resolveWebKitKind } from "./browser/webkit/kind";
 import type { AriaSnapshotOptions } from "./browser/aria/aria-snapshot";
 import type { ScreenshotResult } from "./browser/tab-protocol";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { OutputMeta } from "./output-meta-format";
 import type { Viewport } from "puppeteer-core";
 import {
 	type AcquireTabResult,
@@ -45,11 +48,11 @@ import {
 	type TabSession,
 	ternBlocksTaken,
 } from "./browser/tab-supervisor";
-import { renderTabCall, tabCallBudgetSeconds } from "./browser/tab-call";
+import { parseTabCall, tabCallBudgetSeconds } from "./browser/tab-call";
 import { resolveToCwd } from "./path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
 
@@ -95,7 +98,7 @@ export {
 	type AriaSnapshotDiffResult,
 	type SnapshotPostProcessOptions,
 } from "./browser/snapshot-plus";
-export { DEFAULT_RELAY_URL, type RelayKind, resolveRelayKind } from "./browser/relay/kind";
+export { isRelayOnly, type RelayKind, resolveRelayKind } from "./browser/relay/kind";
 export { type TernKind, resolveTernKind } from "./browser/tern/kind";
 export { resolveWebKitKind, type WebKitKind } from "./browser/webkit/kind";
 export type { Observation, ObservationEntry } from "./browser/tab-protocol";
@@ -170,7 +173,8 @@ const browserSchema = type({
 });
 
 type BrowserInput = typeof browserSchema.infer;
-type BrowserParams = Omit<BrowserInput, "app"> & { app?: string };
+/** `skipTern` records an object `app` with `tern: false`: target inspection skips Tern. */
+type BrowserParams = Omit<BrowserInput, "app"> & { app?: string; skipTern?: boolean };
 
 /** Map the object form of `app` onto the keyword/URL/path string, `argv`, and `target`. */
 function normalizeBrowserParams(input: BrowserInput | BrowserParams): BrowserParams {
@@ -178,6 +182,7 @@ function normalizeBrowserParams(input: BrowserInput | BrowserParams): BrowserPar
 	const insecure = rest.insecure ?? rest.ignore_https_errors;
 	if (app === undefined || typeof app === "string") return { ...rest, app, insecure };
 	const params: BrowserParams = { ...rest, target: rest.target ?? app.target, argv: rest.argv ?? app.args, insecure };
+	if (app.tern === false) params.skipTern = true;
 	if (app.cdp_url !== undefined) params.app = app.cdp_url;
 	else if (app.path !== undefined) params.app = app.path;
 	else if (app.relay === true) params.app = "relay";
@@ -197,6 +202,11 @@ interface BrowserPreludeDetails {
 	value?: unknown;
 }
 
+function configuredRelayUrl(session: ToolSession, env: Record<string, string | undefined>): string | undefined {
+	const url = cfgBrowserRelayUrl.get(session.settings);
+	return isRelayOnly(env) ? (env.PI_PANEL_RELAY_URL ?? url) : url;
+}
+
 /**
  * The browser an open drives: the user's relay when `app: "relay"` (or
  * `app.relay: true`) asks for it or the relay setting enables it, omp's WebKit
@@ -204,17 +214,22 @@ interface BrowserPreludeDetails {
  * persistent managed Chromium. `app: "chromium"`, `"own"`, and `"auto"` (or
  * `app.relay: false`) skip a configured relay, as does a subagent's open
  * without `app`. Tern, cmux, `browser.cdpUrl`, executable paths, and CDP URLs
- * never take a managed open.
+ * never take a managed open. With `PI_BROWSER_RELAY=only` (a session started
+ * from the extension's side panel) every operation, a subagent's included,
+ * goes to the relay, and any `app` but `"relay"` throws.
  */
-export function resolveBrowserKind(
+function selectBrowserKind(
 	input: BrowserInput | BrowserParams,
 	session: ToolSession,
 	env: Record<string, string | undefined> = process.env,
 ): BrowserKind {
 	const params = normalizeBrowserParams(input);
-	if (params.action !== "open") return resolveConfiguredBrowserKind(params, session, env);
+	const relayOnly = relayOnlyKind(params.app, session, env);
+	if (params.action !== "open") return relayOnly ?? resolveConfiguredBrowserKind(params, session, env);
 	const app = params.app;
-	if (app === "tern" || (app !== undefined && !APP_KEYWORDS.includes(app)) || params.argv !== undefined) {
+	// `{ relay: true, tern: true }` normalizes to the relay; the Tern request still makes the open incompatible.
+	const ternRequested = app === "tern" || (typeof input.app === "object" && input.app.tern === true);
+	if (ternRequested || (app !== undefined && !APP_KEYWORDS.includes(app)) || params.argv !== undefined) {
 		throw new ToolError(
 			"browser.open supports managed Chromium or relay; app.path, app.cdp_url, app.tern:true, and app.args are incompatible.",
 		);
@@ -224,14 +239,15 @@ export function resolveBrowserKind(
 	// `/tan` clone (task depth 0) keeps its parent's defaults.
 	const subagent = (session.taskDepth ?? 0) > 0;
 	const relay =
-		(app === "relay" || (app === undefined && !subagent)) &&
-		resolveRelayKind(
-			{
-				settingEnabled: app === "relay" || cfgBrowserRelay.get(session.settings),
-				url: cfgBrowserRelayUrl.get(session.settings),
-			},
-			env,
-		);
+		relayOnly ??
+		((app === "relay" || (app === undefined && !subagent)) &&
+			selectRelayKind(
+				{
+					settingEnabled: app === "relay" || cfgBrowserRelay.get(session.settings),
+					url: cfgBrowserRelayUrl.get(session.settings),
+				},
+				env,
+			));
 	if (app === "relay" && !relay) {
 		throw new ToolError(
 			"browser.open app.relay:true is disabled by PI_BROWSER_RELAY; no managed browser was opened.",
@@ -255,6 +271,23 @@ export function resolveBrowserKind(
 		);
 	}
 	return chromiumKind(params);
+}
+
+/**
+ * The relay when it is the session's only browser (`PI_BROWSER_RELAY=only`); throws for any `app` but `"relay"`.
+ */
+function relayOnlyKind(
+	app: string | undefined,
+	session: ToolSession,
+	env: Record<string, string | undefined>,
+): RelayKind | undefined {
+	if (!isRelayOnly(env)) return undefined;
+	if (app !== undefined && app !== "relay") {
+		throw new ToolError(
+			`This session drives the user's Chrome through the omp extension and has no other browser; app: ${JSON.stringify(app)} is unavailable. Omit app or pass app: "relay".`,
+		);
+	}
+	return selectRelayKind({ url: configuredRelayUrl(session, env) }, env) ?? undefined;
 }
 
 /** omp's WebKit host for an explicit `app: "webkit"`; throws when it is not installed or turned off. */
@@ -282,20 +315,18 @@ function resolveConfiguredBrowserKind(
 	}
 	if (app && !APP_KEYWORDS.includes(app)) {
 		const exe = resolveToCwd(app, session.cwd);
-		const args = resolveSpawnArgs(exe, params.argv, session.cwd);
-		if (params.insecure && !args.includes("--ignore-certificate-errors")) {
-			args.push("--ignore-certificate-errors");
-		}
-		if (!args.includes("--allow-file-access-from-files")) {
-			args.push("--allow-file-access-from-files");
-		}
-		return { kind: "spawned", path: exe, args };
+		const args = params.argv ?? [];
+		const required =
+			params.insecure && !args.includes("--ignore-certificate-errors")
+				? [...args, "--ignore-certificate-errors"]
+				: args;
+		return { kind: "spawned", path: exe, args: normalizeAppArgs(exe, required, session.cwd) };
 	}
 	const relayUrl = cfgBrowserRelayUrl.get(session.settings);
 	// Explicit app: "relay" wins over every setting; PI_BROWSER_RELAY stays the
 	// final kill switch (a relay that is down would otherwise brick the tool).
 	if (app === "relay") {
-		const relayKind = resolveRelayKind({ settingEnabled: true, url: relayUrl }, env);
+		const relayKind = selectRelayKind({ settingEnabled: true, url: relayUrl }, env);
 		if (relayKind) return relayKind;
 	}
 	if (app === "tern") {
@@ -315,7 +346,7 @@ function resolveConfiguredBrowserKind(
 	// explicit app wins. A `/tan` clone (task depth 0) keeps its parent's defaults.
 	const subagent = (session.taskDepth ?? 0) > 0;
 	if (app !== "auto" && !subagent) {
-		const relayKind = resolveRelayKind(
+		const relayKind = selectRelayKind(
 			{
 				settingEnabled: cfgBrowserRelay.get(session.settings),
 				url: relayUrl,
@@ -334,7 +365,7 @@ function resolveConfiguredBrowserKind(
 	// its own either: its tabs would pile up over the parent's, so it skips both even when
 	// PI_BROWSER_TERN=1 or PI_BROWSER_CMUX=1 forces them for the parent.
 	const ownsPane = ownsTerminal(env);
-	if (!subagent || params.target !== undefined) {
+	if (!params.skipTern && (!subagent || params.target !== undefined)) {
 		// `target` inside Tern names a browser block to adopt: an explicit request, like `app: "tern"`.
 		const ternKind = resolveTernKind(
 			{ settingEnabled: params.target !== undefined || (ownsPane && cfgBrowserTern.get(session.settings)) },
@@ -349,6 +380,16 @@ function resolveConfiguredBrowserKind(
 	return chromiumKind(params);
 }
 
+/** Select the browser and, for a relay operation, discover the live endpoint. */
+export async function resolveBrowserKind(
+	input: BrowserInput | BrowserParams,
+	session: ToolSession,
+	env: Record<string, string | undefined> = process.env,
+): Promise<BrowserKind> {
+	const kind = selectBrowserKind(input, session, env);
+	return kind.kind === "relay" ? resolveRelayEndpoint(kind) : kind;
+}
+
 /** Agent-managed opens always use the visible, global profile. */
 function chromiumKind(params: BrowserParams): BrowserKind {
 	return {
@@ -360,13 +401,17 @@ function chromiumKind(params: BrowserParams): BrowserKind {
 }
 
 /** Create the enabled-only browser host prelude for one tool session. */
-export function createBrowserPrelude(session: ToolSession): EvalPreludeDefinition {
+export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefinition {
 	// Eval-first-use boundary: source/declaration assets stay unloaded until a
 	// JavaScript or Python kernel actually asks for its enabled preludes.
 	const { createBrowserPreludeDefinition } = require("./browser/prelude-definition");
 	return createBrowserPreludeDefinition(session, {
 		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
 		status: describeBrowserCall,
+		// In relay-only mode the user's Chrome is the session's only browser, and the prompt says so.
+		get relay(): BrowserRelayGuidance | undefined {
+			return isRelayOnly() ? { mode: "only" } : undefined;
+		},
 	});
 }
 
@@ -511,6 +556,8 @@ const failedWebKitUpdates = new Set<string>();
  * is logged, and the open runs the engine already installed.
  */
 async function installWebKitForOpen(session: ToolSession, signal?: AbortSignal): Promise<void> {
+	// The relay is the only browser: nothing omp runs itself needs installing (an explicit app throws at resolve).
+	if (isRelayOnly()) return;
 	const pending = await webKitEngineToInstall({
 		settingEnabled: true,
 		settingPath: cfgBrowserWebKitPath.get(session.settings),
@@ -540,6 +587,21 @@ async function installWebKitForOpen(session: ToolSession, signal?: AbortSignal):
 	}
 }
 
+function automaticWslRelay(kind: BrowserKind, session: ToolSession): RelayKind | undefined {
+	if (kind.kind !== "relay" || configuredRelayUrl(session, process.env)?.trim()) return;
+	return getWslNetworkingMode() === "mirrored" ? kind : undefined;
+}
+
+function matchingTab(name: string, kind: BrowserKind): TabSession | undefined {
+	const existing = getTab(name);
+	if (existing && browserKey(existing.browser.kind) !== browserKey(kind)) {
+		throw new ToolError(
+			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
+		);
+	}
+	return existing;
+}
+
 /** Open or reuse a tab without permitting a profile or lifetime policy downgrade. */
 async function openBrowser(
 	session: ToolSession,
@@ -550,18 +612,15 @@ async function openBrowser(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
 	if (params.app === "webkit") await installWebKitForOpen(session, signal);
-	const kind = resolveBrowserKind(params, session);
+	let kind = await resolveBrowserKind(params, session);
 	if (kind.kind === "headless") params = { ...params, headed: true, globalState: true, persist: true };
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
 	details.browser = kind.kind;
 
-	// If a tab with this name already exists on a different browser kind, fail fast — caller must close first.
-	const existing = getTab(name);
-	if (existing && browserKey(existing.browser.kind) !== browserKey(kind)) {
-		throw new ToolError(
-			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
-		);
-	}
+	const wslRelay = automaticWslRelay(kind, session);
+	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
+	const boundKind = getTab(name)?.browser.kind;
+	let existing = wslRelay && (!boundKind || boundKind.kind === "relay") ? undefined : matchingTab(name, kind);
 	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
 	if (params.insecure && kind.kind === "relay") {
 		throw new ToolError(
@@ -595,8 +654,15 @@ async function openBrowser(
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const openSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	// The step in flight when the deadline fires; a timeout names it.
-	let stage = `launching or connecting to the browser (${describeKind(kind)})`;
+	let stage = wslRelay
+		? "discovering the relay from WSL"
+		: `launching or connecting to the browser (${describeKind(kind)})`;
 	try {
+		if (wslRelay) {
+			kind = await resolveWslRelay(wslRelay, openSignal, boundKind?.kind === "relay" ? boundKind : undefined);
+			existing = matchingTab(name, kind);
+			stage = `launching or connecting to the browser (${describeKind(kind)})`;
+		}
 		const browser = await untilAborted(openSignal, () =>
 			acquireBrowser(kind, {
 				cwd: session.cwd,
@@ -615,7 +681,14 @@ async function openBrowser(
 		// rolling the fresh browser back on failure.
 		holdBrowser(browser);
 		let result: AcquireTabResult;
+		let relayNotice: string | null = null;
 		try {
+			// Read before the tab is acquired, so a cancel or the deadline landing during the read leaves no tab to close.
+			if (kind.kind === "relay" && kind.windowsInstance === undefined) {
+				stage = "reading the relay extension version";
+				relayNotice = await relayExtensionNotice(normalizeConnectedCdpUrl(kind.cdpUrl), openSignal);
+				throwIfAborted(openSignal);
+			}
 			stage = `opening tab ${JSON.stringify(name)}`;
 			const initScripts = await untilAborted(openSignal, () =>
 				resolveInitScriptSources(params.init_scripts, session.cwd),
@@ -686,7 +759,7 @@ async function openBrowser(
 		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
 		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${url}`;
 		if (title) opened += `, titled ${JSON.stringify(title)}`;
-		const lines = [opened, result.note].filter((line): line is string => typeof line === "string");
+		const lines = [opened, result.note, relayNotice].filter((line): line is string => typeof line === "string");
 		return toolResult(details).text(lines.join("\n")).done();
 	} catch (error) {
 		// Caller cancellation stays a ToolAbortError; the requested timeout
@@ -711,16 +784,18 @@ async function listTargets(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
 	// Resolve as an open naming a target: inside Tern that selects Tern even when the `browser.tern` setting is off.
-	const kind = resolveBrowserKind({ ...params, target: params.target ?? "" }, session);
-	if (kind.kind !== "tern" && kind.kind !== "relay" && kind.kind !== "connected") {
+	const resolved = await resolveBrowserKind({ ...params, target: params.target ?? "" }, session);
+	if (resolved.kind !== "tern" && resolved.kind !== "relay" && resolved.kind !== "connected") {
 		throw new ToolError(
-			`No pages to adopt here (the browser would be ${describeKind(kind)}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: "relay" or the browser.relay setting), or at a CDP endpoint (app: "http://127.0.0.1:9222" or the browser.cdpUrl setting).`,
+			`No pages to adopt here (the browser would be ${describeKind(resolved)}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: "relay" or the browser.relay setting), or at a CDP endpoint (app: "http://127.0.0.1:9222" or the browser.cdpUrl setting).`,
 		);
 	}
-	details.browser = kind.kind;
+	details.browser = resolved.kind;
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const listSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	try {
+		const wslRelay = automaticWslRelay(resolved, session);
+		const kind = wslRelay ? await resolveWslRelay(wslRelay, listSignal) : resolved;
 		if (kind.kind === "connected") {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
 			const targets = await untilAborted(listSignal, () => listCdpTargets(cdpUrl, listSignal));
@@ -787,7 +862,6 @@ async function closeBrowser(
 }
 
 function resolveBrowserRunCode(params: BrowserParams): string {
-	if (params.action === "call") return renderTabCall(params.chain ?? []);
 	const code = params.code?.trim();
 	const fn = params.fn?.trim();
 	if ((code === undefined || code.length === 0) === (fn === undefined || fn.length === 0)) {
@@ -807,20 +881,36 @@ async function runBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	const code = resolveBrowserRunCode(params);
+	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
+	let code: string | undefined;
+	if (callChain !== undefined) {
+		parseTabCall(callChain);
+	} else {
+		code = resolveBrowserRunCode(params);
+	}
 	const tab = getTab(name);
 	if (tab) {
 		details.browser = tab.browser.kind.kind;
 		details.url = tab.info.url;
 	}
 
-	const { displays, returnValue, screenshots } = await runInTab(name, {
-		code,
-		timeoutMs,
-		signal,
-		session,
-		waitsForDownload: params.action === "call" && params.chain?.[0]?.method === "waitForDownload",
-	});
+	const { displays, returnValue, screenshots } = await runInTab(
+		name,
+		callChain !== undefined
+			? {
+					callChain,
+					timeoutMs,
+					signal,
+					session,
+					waitsForDownload: callChain[0]?.method === "waitForDownload",
+				}
+			: {
+					code: code!,
+					timeoutMs,
+					signal,
+					session,
+				},
+	);
 
 	if (screenshots.length) details.screenshots = screenshots;
 
@@ -892,7 +982,7 @@ function describeKind(kind: BrowserKind): string {
 		case "connected":
 			return `connected:${kind.cdpUrl}`;
 		case "relay":
-			return `relay:${kind.cdpUrl}`;
+			return browserKey(kind);
 		case "cmux":
 			return `cmux:${kind.surface ?? "split"}`;
 		case "tern":

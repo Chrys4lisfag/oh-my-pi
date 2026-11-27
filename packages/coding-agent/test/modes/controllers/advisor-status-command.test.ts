@@ -1,36 +1,35 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { createRoot, jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { initTheme } from "../../../src/ui/theme/service";
+import { nodeText } from "../../helpers/transcript-text";
 
-interface RenderableBlock {
-	render(width: number): string[];
-}
-
-function isRenderableBlock(value: unknown): value is RenderableBlock {
-	return value !== null && typeof value === "object" && "render" in value && typeof value.render === "function";
-}
-
-function renderPresentedBlocks(value: unknown): string {
-	const blocks = Array.isArray(value) ? value : [value];
-	return blocks
-		.filter(isRenderableBlock)
-		.flatMap(block => block.render(120))
-		.join("\n");
+/** Runs `/advisor status` and returns the report body as plain text rows. */
+async function advisorStatusText(ctx: InteractiveModeContext): Promise<string> {
+	const controller = new CommandController(ctx);
+	const report = vi.spyOn(controller, "showCommandReport").mockImplementation(() => {});
+	await controller.handleAdvisorStatusCommand();
+	const options = report.mock.calls[0]?.[0];
+	if (!options) throw new Error("Expected /advisor status to show a report");
+	return createRoot(dispose => {
+		try {
+			return nodeText(jsx("col", { children: options.body() }) as UiNode, 120);
+		} finally {
+			dispose();
+		}
+	});
 }
 
 const zeroTokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 const zeroMessages = { user: 0, assistant: 0, total: 0 };
 
 describe("CommandController /advisor status", () => {
-	beforeAll(async () => {
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("Expected dark theme");
-		setThemeInstance(theme);
+	beforeAll(() => {
+		initTheme();
 	});
 
 	it("renders a separate tools section for every advisor in roster view", async () => {
-		const present = vi.fn();
 		const stats = {
 			configured: true,
 			active: true,
@@ -85,14 +84,9 @@ describe("CommandController /advisor status", () => {
 		};
 		const ctx = {
 			session: { getAdvisorStats: () => stats },
-			ui: { terminal: { columns: 100 } },
-			presentCommandOutput: present,
 		} as unknown as InteractiveModeContext;
-		const controller = new CommandController(ctx);
 
-		await controller.handleAdvisorStatusCommand();
-
-		const output = Bun.stripANSI(renderPresentedBlocks(present.mock.calls[0]?.[0]));
+		const output = await advisorStatusText(ctx);
 		expect(output.split("Tools usage")).toHaveLength(4);
 		const memoryStart = output.indexOf("Memory Advisor");
 		const securityStart = output.indexOf("Security Advisor");
@@ -110,7 +104,6 @@ describe("CommandController /advisor status", () => {
 	});
 
 	it("renders memory reminder injections in the single-advisor detailed view", async () => {
-		const present = vi.fn();
 		const stats = {
 			configured: true,
 			active: true,
@@ -139,14 +132,9 @@ describe("CommandController /advisor status", () => {
 		};
 		const ctx = {
 			session: { getAdvisorStats: () => stats },
-			ui: { terminal: { columns: 100 } },
-			presentCommandOutput: present,
 		} as unknown as InteractiveModeContext;
-		const controller = new CommandController(ctx);
 
-		await controller.handleAdvisorStatusCommand();
-
-		const output = Bun.stripANSI(renderPresentedBlocks(present.mock.calls[0]?.[0]));
+		const output = await advisorStatusText(ctx);
 		expect(output).toContain("Memory reminder");
 		expect(output).toContain("Injections: 12");
 	});

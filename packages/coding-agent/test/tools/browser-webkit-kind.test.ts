@@ -4,10 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveBrowserKind, resolveWebKitKind, type WebKitKind } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { hostExecutableName } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/kind";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 
 let root: string;
-/** An engine directory holding an executable host. */
+/** An engine directory holding an executable host under this platform's name. */
 let engineDir: string;
 let executable: string;
 /** An engine directory without one. */
@@ -18,7 +19,7 @@ beforeAll(async () => {
 	root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "webkit-kind-")));
 	engineDir = path.join(root, "engine");
 	emptyDir = path.join(root, "empty");
-	executable = path.join(engineDir, "ABHost");
+	executable = path.join(engineDir, hostExecutableName(process.platform));
 	await fs.mkdir(emptyDir);
 	await Bun.write(executable, "#!/bin/sh\n");
 	await fs.chmod(executable, 0o755);
@@ -38,59 +39,71 @@ function session(settings: Record<string, unknown> = {}): ToolSession {
 	};
 }
 
+const REQUIRED = { action: "open", app: "webkit" } as const;
+const MANAGED = { kind: "headless", headless: false, globalState: true } as const;
+const MISSING_ENGINE = /app: "webkit" requires omp's WebKit engine/;
+
 describe("resolveBrowserKind with omp's WebKit host", () => {
-	it("defaults to the WebKit host found through the env override or the path setting", () => {
+	it('finds the host for app: "webkit" through the env override or the path setting', async () => {
 		const webkit: WebKitKind = { kind: "webkit", path: executable };
-		expect(resolveBrowserKind({ action: "open" }, session(), { PI_BROWSER_WEBKIT_PATH: engineDir })).toEqual(webkit);
+		expect(await resolveBrowserKind(REQUIRED, session(), { PI_BROWSER_WEBKIT_PATH: engineDir })).toEqual(webkit);
 		// The setting may name the executable itself.
-		expect(resolveBrowserKind({ action: "open" }, session({ "browser.webkitPath": executable }), {})).toEqual(webkit);
+		expect(await resolveBrowserKind(REQUIRED, session({ "browser.webkitPath": executable }), {})).toEqual(webkit);
 		// The env override is not a fallback chain: one that holds no host hides the setting.
-		expect(
-			resolveBrowserKind({ action: "open" }, session({ "browser.webkitPath": engineDir }), {
+		await expect(
+			resolveBrowserKind(REQUIRED, session({ "browser.webkitPath": engineDir }), {
 				PI_BROWSER_WEBKIT_PATH: emptyDir,
-			}).kind,
-		).toBe("headless");
-	});
-
-	it("keeps a subagent on omp's WebKit host even when the parent's relay and panes are enabled", () => {
-		const child = { ...session({ "browser.relay": true }), taskDepth: 1 };
-		expect(
-			resolveBrowserKind({ action: "open" }, child, {
-				PI_BROWSER_WEBKIT_PATH: engineDir,
-				PI_BROWSER_RELAY: "1",
-				PI_BROWSER_TERN: "1",
-				PI_BROWSER_CMUX: "1",
-				TERN_PANE_SOCKET: "/tmp/tern.sock",
-				TERN_PANE: "1",
-				CMUX_SOCKET_PATH: "/tmp/cmux.sock",
 			}),
-		).toEqual({ kind: "webkit", path: executable });
+		).rejects.toThrow(MISSING_ENGINE);
 	});
 
-	it("opens Chromium when no host executable resolves", async () => {
-		expect(resolveBrowserKind({ action: "open" }, session(), { PI_BROWSER_WEBKIT_PATH: emptyDir }).kind).toBe(
-			"headless",
-		);
-		const plainFile = path.join(root, "not-executable");
-		await Bun.write(plainFile, "");
-		await fs.chmod(plainFile, 0o644);
-		expect(resolveBrowserKind({ action: "open" }, session(), { PI_BROWSER_WEBKIT_PATH: plainFile }).kind).toBe(
-			"headless",
-		);
-	});
-
-	it("follows the browser.webkit setting, with PI_BROWSER_WEBKIT overriding it either way", () => {
+	it("never picks WebKit for an open that does not name it, even with the host installed", async () => {
 		const env = { PI_BROWSER_WEBKIT_PATH: engineDir };
-		expect(resolveBrowserKind({ action: "open" }, session({ "browser.webkit": false }), env).kind).toBe("headless");
-		expect(resolveBrowserKind({ action: "open" }, session(), { ...env, PI_BROWSER_WEBKIT: "0" }).kind).toBe(
-			"headless",
+		expect(await resolveBrowserKind({ action: "open" }, session(), env)).toMatchObject(MANAGED);
+		expect(await resolveBrowserKind({ action: "open" }, session({ "browser.webkit": true }), env)).toMatchObject(
+			MANAGED,
 		);
-		expect(
-			resolveBrowserKind({ action: "open" }, session({ "browser.webkit": false }), {
-				...env,
-				PI_BROWSER_WEBKIT: "1",
-			}).kind,
-		).toBe("webkit");
+		expect(await resolveBrowserKind({ action: "open" }, session(), { ...env, PI_BROWSER_WEBKIT: "1" })).toMatchObject(
+			MANAGED,
+		);
+	});
+
+	it("keeps a subagent's open on managed Chromium unless it names WebKit, whatever the parent enables", async () => {
+		const child = { ...session({ "browser.relay": true }), taskDepth: 1 };
+		const env = {
+			PI_BROWSER_WEBKIT_PATH: engineDir,
+			PI_BROWSER_RELAY: "1",
+			PI_BROWSER_TERN: "1",
+			PI_BROWSER_CMUX: "1",
+			TERN_PANE_SOCKET: "/tmp/tern.sock",
+			TERN_PANE: "1",
+			CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+		};
+		expect(await resolveBrowserKind({ action: "open" }, child, env)).toMatchObject(MANAGED);
+		expect(await resolveBrowserKind(REQUIRED, child, env)).toEqual({ kind: "webkit", path: executable });
+	});
+
+	it('fails app: "webkit" when no host executable resolves', async () => {
+		await expect(resolveBrowserKind(REQUIRED, session(), { PI_BROWSER_WEBKIT_PATH: emptyDir })).rejects.toThrow(
+			MISSING_ENGINE,
+		);
+		// Windows has no executable bit: any file there is runnable.
+		if (process.platform !== "win32") {
+			const plainFile = path.join(root, "not-executable");
+			await Bun.write(plainFile, "");
+			await fs.chmod(plainFile, 0o644);
+			await expect(resolveBrowserKind(REQUIRED, session(), { PI_BROWSER_WEBKIT_PATH: plainFile })).rejects.toThrow(
+				MISSING_ENGINE,
+			);
+		}
+	});
+
+	it('lets app: "webkit" override the browser.webkit setting, with PI_BROWSER_WEBKIT=0 still turning it off', async () => {
+		const env = { PI_BROWSER_WEBKIT_PATH: engineDir };
+		expect((await resolveBrowserKind(REQUIRED, session({ "browser.webkit": false }), env)).kind).toBe("webkit");
+		await expect(resolveBrowserKind(REQUIRED, session(), { ...env, PI_BROWSER_WEBKIT: "0" })).rejects.toThrow(
+			MISSING_ENGINE,
+		);
 	});
 
 	it("runs the host a link leads to by its real path, with the viewer that ships beside it", async () => {
@@ -107,96 +120,87 @@ describe("resolveBrowserKind with omp's WebKit host", () => {
 		await fs.symlink(host, link);
 		const env = { PI_BROWSER_WEBKIT_PATH: link };
 		const webkit: WebKitKind = { kind: "webkit", path: host, viewer };
-		expect(resolveBrowserKind({ action: "open", headed: true }, session(), env)).toEqual(webkit);
-		expect(resolveBrowserKind({ action: "open" }, session({ "browser.headless": false }), env)).toEqual(webkit);
-		expect(resolveBrowserKind({ action: "open", headed: true, app: "webkit" }, session(), env)).toEqual(webkit);
+		expect(await resolveBrowserKind({ ...REQUIRED, headed: true }, session(), env)).toEqual(webkit);
+		expect(await resolveBrowserKind(REQUIRED, session({ "browser.headless": false }), env)).toEqual(webkit);
 	});
 
-	it("leaves a visible window to Chromium on an engine without a viewer", () => {
+	it("keeps managed opens on headed Chromium whatever headed or browser.headless ask", async () => {
 		const env = { PI_BROWSER_WEBKIT_PATH: engineDir };
-		expect(resolveBrowserKind({ action: "open", headed: true }, session(), env)).toMatchObject({
-			kind: "headless",
-			headless: false,
-		});
-		expect(resolveBrowserKind({ action: "open" }, session({ "browser.headless": false }), env)).toMatchObject({
-			kind: "headless",
-			headless: false,
-		});
-		// `headed: false` asks for a hidden browser whatever the setting says: WebKit can be that.
+		expect(await resolveBrowserKind({ action: "open", headed: true }, session(), env)).toMatchObject(MANAGED);
+		expect(await resolveBrowserKind({ action: "open" }, session({ "browser.headless": false }), env)).toMatchObject(
+			MANAGED,
+		);
 		expect(
-			resolveBrowserKind({ action: "open", headed: false }, session({ "browser.headless": false }), env).kind,
-		).toBe("webkit");
+			await resolveBrowserKind({ action: "open", headed: false }, session({ "browser.headless": true }), env),
+		).toMatchObject(MANAGED);
 	});
 
-	it('lets one open opt out with app: "chromium" and require the host with app: "webkit"', () => {
+	it('lets one open name Chromium with app: "chromium" and require the host with app: "webkit"', async () => {
 		const env = { PI_BROWSER_WEBKIT_PATH: engineDir };
 		const pane = { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" };
-		expect(resolveBrowserKind({ action: "open", app: "chromium" }, session(), env).kind).toBe("headless");
-		// Naming Chromium picks it outright, whatever Tern would have taken.
-		expect(resolveBrowserKind({ action: "open", app: "chromium" }, session(), { ...env, ...pane }).kind).toBe(
-			"headless",
-		);
+		expect(await resolveBrowserKind({ action: "open", app: "chromium" }, session(), env)).toMatchObject(MANAGED);
+		expect(
+			await resolveBrowserKind({ action: "open", app: "chromium" }, session(), { ...env, ...pane }),
+		).toMatchObject(MANAGED);
 
 		// Required: it wins over the setting that turns the backend off, over Tern, cmux and a configured CDP URL.
-		const required = { action: "open", app: "webkit" } as const;
-		expect(resolveBrowserKind(required, session({ "browser.webkit": false }), env).kind).toBe("webkit");
-		expect(resolveBrowserKind(required, session({ "browser.headless": false }), env).kind).toBe("webkit");
+		expect((await resolveBrowserKind(REQUIRED, session({ "browser.webkit": false }), env)).kind).toBe("webkit");
+		expect((await resolveBrowserKind(REQUIRED, session({ "browser.headless": false }), env)).kind).toBe("webkit");
 		expect(
-			resolveBrowserKind(required, session({ "browser.cdpUrl": "http://127.0.0.1:9333" }), {
-				...env,
-				...pane,
-				CMUX_SOCKET_PATH: "/tmp/cmux.sock",
-			}).kind,
+			(
+				await resolveBrowserKind(REQUIRED, session({ "browser.cdpUrl": "http://127.0.0.1:9333" }), {
+					...env,
+					...pane,
+					CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+				})
+			).kind,
 		).toBe("webkit");
 
 		// Required and unavailable is an error, never a quiet Chromium.
-		expect(() => resolveBrowserKind(required, session(), { PI_BROWSER_WEBKIT_PATH: emptyDir })).toThrow(
-			/app: "webkit" requires omp's WebKit engine/,
-		);
-		expect(() => resolveBrowserKind(required, session(), { ...env, PI_BROWSER_WEBKIT: "0" })).toThrow(
-			/app: "webkit" requires omp's WebKit engine/,
+		await expect(resolveBrowserKind(REQUIRED, session(), { PI_BROWSER_WEBKIT_PATH: emptyDir })).rejects.toThrow(
+			MISSING_ENGINE,
 		);
 		// Nothing an open asks for sends a required open elsewhere: a window it cannot show fails when it is shown.
-		expect(resolveBrowserKind({ ...required, headed: true }, session(), env).kind).toBe("webkit");
+		expect((await resolveBrowserKind({ ...REQUIRED, headed: true }, session(), env)).kind).toBe("webkit");
 	});
 
 	it("looks for the platform's executable name in an engine directory and takes a file path as given", async () => {
 		const windowsEngine = path.join(root, "windows-engine");
 		const windowsHost = path.join(windowsEngine, "ABHost.exe");
-		await Bun.write(windowsHost, "");
-		await fs.chmod(windowsHost, 0o755);
+		const posixEngine = path.join(root, "posix-engine");
+		const posixHost = path.join(posixEngine, "ABHost");
+		for (const file of [windowsHost, posixHost]) {
+			await Bun.write(file, "");
+			await fs.chmod(file, 0o755);
+		}
 		const inDirectory = { PI_BROWSER_WEBKIT_PATH: windowsEngine };
 		expect(resolveWebKitKind(null, inDirectory, "win32")).toEqual({ kind: "webkit", path: windowsHost });
 		// The same directory holds no host for another platform, and a POSIX engine directory none for Windows.
 		expect(resolveWebKitKind(null, inDirectory, "linux")).toBeNull();
-		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: engineDir }, "win32")).toBeNull();
+		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: posixEngine }, "win32")).toBeNull();
 		// A file is the executable whatever it is called and whatever the platform.
 		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: windowsHost }, "linux")).toEqual({
 			kind: "webkit",
 			path: windowsHost,
 		});
-		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: executable }, "win32")).toEqual({
+		expect(resolveWebKitKind(null, { PI_BROWSER_WEBKIT_PATH: posixHost }, "win32")).toEqual({
 			kind: "webkit",
-			path: executable,
+			path: posixHost,
 		});
 	});
 
-	it("stays behind explicit app options, the relay, a CDP URL, Tern and cmux", () => {
+	it("leaves an open without app to the relay or managed Chromium, never WebKit, Tern or cmux", async () => {
 		const env = { PI_BROWSER_WEBKIT_PATH: engineDir };
 		const pane = { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "42" };
-		expect(resolveBrowserKind({ action: "open", app: "http://127.0.0.1:9222" }, session(), env).kind).toBe(
-			"connected",
+		expect((await resolveBrowserKind({ action: "open" }, session({ "browser.relay": true }), env)).kind).toBe(
+			"relay",
 		);
-		expect(resolveBrowserKind({ action: "open", app: "/usr/bin/chromium" }, session(), env).kind).toBe("spawned");
-		expect(resolveBrowserKind({ action: "open" }, session({ "browser.relay": true }), env).kind).toBe("relay");
+		expect(await resolveBrowserKind({ action: "open" }, session(), { ...env, ...pane })).toMatchObject(MANAGED);
 		expect(
-			resolveBrowserKind({ action: "open" }, session({ "browser.cdpUrl": "http://127.0.0.1:9333" }), env).kind,
-		).toBe("connected");
-		expect(resolveBrowserKind({ action: "open" }, session(), { ...env, ...pane }).kind).toBe("tern");
-		expect(
-			resolveBrowserKind({ action: "open" }, session(), { ...env, CMUX_SOCKET_PATH: "/tmp/cmux.sock" }).kind,
-		).toBe("cmux");
-		// Opting out of Tern lands on omp's own browser, which is now WebKit.
-		expect(resolveBrowserKind({ action: "open", app: "own" }, session(), { ...env, ...pane }).kind).toBe("webkit");
+			await resolveBrowserKind({ action: "open" }, session(), { ...env, CMUX_SOCKET_PATH: "/tmp/cmux.sock" }),
+		).toMatchObject(MANAGED);
+		expect(await resolveBrowserKind({ action: "open", app: "own" }, session(), { ...env, ...pane })).toMatchObject(
+			MANAGED,
+		);
 	});
 });

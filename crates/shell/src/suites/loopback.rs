@@ -17,8 +17,8 @@ use std::{
 
 use async_trait::async_trait;
 use bstr::BString;
-use parking_lot::Mutex;
 use omp_vfs::{FileHandle, FileSystem, FileType, Metadata, OpenOptions, Permissions, ReadDir};
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -291,6 +291,9 @@ async fn children_inherit_exports_only_and_change_nothing() {
 	let dir = tempfile::tempdir().unwrap();
 	std::fs::create_dir(dir.path().join("sub")).unwrap();
 	let mut s = engine_session(dir.path());
+	// The cases expect `x`, `z`, `w`, `CDPATH` and the functions `g` and `a`
+	// unset; the host may export any of them.
+	out(&mut s, "unset x z w CDPATH; unset -f g a").await;
 	let cwd = dir.path().display();
 	for (command, expected) in [
 		("x=1; export y=2; z=3 bash -c 'echo \"${x-unset} $y $z\"'", "unset 2 3\n".to_owned()),

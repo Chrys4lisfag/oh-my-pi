@@ -249,13 +249,12 @@ describe("committed compaction lifecycle", () => {
 		const ctx = {
 			session,
 			sessionManager: session.sessionManager,
-			editor: { setText: () => {} },
+			composer: { setText: () => {} },
 			renderInitialMessages: async () => {
 				rendered.push(structuredClone(session.messages));
 			},
 			showStatus: (text: string) => statuses.push(text),
 			showError: (text: string) => errors.push(text),
-			ui: { requestRender: () => {} },
 		} as unknown as InteractiveModeContext;
 		expect(await executeBuiltinSlashCommand("/compact-merge 40", { ctx })).toBe(true);
 		expect(errors).toHaveLength(1);

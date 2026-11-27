@@ -14,7 +14,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { initTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -49,7 +49,7 @@ describe("describeFallbackReason", () => {
 
 describe("session emits the triggering error", () => {
 	it("carries the provider error on the applied event", async () => {
-		await initTheme(false);
+		initTheme();
 		const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallback = getBundledModel("google", "gemini-2.5-flash");
 		if (!primary || !fallback) throw new Error("Expected bundled fallback models");

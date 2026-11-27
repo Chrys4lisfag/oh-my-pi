@@ -47,7 +47,7 @@ afterEach(async () => {
 
 async function useFakeHost(mode?: FakeHostMode): Promise<FakeHost> {
 	fake = await createFakeHost(mode);
-	process.env.PI_BROWSER_WEBKIT_PATH = fake.dir;
+	process.env.PI_BROWSER_WEBKIT_PATH = fake.executable;
 	return fake;
 }
 
@@ -62,6 +62,9 @@ function makeSession(sessionId: string): ToolSession {
 	};
 }
 
+/** WebKit takes only an open that names it: `app: "webkit"`. */
+const WEBKIT = { app: "webkit" } as const;
+
 async function open(session: ToolSession, name: string, extra: Record<string, unknown> = {}): Promise<string> {
 	opened.push(name);
 	const result = await createBrowserPrelude(session).invoke(
@@ -75,7 +78,7 @@ async function open(session: ToolSession, name: string, extra: Record<string, un
 function stubChromium() {
 	const chromium = {
 		key: "headless:1::",
-		kind: { kind: "headless", headless: true },
+		kind: { kind: "headless", headless: false, globalState: true },
 		refCount: 0,
 		browser: { connected: false },
 		wsEndpoint: "ws://127.0.0.1/devtools/browser/stub",
@@ -84,6 +87,8 @@ function stubChromium() {
 	const acquireBrowser = registry.acquireBrowser;
 	const acquireTab = supervisor.acquireTab;
 	const preflight = spyOn(launch, "ensureChromiumExecutable").mockResolvedValue("/stub/chromium");
+	// Managed opens are headed: the stand-in tab has no window to bring forward.
+	spyOn(supervisor, "showManagedTab").mockResolvedValue(undefined);
 	spyOn(registry, "acquireBrowser").mockImplementation(async (kind, opts) =>
 		kind.kind === "headless" ? chromium : await acquireBrowser(kind, opts),
 	);
@@ -106,12 +111,12 @@ describe("browser.open on omp's WebKit host", () => {
 	it("opens each tab as one block of a single host and seeds its identity once, per session", async () => {
 		const host = await useFakeHost();
 		const sessionA = makeSession("session-a");
-		const text = await open(sessionA, "wk-a1");
+		const text = await open(sessionA, "wk-a1", WEBKIT);
 		expect(text).toStartWith('Opened tab "wk-a1" on omp\'s headless WebKit browser');
 		// The host reports its views as not shown; that is not the Tern "not on screen" situation.
 		expect(text).not.toContain("Not on screen");
-		await open(sessionA, "wk-a2");
-		await open(makeSession("session-b"), "wk-b");
+		await open(sessionA, "wk-a2", WEBKIT);
+		await open(makeSession("session-b"), "wk-b", WEBKIT);
 
 		const requests = await host.requests();
 		const opens = requests.filter(request => request.op === "open");
@@ -136,28 +141,38 @@ describe("browser.open on omp's WebKit host", () => {
 		expect(isProcessAlive(pid)).toBe(false);
 	});
 
+	it("opens managed Chromium for an open without app and never starts the installed host", async () => {
+		const host = await useFakeHost();
+		const preflight = stubChromium();
+		const text = await open(makeSession("session-managed"), "wk-managed");
+		expect(text).toStartWith('Opened tab "wk-managed" on Chromium (visible, global state)');
+		expect(preflight).toHaveBeenCalledTimes(1);
+		expect(await host.requests()).toEqual([]);
+	});
+
 	it.each([
 		["the host cannot start", "exit-on-hello", "exited with code 3"],
 		["the host cannot open its first tab", "fail-open", "no display to create a view on"],
-	] as const)("falls back to Chromium, naming the reason, when %s", async (_case, mode, reason) => {
+	] as const)("fails the open instead of opening Chromium when %s", async (_case, mode, reason) => {
 		const host = await useFakeHost(mode);
 		const preflight = stubChromium();
-		const text = await open(makeSession("session-fallback"), "wk-fallback");
-		expect(text).toStartWith('Opened tab "wk-fallback" on omp\'s headless Chromium');
-		expect(text).toContain("opened Chromium instead");
-		expect(text).toContain(reason);
+		const failure = await open(makeSession("session-unavailable"), "wk-unavailable", WEBKIT).catch(
+			(error: unknown) => error,
+		);
+		expect(String(failure)).toContain(reason);
 		// The driver is shared with Tern; nothing a WebKit tab reports may call the backend Tern.
-		expect(text).not.toContain("Tern");
-		expect(preflight).toHaveBeenCalledTimes(1);
-		// The unusable host is not left running behind the Chromium tab.
+		expect(String(failure)).not.toContain("Tern");
+		expect(preflight).not.toHaveBeenCalled();
+		expect(supervisor.getTab("wk-unavailable")).toBeUndefined();
+		// The unusable host is not left running.
 		expect(isProcessAlive(await host.pid())).toBe(false);
 	});
 
 	it("enables file access on every tab before its page loads", async () => {
 		const host = await useFakeHost();
 		const session = makeSession("session-files");
-		await open(session, "wk-a", { url: "file:///tmp/a.html" });
-		await open(session, "wk-b", { url: "file:///tmp/b.html" });
+		await open(session, "wk-a", { ...WEBKIT, url: "file:///tmp/a.html" });
+		await open(session, "wk-b", { ...WEBKIT, url: "file:///tmp/b.html" });
 
 		const requests = await host.requests();
 		const switches = requests.filter(request => request.op === "fileAccess");
@@ -174,7 +189,7 @@ describe("browser.open on omp's WebKit host", () => {
 	it("fails an open that requires WebKit instead of opening Chromium, naming WebKit as the backend", async () => {
 		await useFakeHost("fail-open");
 		const preflight = stubChromium();
-		const failure = await open(makeSession("session-required"), "wk-required", { app: "webkit" }).catch(
+		const failure = await open(makeSession("session-required"), "wk-required", WEBKIT).catch(
 			(error: unknown) => error,
 		);
 		expect(String(failure)).toContain("WebKit browser open failed (failed): no display to create a view on");
@@ -185,7 +200,7 @@ describe("browser.open on omp's WebKit host", () => {
 
 	it("names WebKit, not Tern, in what a tab's failing op and unsupported helper report", async () => {
 		await useFakeHost();
-		await open(makeSession("session-product"), "wk-product");
+		await open(makeSession("session-product"), "wk-product", WEBKIT);
 		const tab = supervisor.getTab("wk-product");
 		if (tab?.backend !== "webkit") throw new Error("expected a WebKit tab");
 
@@ -201,37 +216,31 @@ describe("browser.open on omp's WebKit host", () => {
 		}
 	});
 
-	it("opens omp's WebKit browser when Tern, chosen automatically, cannot show one", async () => {
+	it('keeps opens in a Tern pane off Tern: app: "webkit" opens the host, no app opens managed Chromium', async () => {
 		const host = await useFakeHost();
+		const preflight = stubChromium();
 		// A Tern pane whose daemon is gone.
 		process.env.TERN_PANE_SOCKET = `${host.dir}/no-tern.sock`;
 		process.env.TERN_PANE = "3";
-		const text = await open(makeSession("session-tern"), "wk-after-tern");
-		expect(text).toStartWith('Opened tab "wk-after-tern" on omp\'s headless WebKit browser');
-		expect(text).toContain("Tern cannot show a browser here");
-		expect(text).toContain("opened omp's WebKit browser instead");
-	});
-
-	it("goes on to Chromium when neither Tern nor the WebKit host can open the tab", async () => {
-		const host = await useFakeHost("exit-on-hello");
-		stubChromium();
-		process.env.TERN_PANE_SOCKET = `${host.dir}/no-tern.sock`;
-		process.env.TERN_PANE = "3";
-		const text = await open(makeSession("session-chain"), "wk-chain");
-		expect(text).toStartWith('Opened tab "wk-chain" on omp\'s headless Chromium');
-		// Both notes say where the tab ended up, not where the first fallback meant to go.
-		expect(text).toMatch(/Tern cannot show a browser here \(.*\); opened Chromium instead/);
-		expect(text).toMatch(
-			/omp's WebKit browser could not take this open \(.*exited with code 3.*\); opened Chromium instead/,
+		const session = makeSession("session-tern");
+		const text = await open(session, "wk-in-tern", WEBKIT);
+		expect(text).toStartWith('Opened tab "wk-in-tern" on omp\'s headless WebKit browser');
+		expect(text).not.toContain("Tern");
+		expect(await open(session, "chromium-in-tern")).toStartWith(
+			'Opened tab "chromium-in-tern" on Chromium (visible, global state)',
 		);
+		expect(preflight).toHaveBeenCalledTimes(1);
+		// Only the WebKit open reached the host.
+		expect((await host.requests()).filter(request => request.op === "open")).toHaveLength(1);
 	});
 
 	it("reports a failed navigation as the page's failure instead of switching browsers", async () => {
 		await useFakeHost("fail-navigation");
 		const preflight = stubChromium();
-		const failure = await open(makeSession("session-nav"), "wk-nav", { url: "https://nowhere.invalid/" }).catch(
-			(error: unknown) => error,
-		);
+		const failure = await open(makeSession("session-nav"), "wk-nav", {
+			...WEBKIT,
+			url: "https://nowhere.invalid/",
+		}).catch((error: unknown) => error);
 		expect(String(failure)).toContain("host not found");
 		expect(preflight).not.toHaveBeenCalled();
 		expect(supervisor.getTab("wk-nav")).toBeUndefined();

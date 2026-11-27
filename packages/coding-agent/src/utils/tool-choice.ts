@@ -28,16 +28,16 @@ export function buildNamedToolChoice(toolName: string, model?: Model<Api>): Tool
 		return { type: "function", name: toolName };
 	}
 
-	if (model.api === "google-generative-ai" || model.api === "google-gemini-cli" || model.api === "google-vertex") {
+	if (model.api === "ollama-chat") {
+		return { type: "function", name: toolName };
+	}
+
+	if (model.api === "google-generative-ai" || model.api === "google-vertex") {
 		// Gemini API: emit ANY mode + allowedFunctionNames=[toolName].
 		// Bare "required" causes the constraint engine to compile a grammar over
 		// every declared function and fails with INVALID_ARGUMENT ("too many
 		// states for serving") on large MCP-aggregated tool catalogs.
 		return { type: "tool", name: toolName };
-	}
-
-	if (model.api === "ollama-chat") {
-		return "required";
 	}
 
 	return undefined;

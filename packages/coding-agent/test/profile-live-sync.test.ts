@@ -15,12 +15,11 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { StatusLineTestComponents } from "./helpers/status-line";
+import { initTheme } from "../src/ui/theme/service";
+import { disposeStatusLines, lineText, statusLine } from "./helpers/session-status-line";
 
 const PROVIDER = "anthropic";
 const INITIAL_MODEL_ID = "claude-sonnet-4-5";
@@ -39,19 +38,26 @@ describe("live profile synchronization", () => {
 	let session: AgentSession;
 	let requestedModels: string[];
 	let onProviderCall: (() => void) | undefined;
-	const statusLines = new StatusLineTestComponents();
 
+	/** The footer's model segment, read fresh from the session's current state. */
 	function renderModel(): string {
-		const footer = statusLines.track(
-			new StatusLineComponent(session, {
-				...statusLineHost,
-				getSettings: () => ({ preset: "custom", leftSegments: ["model"], rightSegments: [], sessionAccent: false }),
-				getSettingsRevision: () => peer.revision,
-				gitEnabled: () => false,
-				codexResetFireworksEnabled: () => false,
+		// The global settings stay unset here (the session reads `peer`): give the bar its layout directly.
+		const mocks = [
+			vi.spyOn(statusLineHost, "getSettings").mockReturnValue({
+				preset: "custom",
+				leftSegments: ["model"],
+				rightSegments: [],
+				sessionAccent: false,
 			}),
-		);
-		return stripVTControlCharacters(footer.getTopBorder(180).content);
+			vi.spyOn(statusLineHost, "getSettingsRevision").mockImplementation(() => peer.revision),
+			vi.spyOn(statusLineHost, "gitEnabled").mockReturnValue(false),
+			vi.spyOn(statusLineHost, "codexResetFireworksEnabled").mockReturnValue(false),
+		];
+		try {
+			return stripVTControlCharacters(lineText(statusLine(session), 180));
+		} finally {
+			for (const mock of mocks) mock.mockRestore();
+		}
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
@@ -64,7 +70,7 @@ describe("live profile synchronization", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		await initTheme();
+		initTheme();
 		tempDir = TempDir.createSync("@pi-profile-live-sync-");
 		writer = await Settings.loadIsolated({ cwd: tempDir.path(), agentDir: tempDir.path() });
 		writer.setProfileItem("selected", {
@@ -117,7 +123,7 @@ describe("live profile synchronization", () => {
 
 	afterEach(async () => {
 		vi.useRealTimers();
-		statusLines.dispose();
+		disposeStatusLines();
 		if (session) await session.dispose();
 		resetSettingsForTest();
 		AgentStorage.close();
@@ -229,7 +235,7 @@ describe("live profile synchronization", () => {
 		const ctx = {
 			settings: peer,
 			session,
-			statusLine: { invalidate: () => {} },
+			statusLine: { refresh: () => {} },
 			updateEditorBorderColor: () => {},
 			showStatus: () => {},
 			showWarning: (message: string) => warnings.push(message),

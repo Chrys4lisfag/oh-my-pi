@@ -258,7 +258,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 						thinkingLevel: undefined,
 					},
 					`${active.provider}/${active.id}`,
-					{ apiKey: "test-key" },
+					{ apiKey: "test-key", cause: { trigger: "request-error" } },
 				),
 			).toBe(true);
 			await recovery.onAssistantSettledSuccessfully({ ...makeMessage([], active), stopReason: "stop" });
@@ -273,7 +273,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 						thinkingLevel: undefined,
 					},
 					`${active.provider}/${active.id}`,
-					{ apiKey: "test-key" },
+					{ apiKey: "test-key", cause: { trigger: "request-error" } },
 				),
 			).toBe(true);
 			now += 6 * 60_000 - 1;
@@ -317,6 +317,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				expect(
 					await recovery.applyRetryFallbackCandidate(primarySelector, wrappedPrimary, fallbackSelector, {
 						apiKey: "test-key",
+						cause: { trigger: "request-error" },
 					}),
 				).toBe(false);
 				expect(setModel).not.toHaveBeenCalled();
@@ -424,7 +425,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				thinkingLevel: undefined,
 			},
 			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal },
+			{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
 		);
 
 		await fallbackApplied.promise;
@@ -475,7 +476,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				thinkingLevel: undefined,
 			},
 			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key" },
+			{ pinFallback: true, apiKey: "test-key", cause: { trigger: "request-error" } },
 		);
 
 		await fallbackApplied.promise;
@@ -521,7 +522,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				thinkingLevel: undefined,
 			},
 			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal },
+			{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
 		);
 
 		await eventStarted.promise;
@@ -1914,5 +1915,21 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			]);
 			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(withOutput)).toBe(false);
 		});
+	});
+
+	it("does not inherit the main session's active fallback role for an explicitly unpinned owner (#15101)", () => {
+		const selector = `${model.provider}/${model.id}`;
+		const recovery = new TurnRecovery(
+			createHost(model, modelRegistry, {
+				// The model is a `default` chain entry: an inherited pin is honored only while it belongs.
+				fallbackChains: { default: ["openai/gpt-4o", selector], advisor: ["openai/gpt-4o-mini"] },
+				modelRoles: { advisor: selector },
+			}),
+			{ initialRetryFallback: { role: "default", originalSelector: selector, originalThinkingLevel: undefined } },
+		);
+		expect(recovery.retryFallbackChainKeys(selector, model, { pinnedRole: undefined, roleHint: "advisor" })).toEqual([
+			"advisor",
+		]);
+		expect(recovery.retryFallbackChainKeys(selector, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
 	});
 });

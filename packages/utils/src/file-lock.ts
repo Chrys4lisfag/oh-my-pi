@@ -1,8 +1,11 @@
 /**
  * Cross-process advisory lock for packages that serialize access to an
- * on-disk resource. New native addons provide process-owned OS locks. Every
- * process also takes a SQLite transaction lock, which is the compatibility
- * namespace when an older loaded addon does not export `FileLock`.
+ * on-disk resource. New native addons provide process-owned OS locks released
+ * automatically on exit: Windows uses named mutexes, Linux an
+ * open-file-description lock on `${filePath}.lock`, and other Unix platforms
+ * `flock(2)` on it. Every process also takes a SQLite transaction lock, which
+ * is the compatibility namespace when an older loaded addon does not export
+ * `FileLock`.
  */
 import { Database } from "bun:sqlite";
 import * as path from "node:path";

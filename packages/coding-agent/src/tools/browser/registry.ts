@@ -1,10 +1,17 @@
 import * as path from "node:path";
 import { isCompiledBinary, logger, untilAborted, workerHostEntry } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
-import type { Browser, CDPSession } from "puppeteer-core";
+import type { Browser } from "puppeteer-core";
 import { ToolAbortError } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { findFreeCdpPort, findReusableCdp, gracefulKillTreeOnce, resolveSpawnArgs, waitForCdp } from "./attach";
+import { ToolError } from "../tool-errors";
+import {
+	buildSpawnArgs,
+	findFreeCdpPort,
+	findReusableCdp,
+	gracefulKillTreeOnce,
+	normalizeAppArgs,
+	waitForCdp,
+} from "./attach";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
@@ -15,29 +22,29 @@ import {
 	launchHeadlessBrowser,
 	loadPuppeteer,
 	removeUserDataDir,
-	type UserAgentOverride,
+	type StealthState,
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
-import { ensureRelayDaemon, isLoopbackRelayUrl, restartRelayDaemon } from "./relay/daemon";
 import type { RelayKind } from "./relay/kind";
-import { UPDATE_RELAY_EXTENSION, waitForRelayExtension } from "./relay/probe";
+import { requestRelayRestart, UPDATE_RELAY_EXTENSION, waitForRelayExtension } from "./relay/probe";
 import { ensureSharedBrowser } from "./shared-daemon";
 import type { TernKind } from "./tern/kind";
 import { TernSocketClient } from "./tern/wire";
+import type { UnitLease } from "./unit-lease";
 import { WebKitHost } from "./webkit/host";
 import type { WebKitKind } from "./webkit/kind";
 
 export type PuppeteerBrowserKind =
 	| {
-		kind: "headless";
-		headless: boolean;
-		/** Share a persistent OMP-owned Chromium profile across projects and sessions. */
-		globalState?: boolean;
-		/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
-		insecure?: boolean;
-		/** Process-local file access launch flag, unsupported by an already-running shared browser. */
-		allowFileAccess?: boolean;
-	}
+			kind: "headless";
+			headless: boolean;
+			/** Share a persistent OMP-owned Chromium profile across projects and sessions. */
+			globalState?: boolean;
+			/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
+			insecure?: boolean;
+			/** Process-local file access launch flag, unsupported by an already-running shared browser. */
+			allowFileAccess?: boolean;
+	  }
 	| { kind: "spawned"; path: string; args?: string[] }
 	| { kind: "connected"; cdpUrl: string }
 	| RelayKind;
@@ -62,10 +69,12 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	pid?: number;
 	/** OMP-owned temp Chromium profile directory removed on dispose (process-local headless launches). */
 	userDataDir?: string;
-	/** Broker daemon backing this handle; dispose disconnects instead of closing, kill routes to the broker. */
+	/** Daemon unit backing this handle; dispose disconnects instead of closing, kill routes to the daemon. */
 	sharedDaemon?: { name: string; projectDir: string; runtimeDir?: string };
+	/** Lease on the shared Chromium daemon unit this handle uses; released on dispose. */
+	daemonLease?: UnitLease;
 	subprocess?: Subprocess;
-	stealth: { browserSession: CDPSession | null; override: UserAgentOverride | null };
+	stealth: StealthState;
 }
 
 export interface CmuxBrowserHandle extends BrowserHandleCommon {
@@ -92,7 +101,7 @@ export type BrowserHandle = PuppeteerBrowserHandle | CmuxBrowserHandle | TernBro
 
 /**
  * Durable-ownership scope for a browser handle, or undefined when the handle is
- * not the broker-owned shared Chromium (project or machine-global; the only
+ * not the daemon-supervised shared Chromium (project or machine-global; the only
  * browser whose targets outlive their creating process and thus need
  * cross-process orphan reaping).
  */
@@ -129,7 +138,9 @@ export function browserKey(kind: BrowserKind): string {
 		case "connected":
 			return `connected:${kind.cdpUrl}`;
 		case "relay":
-			return `relay:${kind.cdpUrl}`;
+			return kind.windowsInstance === undefined
+				? `relay:${kind.cdpUrl}`
+				: `relay-windows:${kind.cdpUrl}:${kind.windowsInstance}`;
 		case "cmux":
 			return `cmux:${kind.socketPath}`;
 		case "tern":
@@ -143,8 +154,8 @@ export interface AcquireBrowserOptions {
 	cwd: string;
 	viewport?: { width: number; height: number; deviceScaleFactor?: number };
 	signal?: AbortSignal;
-	/** Start, or replace an outdated, loopback relay daemon when a relay is not serving. Default true. */
-	startRelay?: boolean;
+	/** Ask a relay served by an older omp to restart from the installed one. Default true. */
+	restartRelay?: boolean;
 }
 
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
@@ -153,9 +164,9 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 			"browser.open({ allow_file_access:true }) requires a process-local Chromium launch and cannot be applied to the shared browser.",
 		);
 	}
-	if (kind.kind === "spawned") kind = { ...kind, args: resolveSpawnArgs(kind.path, kind.args, opts.cwd) };
+	if (kind.kind === "spawned") kind = { ...kind, args: normalizeAppArgs(kind.path, kind.args, opts.cwd) };
 	const key = browserKey(kind);
-	for (; ;) {
+	for (;;) {
 		const existing = browsers.get(key);
 		if (existing) {
 			if ("client" in existing) return existing;
@@ -274,8 +285,8 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		};
 	}
 	if (kind.kind === "headless") {
-		// CLI hosts always use a broker. Global state requires one even in SDK
-		// hosts, where the broker resolves the package CLI worker entry itself.
+		// CLI hosts always use the omp daemon. Global state requires it even in SDK
+		// hosts, where the daemon client resolves the package CLI worker entry itself.
 		if (kind.globalState || isCompiledBinary() || workerHostEntry() !== null) {
 			return await openSharedHeadlessHandle(kind, opts);
 		}
@@ -315,56 +326,53 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		};
 	}
 	if (kind.kind === "relay") {
+		if (!kind.cdpUrl)
+			throw new ToolError(
+				"No local omp browser relay found. Open Chrome with the omp extension, or configure browser.relayUrl.",
+			);
 		const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
-		// Loopback relays are owned by a machine-global broker and auto-started
-		// on demand (the extension dials in on its own). Hosts without a CLI
-		// worker entry (bun test, SDK embedding) never spawn brokers. Remote
-		// relay URLs must already be serving.
-		const autoStart =
-			opts.startRelay !== false && isLoopbackRelayUrl(cdpUrl) && (isCompiledBinary() || workerHostEntry() !== null);
-		if (autoStart) {
-			await ensureRelayDaemon({ cdpUrl, signal: opts.signal });
+		// The omp extension's native host serves the relay while Chrome runs; nothing here starts it.
+		const { windowsInstance } = kind;
+		let outcome = await waitForRelayExtension(cdpUrl, opts.signal, { windowsInstance });
+		if (windowsInstance !== undefined && outcome !== "ready") {
+			const reason =
+				outcome === "unreachable"
+					? "the verified Windows relay did not answer from WSL"
+					: outcome === "no-extension"
+						? "the Windows relay has not heard from Chrome"
+						: "the Windows relay or Chrome extension is incompatible";
+			throw new ToolError(`Cannot connect to the Windows omp browser relay at ${cdpUrl}: ${reason}.`);
 		}
-		// The relay answers /json/version with 503 until its extension dials in;
-		// the wait fails fast when nothing serves the port or the server has
-		// already outlived the window an installed extension needs to connect.
-		let outcome = await waitForRelayExtension(cdpUrl, opts.signal);
-		// A broker-owned relay outlives omp upgrades; replace an incompatible one
-		// with this version's once, and a compatible older one only while no CDP
-		// client uses it. A manually started relay is left to its owner.
-		if (outcome === "outdated-relay" && autoStart && (await restartRelayDaemon({ cdpUrl, signal: opts.signal }))) {
-			outcome = await waitForRelayExtension(cdpUrl, opts.signal);
-		} else if (outcome === "idle-older-relay" && autoStart) {
-			// Probe again even when it was kept: another omp may have replaced it since.
-			await restartRelayDaemon({ cdpUrl, signal: opts.signal, idleOnly: true });
-			outcome = await waitForRelayExtension(cdpUrl, opts.signal);
+		// A host from an older omp keeps serving across upgrades. Restart an incompatible one from the installed omp,
+		// and a compatible older one only while no CDP client uses it; an older one that stays is still usable.
+		if ((outcome === "outdated-relay" || outcome === "idle-older-relay") && opts.restartRelay !== false) {
+			const idleOnly = outcome === "idle-older-relay";
+			if (await requestRelayRestart(cdpUrl, { idleOnly, signal: opts.signal }))
+				outcome = await waitForRelayExtension(cdpUrl, opts.signal, { restarted: true });
 		}
 		if (outcome === "unreachable") {
 			throw new ToolError(
-				`omp browser relay is not reachable at ${cdpUrl}. Start it with \`omp browser-relay\` (or check the endpoint), and make sure the OMP Browser Relay extension is loaded in Chrome.`,
+				`Nothing serves the omp browser relay at ${cdpUrl}: Chrome is not running with the omp extension. Open Chrome; if the extension is loaded, run \`omp browser-relay install\` to register its native host.`,
 			);
 		}
 		if (outcome === "no-extension") {
 			throw new ToolError(
-				`omp browser relay is serving at ${cdpUrl} but its extension never connected. Install it with \`omp browser-relay install\` and check the toolbar badge shows "on".`,
-			);
-		}
-		if (outcome === "extension-gone") {
-			throw new ToolError(
-				`omp browser relay is serving at ${cdpUrl} but its extension disconnected and has not come back. Open Chrome with the OMP Browser Relay extension and check the toolbar badge shows "on".`,
+				`The omp browser relay at ${cdpUrl} is up, but its browser never said hello. Reload the omp extension in Chrome.`,
 			);
 		}
 		if (outcome === "outdated-relay") {
 			throw new ToolError(
-				`The browser relay at ${cdpUrl} is out of date. Restart the relay under this OMP version, then retry.`,
+				`The browser relay at ${cdpUrl} comes from an older omp. Run \`omp browser-relay install\` with this omp, then reload the omp extension in Chrome.`,
 			);
 		}
 		if (outcome === "outdated-extension") {
-			throw new ToolError(`The OMP Browser Relay extension is out of date. ${UPDATE_RELAY_EXTENSION}`);
+			throw new ToolError(`The omp extension is out of date. ${UPDATE_RELAY_EXTENSION}`);
 		}
 		const puppeteer = await loadPuppeteer();
 		const browser = await connectPuppeteer(puppeteer, {
-			browserURL: cdpUrl,
+			...(windowsInstance === undefined
+				? { browserURL: cdpUrl }
+				: { browserWSEndpoint: `ws://${new URL(cdpUrl).host}/cdp` }),
 			defaultViewport: null,
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});
@@ -396,7 +404,8 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		pid = reused.pid;
 	} else {
 		const port = await findFreeCdpPort();
-		const launchArgs = [...appArgs, `--remote-debugging-port=${port}`];
+		const launchArgs = buildSpawnArgs(exe, appArgs);
+		launchArgs.push(`--remote-debugging-port=${port}`);
 		const child = Bun.spawn([exe, ...launchArgs], {
 			cwd: opts.cwd,
 			stdout: "ignore",
@@ -473,12 +482,13 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 	}
 	if (handle.kind.kind === "headless") {
 		if (handle.sharedDaemon) {
-			// The broker owns the Chromium; this process only drops its CDP
-			// connection. `kill` is scoped to spawned-app browsers — stopping the
-			// shared daemon here would tear down every other session's tabs. The
-			// daemon dies with the last omp client in the project (broker idle
-			// teardown), when its CDP endpoint stops answering after a failed tab
-			// cleanup (`stopSharedBrowserIfUnreachable`), or via an explicit stop
+			// The daemon owns the Chromium; this process only drops its CDP
+			// connection and its lease. `kill` is scoped to spawned-app browsers —
+			// stopping the shared unit here would tear down every other session's
+			// tabs. Chrome dies shortly after the last omp client in the project
+			// releases its lease (unit idle policy), when its CDP endpoint stops
+			// answering after a failed tab cleanup
+			// (`stopSharedBrowserIfUnreachable`), or via an explicit stop
 			// (`write proc://<name>/kill`).
 			if (handle.browser.connected) {
 				try {
@@ -487,6 +497,7 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 					logger.debug("Failed to disconnect from shared browser", { error: (err as Error).message });
 				}
 			}
+			await handle.daemonLease?.release();
 			return;
 		}
 		if (handle.browser.connected) {
@@ -507,6 +518,7 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 				logger.debug("Failed to disconnect from remote browser", { error: (err as Error).message });
 			}
 		}
+		await handle.daemonLease?.release();
 		return;
 	}
 	if (handle.browser.connected) {
@@ -523,9 +535,9 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 }
 
 /**
- * Attach to the project-shared broker-owned Chromium. Failures surface as
+ * Attach to the project-shared daemon-supervised Chromium. Failures surface as
  * `ToolError` — a CLI-host process never silently falls back to a private
- * Chromium, so a broken broker cannot quietly recreate per-process launch
+ * Chromium, so a broken daemon cannot quietly recreate per-process launch
  * storms.
  */
 async function openSharedHeadlessHandle(
@@ -533,6 +545,7 @@ async function openSharedHeadlessHandle(
 	opts: AcquireBrowserOptions,
 ): Promise<PuppeteerBrowserHandle> {
 	const vp = opts.viewport ?? DEFAULT_VIEWPORT;
+	let lease: UnitLease | undefined;
 	try {
 		const shared = await ensureSharedBrowser({
 			projectDir: opts.cwd,
@@ -541,15 +554,16 @@ async function openSharedHeadlessHandle(
 			viewport: vp,
 			signal: opts.signal,
 		});
+		lease = shared.lease;
 		const puppeteer = await loadPuppeteer();
 		const browser = await connectPuppeteer(puppeteer, {
 			browserWSEndpoint: shared.wsEndpoint,
 			defaultViewport: kind.headless
 				? {
-					width: vp.width,
-					height: vp.height,
-					deviceScaleFactor: vp.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
-				}
+						width: vp.width,
+						height: vp.height,
+						deviceScaleFactor: vp.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
+					}
 				: null,
 			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 		});
@@ -568,10 +582,12 @@ async function openSharedHeadlessHandle(
 			wsEndpoint: shared.wsEndpoint,
 			pid: shared.pid,
 			sharedDaemon: { name: shared.daemonName, projectDir: shared.projectDir, runtimeDir: shared.runtimeDir },
+			daemonLease: shared.lease,
 			refCount: 0,
 			stealth: { browserSession: null, override: null },
 		};
 	} catch (err) {
+		await lease?.release();
 		if (err instanceof ToolAbortError || err instanceof ToolError) throw err;
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser open aborted");
 		throw new ToolError(`Shared browser attach failed: ${err instanceof Error ? err.message : String(err)}`);

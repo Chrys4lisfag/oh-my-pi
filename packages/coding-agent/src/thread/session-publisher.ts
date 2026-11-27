@@ -83,6 +83,7 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
+		hasPendingWake: read.hasPendingWake(session),
 		ircQueuedFrom: session.queuedIrcSenders(),
 		isPaused: read.isPaused(session),
 		streamMessage: read.streamMessage(session),
@@ -222,7 +223,7 @@ export class SessionPublisher {
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
-	readonly #unsubscribeIrcWakeHolds: () => void;
+	readonly #unsubscribeWakeState: () => void;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -253,8 +254,8 @@ export class SessionPublisher {
 		session.agent.queuedMessageGate = this.#gate;
 		this.#unsubscribe = session.subscribe(event => this.#onEvent(event));
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
-		// `ircWakesPending` gates main's idle parking and changes without an event.
-		this.#unsubscribeIrcWakeHolds = session.subscribeIrcWakeHolds(() => this.schedule());
+		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
+		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
 		session.addDisposer(() => this.close());
 	}
 
@@ -301,7 +302,7 @@ export class SessionPublisher {
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
-		this.#unsubscribeIrcWakeHolds();
+		this.#unsubscribeWakeState();
 		this.#bridge.remote.notify("closed", this.#key);
 	}
 
@@ -559,6 +560,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	applyAgentModelChange: (publisher, change) => settle(publisher, publisher.session.applyAgentModelChange(change)),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	setForbiddenProviders: async (publisher, providers) =>
 		settle(publisher, publisher.session.setForbiddenProviders(providers)),

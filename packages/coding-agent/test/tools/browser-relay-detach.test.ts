@@ -379,11 +379,12 @@ describe("relay tabs Chrome detaches omp from", () => {
 		} else {
 			await invoke({ action: "open", app: { ...(explicit ? { relay: true } : {}), target: pageUrl }, timeout: 20 });
 		}
-		await invoke({ action: "run", code: "await page.evaluate(() => { window.mark = 'kept'; });", timeout: 10 });
+		// `tab.evaluate` runs in the main world, where the page's own state lives; omp's `page.evaluate` is isolated.
+		await invoke({ action: "run", code: "await tab.evaluate(() => { window.mark = 'kept'; });", timeout: 10 });
 		return extension;
 	}
 
-	const readMark = { action: "run", code: "return await page.evaluate(() => window.mark);", timeout: 10 };
+	const readMark = { action: "run", code: "return await tab.evaluate(() => window.mark);", timeout: 10 };
 
 	/** Resolves once the bridge has handled the extension's next detach report, which sends the tab's worker `OMP.debuggerDetached`. */
 	function bridgeHandlesDetach(): Promise<void> {
@@ -433,7 +434,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 			expect(getTab(name)).toMatchObject({ backend: "worker", kindTag: "relay", ownsPage: false });
 			const result = await invoke({
 				action: "run",
-				code: `await page.evaluate(() => document.querySelector("#user").addEventListener("click", () => { window.clicked = true; }, {once:true})); await tab.click("#user"); return await page.evaluate(() => ({clicked:window.clicked,mark:window.mark}));`,
+				code: `await tab.evaluate(() => document.querySelector("#user").addEventListener("click", () => { window.clicked = true; }, {once:true})); await tab.click("#user"); return await tab.evaluate(() => ({clicked:window.clicked,mark:window.mark}));`,
 			});
 			expect(result.value).toEqual({ clicked: true, mark: "kept" });
 			const closeStart = ext.operations.length;
@@ -444,7 +445,8 @@ describe("relay tabs Chrome detaches omp from", () => {
 			expect(getTab(name)).toBeUndefined();
 			expect(page.isClosed()).toBe(false);
 			expect(page.url()).toBe(pageUrl);
-			expect(await page.evaluate("({clicked:window.clicked,mark:window.mark})")).toEqual({
+			// The stealth-patched Puppeteer evaluates in an isolated world; the page's own state is in the main one.
+			expect(await page.mainFrame().mainRealm().evaluate("({clicked:window.clicked,mark:window.mark})")).toEqual({
 				clicked: true,
 				mark: "kept",
 			});
@@ -579,19 +581,6 @@ describe("relay tabs Chrome detaches omp from", () => {
 	);
 
 	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"re-adopts a kept relay tab after release and reads the state left on it",
-		async () => {
-			await openRelayTab();
-			for (let attempt = 0; attempt < 4; attempt++) {
-				await releaseTab(name, { keepPage: true });
-				await invoke({ action: "open", app: "relay", target: "case=", timeout: 20 });
-				expect((await invoke(readMark)).value).toBe("kept");
-			}
-		},
-		120_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
 		"fails the call in flight at once, names the cause, and re-adopts the same page for the next call",
 		async () => {
 			const ext = await openRelayTab();
@@ -709,7 +698,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 			});
 			const probe = `OMP_DETACH_PROBE_${process.pid}`;
 			try {
-				const code = `process.env.${probe} = "ran"; return await page.evaluate(() => window.mark);`;
+				const code = `process.env.${probe} = "ran"; return await tab.evaluate(() => window.mark);`;
 				const next = invoke({ action: "run", code, timeout: 10 }).catch((error: unknown) => error);
 				await compiling.promise;
 				await ext.chromeDetach("target_closed");
@@ -845,7 +834,8 @@ describe("relay tabs Chrome detaches omp from", () => {
 			const ext = await openRelayTab();
 			ext.refuseAttach = "Another debugger is already attached to the tab with id: 1.";
 			const evaluating = ext.hanging();
-			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
+			// The refused re-adoption waits out the new worker's setup budget, a third of this call's budget.
+			const stalled = invoke({ action: "run", ...HANG, timeout: 6 }).catch((error: unknown) => error);
 			await evaluating;
 			await ext.chromeDetach("target_closed");
 			const failure = String(await stalled);

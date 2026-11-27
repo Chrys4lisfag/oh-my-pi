@@ -13,8 +13,8 @@ import {
 	generateHandoffFromContext,
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { logger, Snowflake } from "@oh-my-pi/pi-utils";
+import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { obfuscateProviderContext } from "../secrets/message-transform";
@@ -22,7 +22,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { journalCompletion } from "./model-usage-journal";
 import type { SessionManager } from "./session-manager";
 
-import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
+import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "./context-settings";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -33,12 +33,21 @@ function throwIfHandoffAborted(signal: AbortSignal): void {
 	if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
 }
 
+/** A fired deadline is a failure, not a cancel, so automatic maintenance moves on to its next method. */
+function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSeconds: number): void {
+	if (deadline?.aborted) {
+		throw new Error(`Handoff timed out after ${timeoutSeconds}s (compaction.handoffTimeoutSeconds)`);
+	}
+}
+
 /** Request snapshot and cancellation owned by the compaction pass. */
 export interface HandoffGenerationOptions {
 	model: Model;
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
+	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
+	onAttempt?: (message: AssistantMessage) => void;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -79,10 +88,15 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal, messages, autoTriggered }: HandoffGenerationOptions,
+		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
+		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
+		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
+		// Every request step observes the deadline; cancellation checks keep reading
+		// `cancelSignal` so only the caller's abort reports as a cancel.
+		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		try {
-			throwIfHandoffAborted(signal);
+			throwIfHandoffAborted(cancelSignal);
 
 			// Build the handoff request through the SAME pipeline a live turn uses
 			// (`runEphemeralTurn` / `/btw` share it) so the oneshot reads the
@@ -108,7 +122,11 @@ export class SessionHandoff {
 					timestamp: Date.now(),
 				},
 			];
-			const journal = journalCompletion(this.#host.sessionManager, { purpose: "handoff", usageOnly: true });
+			// Every handoff document is committed as a compaction entry.
+			const journal = journalCompletion(this.#host.sessionManager, {
+				purpose: "compaction:handoff",
+				usageOnly: true,
+			});
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
@@ -118,6 +136,7 @@ export class SessionHandoff {
 			const handoffContext = await this.#host.agent.buildSideRequestContext(
 				handoffLlmMessages,
 				this.#host.baseSystemPrompt(),
+				signal,
 			);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
@@ -132,7 +151,7 @@ export class SessionHandoff {
 				},
 				model.provider,
 			);
-			throwIfHandoffAborted(signal);
+			throwIfHandoffAborted(cancelSignal);
 			const rawHandoffText = await generateHandoffFromContext(
 				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
 				model,
@@ -143,6 +162,7 @@ export class SessionHandoff {
 						const message = await stream.result();
 						// One call per provider attempt, so a retried or failed one is billed too.
 						journal?.(message);
+						onAttempt?.(message);
 						return message;
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
@@ -155,7 +175,9 @@ export class SessionHandoff {
 			);
 			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
 
-			throwIfHandoffAborted(signal);
+			throwIfHandoffAborted(cancelSignal);
+			// An aborted stream returns its partial text; never validate or commit it.
+			throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			const failure = !handoffText?.trim()
 				? "no content"
 				: !/^## Goal[ \t]*\r?$/m.test(handoffText)
@@ -191,10 +213,11 @@ export class SessionHandoff {
 				}
 			}
 
-			throwIfHandoffAborted(signal);
+			throwIfHandoffAborted(cancelSignal);
 			return handoffText;
 		} catch (error) {
-			throwIfHandoffAborted(signal);
+			throwIfHandoffAborted(cancelSignal);
+			throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			throw error;
 		}
 	}

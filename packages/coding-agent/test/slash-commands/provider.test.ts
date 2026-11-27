@@ -39,8 +39,7 @@ function harness(
 	const choices = [...(options.choices ?? [])];
 	const showHookSelector = vi.fn<InteractiveModeContext["showHookSelector"]>(async () => choices.shift());
 	const setText = vi.fn();
-	const invalidate = vi.fn();
-	const requestRender = vi.fn();
+	const refresh = vi.fn();
 	return {
 		session,
 		outputs,
@@ -49,8 +48,7 @@ function harness(
 		notifyConfigChanged,
 		showHookSelector,
 		setText,
-		invalidate,
-		requestRender,
+		refresh,
 		runtime: { session, settings, output, notifyConfigChanged } as unknown as SlashCommandRuntime,
 		tuiRuntime: {
 			ctx: {
@@ -59,9 +57,8 @@ function harness(
 				settings,
 				showStatus: output,
 				showHookSelector,
-				editor: { setText },
-				statusLine: { invalidate },
-				ui: { requestRender },
+				composer: { setText },
+				statusLine: { refresh },
 			} as unknown as InteractiveModeContext,
 		},
 	};
@@ -231,8 +228,7 @@ describe("/provider command", () => {
 		expect(h.showHookSelector.mock.calls[2]![2]).toMatchObject({ checkedIndices: [2], initialIndex: 2 });
 		expect(h.setForbiddenProviders.mock.calls).toEqual([[["openai"]]]);
 		expect(h.outputs[0]).toContain("Use /model");
-		expect(h.invalidate).toHaveBeenCalledTimes(1);
-		expect(h.requestRender).toHaveBeenCalledTimes(1);
+		expect(h.refresh).toHaveBeenCalledTimes(1);
 		expect(h.setText).toHaveBeenCalledWith("");
 		expect(h.settings.set).not.toHaveBeenCalled();
 	});
@@ -243,7 +239,7 @@ describe("/provider command", () => {
 			await executeBuiltinSlashCommand("/provider forbid", h.tuiRuntime);
 			expect(h.session.getForbiddenProviders()).toEqual(["anthropic"]);
 			expect(h.setForbiddenProviders).not.toHaveBeenCalled();
-			expect(h.invalidate).not.toHaveBeenCalled();
+			expect(h.refresh).not.toHaveBeenCalled();
 		}
 	});
 
