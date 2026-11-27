@@ -871,6 +871,25 @@ describe("openai-completions wire-quirk compat detection", () => {
 		).toBe(false);
 	});
 
+	it("folds user text into the preceding tool result for Gemini 4 models only", () => {
+		// Gemini 4 ends requests closing on user text after a function response with
+		// an empty MALFORMED_RESPONSE; Gemini 3.x does not.
+		expect(resolveModelPolicy(openrouterSpec({ id: "google/gemini-4-neon" })).compat.foldUserAfterToolResult).toBe(
+			true,
+		);
+		expect(
+			resolveModelPolicy(
+				responsesSpec({ provider: "custom", id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }),
+			).compat.foldUserAfterToolResult,
+		).toBe(true);
+		expect(resolveModelPolicy(openrouterSpec({ id: "google/gemini-4-argon" })).compat.foldUserAfterToolResult).toBe(
+			true,
+		);
+		expect(resolveModelPolicy(openrouterSpec({ id: "google/gemini-3.1-pro" })).compat.foldUserAfterToolResult).toBe(
+			false,
+		);
+	});
+
 	it("flags cumulative reasoning deltas for MiniMax provider or id", () => {
 		expect(resolveModelPolicy(completionsSpec({ provider: "minimax" })).compat.reasoningDeltasMayBeCumulative).toBe(
 			true,

@@ -208,6 +208,7 @@ describe("openai-completions compatibility", () => {
 			replayReasoningContent: false,
 			qwenPreserveThinking: false,
 			qwenTemplateReasoningEffort: false,
+			foldUserAfterToolResult: false,
 			requiresAssistantContentForToolCalls: false,
 			openRouterRouting: {},
 			vercelGatewayRouting: {},
