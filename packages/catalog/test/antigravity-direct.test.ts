@@ -55,6 +55,13 @@ describe("antigravity-direct thinking levels", () => {
 		expect(bundled("claude-sonnet-5-5").thinking?.defaultLevel).toBe(Effort.Medium);
 	});
 
+	// A turn begun by another model carries tool calls with no signature this
+	// backend issued; Gemini rejects the whole request unless they are marked.
+	it("marks unsigned tool calls so a mid-turn switch from another model is accepted", () => {
+		expect(bundled("gemini-4-neon").compat.requiresSkipThoughtSignature).toBe(true);
+		expect(bundled("claude-opus-5-5").compat.requiresSkipThoughtSignature).toBe(true);
+	});
+
 	it("reports plan-covered pricing rather than free", () => {
 		expect(getModelPricingStatus(bundled("gemini-4-neon"))).toBe("included");
 	});

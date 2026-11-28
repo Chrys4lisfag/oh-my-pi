@@ -105,4 +105,9 @@ provider "antigravity-direct" {
 	}
 	// agy echoes each tool call's id back on its result.
 	supports-function-part-id #true
+	// Gemini answers 400 "Function call is missing a thought_signature" when a
+	// call in the current turn is unsigned, which happens after switching to
+	// this provider mid-turn. The bypass sentinel is accepted on every family
+	// here, including Claude and GPT-OSS (checked 2026-11-28).
+	requires-skip-thought-signature #true
 }
