@@ -34,6 +34,7 @@ const BUILTIN_API_IDS = [
 	"gitlab-duo-agent",
 	"devin-agent",
 	"antigravity-acp",
+	"antigravity-direct",
 	"apple-foundation-models",
 ] as const satisfies readonly KnownApi[];
 

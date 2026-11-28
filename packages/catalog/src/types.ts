@@ -25,6 +25,7 @@ export type KnownApi =
 	| "gitlab-duo-agent"
 	| "devin-agent"
 	| "antigravity-acp"
+	| "antigravity-direct"
 	| "apple-foundation-models";
 export type Api = KnownApi | (string & {});
 
@@ -1468,7 +1469,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 			? BedrockCompat
 			: TApi extends "devin-agent"
 				? DevinCompat
-				: TApi extends "google-generative-ai" | "google-vertex"
+				: TApi extends "google-generative-ai" | "google-vertex" | "antigravity-direct"
 					? GoogleCompat
 					: TApi extends "ollama-chat"
 						? OllamaCompat
@@ -1487,7 +1488,7 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 					? ResolvedBedrockCompat
 					: TApi extends "devin-agent"
 						? ResolvedDevinCompat
-						: TApi extends "google-generative-ai" | "google-vertex"
+						: TApi extends "google-generative-ai" | "google-vertex" | "antigravity-direct"
 							? ResolvedGoogleCompat
 							: TApi extends "ollama-chat"
 								? ResolvedOllamaCompat
