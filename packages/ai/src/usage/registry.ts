@@ -1,7 +1,6 @@
 import type { Provider } from "../types";
 import type { CredentialRankingStrategy, UsageProvider } from "../usage";
 import { alibabaTokenPlanRankingStrategy, alibabaTokenPlanUsageProvider } from "./alibaba-token-plan";
-import { antigravityDirectUsageProvider } from "./antigravity-direct";
 import { charmHyperUsageProvider } from "./charm-hyper";
 import { claudeRankingStrategy, claudeUsageProvider } from "./claude";
 import { clinePassUsageProvider } from "./cline-pass";
@@ -29,7 +28,6 @@ export type RankingStrategyResolver = (provider: Provider) => CredentialRankingS
 /** Built-in usage providers, in probe order. */
 export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	alibabaTokenPlanUsageProvider,
-	antigravityDirectUsageProvider,
 	openaiCodexUsageProvider,
 	kimiUsageProvider,
 	kimiGlobalUsageProvider,

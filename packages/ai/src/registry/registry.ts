@@ -2,7 +2,6 @@ import type { KnownProvider } from "@oh-my-pi/pi-catalog";
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { AuthProviderId, LoginProviderId } from "@oh-my-pi/pi-catalog/compat/auth-ids";
 import { amazonBedrockTransport } from "./amazon-bedrock";
-import { antigravityDirectTransport } from "./antigravity-direct";
 import { bedrockMantleTransport } from "./bedrock-mantle";
 import { buildProviderDefinition, type ProviderTransport } from "./build";
 import { cloudflareAiGatewayTransport } from "./cloudflare-ai-gateway";
@@ -18,7 +17,6 @@ import type { ProviderDefinition } from "./types";
  */
 const TRANSPORTS: Record<string, ProviderTransport> = {
 	"amazon-bedrock": amazonBedrockTransport,
-	"antigravity-direct": antigravityDirectTransport,
 	"bedrock-mantle": bedrockMantleTransport,
 	"cloudflare-ai-gateway": cloudflareAiGatewayTransport,
 	kiro: kiroTransport,

@@ -397,39 +397,6 @@ export function devinModelManagerOptions(config: DevinModelManagerConfig = {}): 
 const devinDiscovery = once(() => import("../discovery/devin"));
 
 // ---------------------------------------------------------------------------
-// Antigravity (direct)
-// ---------------------------------------------------------------------------
-
-export interface AntigravityDirectModelManagerConfig {
-	/** Relay-aware fetch that already carries the account's credential. */
-	fetch?: FetchImpl;
-	authenticated?: boolean;
-}
-
-export function antigravityDirectModelManagerOptions(
-	config: AntigravityDirectModelManagerConfig = {},
-): ModelManagerOptions<"antigravity-direct"> {
-	// Only the relay can list models, and only the provider's own fetch reaches it.
-	const fetch = config.authenticated ? config.fetch : undefined;
-	return {
-		providerId: "antigravity-direct",
-		cacheProviderId: resolveModelCacheProviderId("antigravity-direct"),
-		staticModels: seedModels<"antigravity-direct">("antigravity-direct"),
-		...(fetch
-			? {
-					dynamicModelsAuthoritative: true,
-					fetchDynamicModels: async () => {
-						const { fetchAntigravityDirectModels } = await antigravityDirectDiscovery();
-						return fetchAntigravityDirectModels({ fetch });
-					},
-				}
-			: undefined),
-	};
-}
-
-const antigravityDirectDiscovery = once(() => import("../discovery/antigravity-direct"));
-
-// ---------------------------------------------------------------------------
 // Factory Droid
 // ---------------------------------------------------------------------------
 

@@ -15,7 +15,6 @@ export const CUSTOM_LOGIN_HOOKS: Record<string, Lazy<LoginHook>> = {
 	"devin-cli": () => import("../oauth/devin-cli").then(module => module.loginDevinCliHook),
 	"devin-windsurf": () => import("../oauth/devin-windsurf").then(module => module.loginDevinWindsurfHook),
 	"antigravity-cli": () => import("../oauth/antigravity-cli").then(module => module.loginAntigravityCli),
-	"antigravity-direct": () => import("../oauth/antigravity-direct").then(module => module.loginAntigravityDirect),
 	"kiro-login": () => import("../oauth/kiro").then(module => module.loginKiroHook),
 };
 export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
@@ -23,7 +22,6 @@ export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
 	cursor: () => import("../oauth/cursor").then(module => module.refreshCursorHook),
 	snowflake: () => import("../oauth/snowflake").then(module => module.refreshSnowflakeToken),
 	"antigravity-cli": () => import("../oauth/antigravity-cli").then(module => module.refreshAntigravityCli),
-	"antigravity-direct": () => import("../oauth/antigravity-direct").then(module => module.refreshAntigravityDirect),
 	"kiro-refresh": () => import("../oauth/kiro").then(module => module.refreshKiroHook),
 };
 export const CUSTOM_SIGN_OUT_HOOKS: Record<string, Lazy<SignOutHook>> = {};

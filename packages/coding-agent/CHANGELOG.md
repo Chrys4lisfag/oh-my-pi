@@ -4,7 +4,6 @@
 
 ### Added
 
-- Added `/login antigravity-direct` for using an Antigravity plan directly, without the Antigravity CLI installed; models, thinking levels and quota (`/usage`) come from the account.
 - Added configurable model-specific keyword filters that exclude matching skills from prompts, listings, direct skill access, and child autoloads without deleting skill files.
 - Added configured model-scoped MCP server exclusions across tool dispatch, Eval, mounted devices, instructions, and resource reads without disconnecting shared servers.
 - Added `/fallback clear` to restore the current session's primary model from an active retry fallback.

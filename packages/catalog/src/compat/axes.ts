@@ -757,7 +757,6 @@ export const API_COMPAT_RECORDS: Readonly<Record<string, readonly CompatRecordNa
 	"devin-agent": ["devin"],
 	"google-generative-ai": ["google"],
 	"google-vertex": ["google"],
-	"antigravity-direct": ["google"],
 };
 
 /** Axis assignments of one rule block, split by namespace and keyed by resolved field. */

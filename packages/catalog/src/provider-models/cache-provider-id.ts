@@ -325,8 +325,6 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// v4: rows cached before discovery dropped Fusion pairings and folded
 			// `-fast` lanes into `priorityLane` list 1000+ duplicate rows.
 			return "devin:models-v4";
-		case "antigravity-direct":
-			return "antigravity-direct:models-v1";
 		default:
 			return providerId;
 	}

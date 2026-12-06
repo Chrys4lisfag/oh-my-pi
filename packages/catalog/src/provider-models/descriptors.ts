@@ -89,7 +89,6 @@ import {
 	zhipuCodingPlanModelManagerOptions,
 } from "./openai-compat";
 import {
-	antigravityDirectModelManagerOptions,
 	cloudflareWorkersAiModelManagerOptions,
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
@@ -108,7 +107,6 @@ type ModelManagerFactory = (config: ModelManagerConfig) => ModelManagerOptions<A
 
 const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<KnownProvider, ModelManagerFactory>>> = {
 	abliteration: config => abliterationModelManagerOptions(config),
-	"antigravity-direct": config => antigravityDirectModelManagerOptions(config),
 	aiand: config => aiandModelManagerOptions(config),
 	aimlapi: config => aimlApiModelManagerOptions(config),
 	"alibaba-coding-plan": config => alibabaCodingPlanModelManagerOptions(config),

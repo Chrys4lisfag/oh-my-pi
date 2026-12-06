@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added the `antigravity-direct` provider (`/login antigravity-direct`): Gemini 4, Gemini 3.8 Flash, Claude 5.5 and GPT-OSS on your Antigravity plan, sent in the Antigravity CLI's own wire protocol with streaming, tool calls, live model listing and quota. Each model is one name (`gemini-4-neon`, `claude-opus-5-5`) and the thinking level picks the tier. Requests go through a small local relay (`agynative`, downloaded on first use and pinned by checksum, or `PI_AGYNATIVE_PATH`) so the connection to Google matches the CLI's below HTTP as well.
-
 ### Changed
 ### Fixed
 - Models flagged `foldUserAfterToolResult` now receive a user message that arrives right after a tool result inside that tool result, instead of as a separate turn

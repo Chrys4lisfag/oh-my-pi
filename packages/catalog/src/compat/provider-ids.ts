@@ -10,7 +10,6 @@ export type KnownProvider =
 	| "amazon-bedrock"
 	| "anthropic"
 	| "antigravity-cli"
-	| "antigravity-direct"
 	| "apple"
 	| "arkanecloud"
 	| "azure"

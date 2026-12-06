@@ -40,7 +40,6 @@ import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
 import type { AnthropicOptions } from "./providers/anthropic";
 import type { AntigravityCliOptions } from "./providers/antigravity-cli";
-import type { AntigravityDirectOptions } from "./providers/antigravity-direct";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
@@ -60,7 +59,6 @@ import { streamSynthetic } from "./providers/synthetic";
 import {
 	streamAnthropic,
 	streamAntigravityCli,
-	streamAntigravityDirect,
 	streamAppleFoundationModels,
 	streamAzureOpenAIResponses,
 	streamBedrock,
@@ -604,13 +602,6 @@ function streamDispatch<TApi extends Api>(
 				providerModel as Model<"antigravity-acp">,
 				context,
 				providerOptions as AntigravityCliOptions,
-			);
-
-		case "antigravity-direct":
-			return streamAntigravityDirect(
-				providerModel as Model<"antigravity-direct">,
-				context,
-				providerOptions as AntigravityDirectOptions,
 			);
 
 		case "apple-foundation-models":
@@ -1988,20 +1979,6 @@ function mapOptionsForApi<TApi extends Api>(
 					? requireSupportedEffort(agyModel, options.reasoning)
 					: undefined;
 			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning });
-		}
-		case "antigravity-direct": {
-			// Every upstream id is a thinking tier: with reasoning off or
-			// unset the relay falls back to the model's default effort.
-			const nativeModel = model as Model<"antigravity-direct">;
-			const effort =
-				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff
-					? requireSupportedEffort(nativeModel, options.reasoning)
-					: nativeModel.thinking?.defaultLevel;
-			return castApi<"antigravity-direct">({
-				...base,
-				effort,
-				toolChoice: mapGoogleToolChoice(options?.toolChoice),
-			});
 		}
 		default:
 			throw new AIError.ConfigurationError(`Unhandled API in mapOptionsForApi: ${model.api}`);

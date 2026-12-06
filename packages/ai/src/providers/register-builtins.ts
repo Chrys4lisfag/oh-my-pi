@@ -312,12 +312,6 @@ export const streamAntigravityCli = createLazyProviderStream(
 	mod => mod.streamAntigravityCli,
 );
 
-/** Stream Antigravity's backend through the local `agynative` relay and the shared watchdog. */
-export const streamAntigravityDirect = createLazyProviderStream(
-	() => import("./antigravity-direct"),
-	mod => mod.streamAntigravityDirect,
-);
-
 /** Stream Apple's on-device Foundation Model through the shared watchdog. */
 export const streamAppleFoundationModels = createLazyProviderStream(
 	() => import("./apple-foundation-models"),

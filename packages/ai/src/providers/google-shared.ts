@@ -55,7 +55,7 @@ export type {
 } from "./google-types";
 export { normalizeSchemaForGoogle };
 
-type GoogleApiType = "google-generative-ai" | "google-vertex" | "antigravity-direct";
+type GoogleApiType = "google-generative-ai" | "google-vertex";
 
 function convertGoogleImagePart(image: ImageContent): Part {
 	if (image.providerFile?.provider === "google" && image.providerFile.uri) {
@@ -998,7 +998,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
  * Both surfaces accept the same `GenerateContentConfig` shape — every numeric/string knob,
  * tool-config, thinking-config, and system-instruction conversion is identical.
  */
-export function buildGoogleGenerateContentParams<T extends GoogleApiType>(
+export function buildGoogleGenerateContentParams<T extends "google-generative-ai" | "google-vertex">(
 	model: Model<T>,
 	context: Context,
 	options: GoogleSharedStreamOptions,
@@ -1137,7 +1137,7 @@ export function googleStreamRequestId(response: Response): string | null {
 	);
 }
 
-export function streamGoogleGenAI<T extends GoogleApiType>(args: {
+export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
 	model: Model<T>;
 	options: GoogleSharedStreamOptions | undefined;
 	api: T;
