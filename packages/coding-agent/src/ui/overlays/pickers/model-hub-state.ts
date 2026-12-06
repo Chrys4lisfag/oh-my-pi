@@ -210,6 +210,8 @@ interface ProviderRefreshState {
 }
 
 let providerRefreshStates = new WeakMap<ModelHubRegistry, ProviderRefreshState>();
+/** Providers with catalog models, per registry catalog snapshot (the snapshot array changes when the catalog does). */
+const populatedProvidersBySnapshot = new WeakMap<readonly Model[], ReadonlySet<string>>();
 /** Background provider fetches in flight across every registry. */
 let activeProviderRefreshes = 0;
 
@@ -656,8 +658,7 @@ export class ModelHubState {
 		const age = discoveryAge(state.fetchedAt);
 		switch (state.status) {
 			case "cached": {
-				const pending =
-					this.isRefreshing(entry.providerId) || this.#scheduledRefreshes.has(entry.providerId ?? "");
+				const pending = this.isRefreshing(entry.providerId) || this.#scheduledRefreshes.has(entry.providerId ?? "");
 				// A cached list without models serves nothing: say so instead of pointing at a list.
 				if (state.models?.length === 0) {
 					return pending
@@ -1172,7 +1173,18 @@ export class ModelHubState {
 	}
 
 	#providerHasModels(providerId: string): boolean {
-		return this.registry.getAll("all").some(model => model.provider === providerId);
+		return this.#populatedProviders().has(providerId);
+	}
+
+	/** Providers with at least one catalog model; one pass per catalog snapshot, not per lookup. */
+	#populatedProviders(): ReadonlySet<string> {
+		const models = this.registry.getAll("all");
+		let populated = populatedProvidersBySnapshot.get(models);
+		if (!populated) {
+			populated = new Set(models.map(model => model.provider));
+			populatedProvidersBySnapshot.set(models, populated);
+		}
+		return populated;
 	}
 
 	/** Whether an empty provider may be fetched automatically now (budget left, cooldown over). */
@@ -1209,7 +1221,8 @@ export class ModelHubState {
 	}
 
 	#releaseProvider(providerId: string): void {
-		if (this.#refreshState.inFlight.delete(providerId)) activeProviderRefreshes = Math.max(0, activeProviderRefreshes - 1);
+		if (this.#refreshState.inFlight.delete(providerId))
+			activeProviderRefreshes = Math.max(0, activeProviderRefreshes - 1);
 	}
 
 	/** Settle an automatic fetch: a provider still empty waits out the cooldown (its once-guard freed for a retry). */
@@ -1244,7 +1257,10 @@ export class ModelHubState {
 					return;
 				}
 				if (!this.#emptyRetryAllowed(providerId)) return;
-				this.#refreshState.emptyAttempts.set(providerId, (this.#refreshState.emptyAttempts.get(providerId) ?? 0) + 1);
+				this.#refreshState.emptyAttempts.set(
+					providerId,
+					(this.#refreshState.emptyAttempts.get(providerId) ?? 0) + 1,
+				);
 			}
 			this.#acquireProvider(providerId);
 			acquired = true;
@@ -1252,7 +1268,9 @@ export class ModelHubState {
 			else if (options.force)
 				await this.registry.refreshProvider(providerId, "online", { refreshCommandCredentials: true });
 			else await this.registry.refreshProvider(providerId, "online");
-			await this.#afterRegistryRefresh(providerId, options.catalogOnly === true);
+			// Only an explicit F5 rebuilds at once; automatic fetches (empty-provider retries, selection
+			// fetches, the F5-on-All batch) fold into one debounced rebuild instead of a full sync each.
+			await this.#afterRegistryRefresh(providerId, !options.force);
 		} catch (error) {
 			this.#configError = errorMessage(error);
 		} finally {
@@ -1278,8 +1296,7 @@ export class ModelHubState {
 			// A provider that went from empty to populated settles its pending selection fetch; an
 			// unrelated model event never cancels an explicit F5.
 			const pending = new Set([...this.#refreshingProviders, ...this.#scheduledRefreshes.keys()]);
-			const populated =
-				pending.size > 0 ? new Set(this.registry.getAll("all").map(model => model.provider)) : new Set<string>();
+			const populated = pending.size > 0 ? this.#populatedProviders() : new Set<string>();
 			for (const providerId of pending) {
 				const shown = this.#entries.find(entry => entry.providerId === providerId)?.catalogCount ?? 0;
 				if (shown > 0 || !populated.has(providerId)) continue;
@@ -1303,7 +1320,7 @@ export class ModelHubState {
 	/** Arm a timer for the earliest empty provider whose cooldown ends with automatic attempts left. */
 	#scheduleEmptyProviderRetry(): void {
 		if (this.#disposed || this.#emptyRetryTimer || this.#allProviderRefresh) return;
-		const populated = new Set(this.registry.getAll("all").map(model => model.provider));
+		const populated = this.#populatedProviders();
 		const now = Date.now();
 		let earliest = Number.POSITIVE_INFINITY;
 		for (const providerId of this.registry.getDiscoverableProviders()) {
@@ -1327,13 +1344,17 @@ export class ModelHubState {
 	async #refreshEmptyProviders(): Promise<void> {
 		if (this.#disposed || this.scoped || this.#allProviderRefresh) return;
 		const discoverable = this.registry.getDiscoverableProviders();
-		const populated = new Set(this.registry.getAll("all").map(model => model.provider));
+		const populated = this.#populatedProviders();
 		const now = Date.now();
 		for (const providerId of discoverable) {
 			if (populated.has(providerId) || this.#refreshState.emptyRetryAfter.has(providerId)) continue;
 			// A failed attempt the host made recently (startup discovery) counts against the budget.
 			const state = this.registry.getProviderDiscoveryState(providerId);
-			if (state?.attemptedAt && state.status !== "ok" && now - state.attemptedAt < EMPTY_PROVIDER_RETRY_COOLDOWN_MS) {
+			if (
+				state?.attemptedAt &&
+				state.status !== "ok" &&
+				now - state.attemptedAt < EMPTY_PROVIDER_RETRY_COOLDOWN_MS
+			) {
 				this.#refreshState.emptyRetryAfter.set(providerId, state.attemptedAt + EMPTY_PROVIDER_RETRY_COOLDOWN_MS);
 				this.#refreshState.emptyAttempts.set(
 					providerId,
@@ -1351,12 +1372,18 @@ export class ModelHubState {
 		let cursor = 0;
 		const worker = async (): Promise<void> => {
 			for (let providerId = queue[cursor++]; providerId && !this.#disposed; providerId = queue[cursor++]) {
-				while (activeProviderRefreshes >= PROVIDER_REFRESH_CONCURRENCY || this.#refreshState.inFlight.has(providerId)) {
+				while (
+					activeProviderRefreshes >= PROVIDER_REFRESH_CONCURRENCY ||
+					this.#refreshState.inFlight.has(providerId)
+				) {
 					if (this.#disposed) return;
 					await Bun.sleep(10);
 				}
 				if (this.#providerHasModels(providerId) || !this.#emptyRetryAllowed(providerId)) continue;
-				this.#refreshState.emptyAttempts.set(providerId, (this.#refreshState.emptyAttempts.get(providerId) ?? 0) + 1);
+				this.#refreshState.emptyAttempts.set(
+					providerId,
+					(this.#refreshState.emptyAttempts.get(providerId) ?? 0) + 1,
+				);
 				this.#acquireProvider(providerId);
 				try {
 					await this.registry.refreshProvider(providerId, "online");
@@ -1395,7 +1422,11 @@ export class ModelHubState {
 			this.#bump();
 			let cursor = 0;
 			const worker = async (): Promise<void> => {
-				for (let providerId = providers[cursor++]; providerId && !this.#disposed; providerId = providers[cursor++]) {
+				for (
+					let providerId = providers[cursor++];
+					providerId && !this.#disposed;
+					providerId = providers[cursor++]
+				) {
 					// Join a running refresh; the batch never re-mints credentials.
 					while (this.#refreshingProviders.has(providerId)) {
 						if (this.#disposed) return;
