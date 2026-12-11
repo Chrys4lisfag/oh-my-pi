@@ -750,7 +750,7 @@ export class SessionTools {
 		this.#reconcileMcpModelPolicy();
 		host.agent.setTools(
 			host.agent.state.tools
-				.filter(tool => this.#toolRegistry.has(tool.name))
+				.filter(tool => !this.#modelExcludedTools.has(tool.name))
 				.map(tool => this.#wrapToolForAcpPermission(tool)),
 		);
 		this.#promptSurface = this.#derivePromptSurface();

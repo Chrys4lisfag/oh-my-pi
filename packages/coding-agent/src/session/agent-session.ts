@@ -20331,17 +20331,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// 15k models). Memoize the resolution: it depends only on the configured
 		// selector and the catalog, both of which announce their own changes
 		// (`onModelsUpdated`, `modelRoles`/settings hooks -> #invalidateConfiguredDefaultModelState).
-		const cached = this.#configuredDefaultModelState;
-		if (cached && cached.configuredSelector === configuredSelector) {
-			return { ...cached.state, runtimeModel, missing };
+		let state = this.#configuredDefaultModelState?.state;
+		if (this.#configuredDefaultModelState?.configuredSelector !== configuredSelector || !state) {
+			const resolvedModel = configuredSelector ? this.resolveRoleModel("default") : undefined;
+			state = {
+				configuredSelector,
+				resolvedModel,
+				unavailable: Boolean(configuredSelector && !resolvedModel),
+			};
+			this.#configuredDefaultModelState = { configuredSelector, state };
 		}
-		const resolvedModel = configuredSelector ? this.resolveRoleModel("default") : undefined;
-		const state = {
-			configuredSelector,
-			resolvedModel,
-			unavailable: Boolean(configuredSelector && !resolvedModel),
-		};
-		this.#configuredDefaultModelState = { configuredSelector, state };
+		// The session already runs the configured default (a model the catalog does not list, such as a
+		// gateway alias): it is available, whatever the catalog walk found.
+		if (state.unavailable && runtimeModel && configuredSelector) {
+			const configured = parseModelString(configuredSelector);
+			if (configured?.provider === runtimeModel.provider && configured.id === runtimeModel.id) {
+				return { ...state, resolvedModel: runtimeModel, unavailable: false, runtimeModel, missing };
+			}
+		}
 		return { ...state, runtimeModel, missing };
 	}
 
