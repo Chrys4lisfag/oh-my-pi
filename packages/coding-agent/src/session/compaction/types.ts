@@ -1,4 +1,4 @@
-import { spillUrl } from "@oh-my-pi/pi-utils";
+import { spillUrl } from "@oh-my-pi/pi-utils/spill-url";
 
 /**
  * Dependency-free leaf types for the unified compaction subsystem.
