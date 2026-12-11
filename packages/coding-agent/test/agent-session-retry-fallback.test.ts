@@ -840,7 +840,7 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Work while the primary is logged out");
 		expect(requested).toEqual([GPT4O]);
 		expect(events("retry_fallback_applied")).toEqual([
-			{ ...applied(SONNET, GPT4O, "anthropic/*", ""), reason: "no credential for anthropic" },
+			applied(SONNET, GPT4O, "anthropic/*", "no credential for anthropic"),
 		]);
 
 		primaryCredential = true;
@@ -1141,8 +1141,8 @@ describe("AgentSession retry fallback", () => {
 			releaseDisplay(computerTurn) {
 				releases.push(computerTurn);
 			},
-			async reset() {},
-			async close() {},
+			async reset() { },
+			async close() { },
 		});
 		let asked: { turn: number | undefined; releases: number[] } | undefined;
 		const confirmFallback = vi.fn(async () => {
@@ -2450,11 +2450,11 @@ describe("AgentSession retry fallback", () => {
 			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, sessionId, options) =>
 				model.provider === "openai-codex"
 					? Promise.reject(
-							new AIError.MissingApiKeyError(
-								model.provider,
-								`No API key for provider: ${model.provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
-							),
-						)
+						new AIError.MissingApiKeyError(
+							model.provider,
+							`No API key for provider: ${model.provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
+						),
+					)
 					: getApiKey(model, sessionId, options),
 			);
 			return h.fallback({ chains: chain, settings, respond: { [SONNET]: OVERLOADED_THROW } });
@@ -3481,7 +3481,7 @@ describe("AgentSession retry fallback", () => {
 	);
 
 	it("keeps a pause_turn reply that ran a tool call on its fallback past the cooldown", async () => {
-		const { tool, moves } = clockTool(() => {});
+		const { tool, moves } = clockTool(() => { });
 		const run = await primedFallback(
 			h,
 			(_run, _model, advance) => {
@@ -3498,7 +3498,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("keeps the continuation of a tool call cut at the output limit on its fallback", async () => {
-		const { tool } = clockTool(() => {});
+		const { tool } = clockTool(() => { });
 		const run = await primedFallback(
 			h,
 			(_run, _model, advance) => {
@@ -3763,10 +3763,10 @@ describe("AgentSession retry fallback", () => {
 				respond: model =>
 					sel(model) === SONNET
 						? {
-								content: [{ type: "thinking", thinking: BIG_TEXT }],
-								stopReason: "error",
-								errorMessage: RATE_LIMITED.throw,
-							}
+							content: [{ type: "thinking", thinking: BIG_TEXT }],
+							stopReason: "error",
+							errorMessage: RATE_LIMITED.throw,
+						}
 						: { content: ["ok"] },
 				expected: [SONNET, MINI],
 			},
@@ -4492,9 +4492,9 @@ describe("AgentSession retry fallback", () => {
 		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
 			provider === "anthropic"
 				? {
-						state: "depleted",
-						accounts: [{ ...account(1, "depleted"), resetsAt: Date.parse("2030-01-02T03:04:05Z") }],
-					}
+					state: "depleted",
+					accounts: [{ ...account(1, "depleted"), resetsAt: Date.parse("2030-01-02T03:04:05Z") }],
+				}
 				: { state: "healthy", accounts: [] },
 		);
 		const { session, sessionManager, requested, events } = h.fallback({
