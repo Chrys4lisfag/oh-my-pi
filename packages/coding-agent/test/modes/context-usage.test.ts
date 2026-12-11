@@ -30,7 +30,12 @@ describe("extension tool context accounting", () => {
 		expect(estimateToolSchemaTokens([proxied as never], tokenizer)).toBe(
 			estimateToolSchemaTokens([unwrapped as never], tokenizer),
 		);
-		expect(estimateToolSchemaTokens([proxied as never], tokenizer)).toBeGreaterThan(0);
+		const breakdown = computeNonMessageBreakdown(
+			{ systemPrompt: ["base"], agent: { state: { tools: [proxied] } } } as never,
+			tokenizer,
+		);
+		expect(breakdown.toolsTokens).toBe(estimateToolSchemaTokens([unwrapped as never], tokenizer));
+		expect(breakdown.toolsTokens).toBeGreaterThan(0);
 	});
 
 	it("reuses identical wire bytes across rosters and revisions but re-reads live metadata", () => {

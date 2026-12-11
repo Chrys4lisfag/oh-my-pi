@@ -1,3 +1,5 @@
+export type LogoutAccountAction = "sign-out-local" | "disconnect";
+
 export interface LogoutAccount {
 	credentialId: number;
 	provider: string;
@@ -9,4 +11,8 @@ export interface LogoutAccount {
 	routingDisabled?: boolean;
 	/** Undefined keeps automatic account selection. Higher priorities win. */
 	priority?: number;
+	connection?: {
+		disconnectLabel: string;
+		manage?: { label: string; url: string };
+	};
 }

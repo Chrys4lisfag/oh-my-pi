@@ -109,14 +109,14 @@ describe("model-scoped MCP exclusions", () => {
 		await f.tools.refreshMCPTools([f.tool]);
 		expect(f.tools.getMountedToolCommandNames()).toContain(f.tool.name);
 		expect(
-			f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false })?.notice?.details?.added,
+			f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice?.details?.added,
 		).toContain(f.tool.name);
 		f.switchModel("restricted");
 		f.tools.resetAnnouncedMounts();
 		// Projection must enforce the new policy before asynchronous reconciliation.
-		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false })?.notice).toBeUndefined();
+		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice).toBeUndefined();
 		await f.tools.syncAfterModelChange("none");
-		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false })?.notice).toBeUndefined();
+		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice).toBeUndefined();
 		expect(f.tools.getMountedToolCommandNames()).not.toContain(f.tool.name);
 	});
 	it("uses literal model substrings and exact configured server names", () => {

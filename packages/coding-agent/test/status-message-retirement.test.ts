@@ -34,8 +34,10 @@ function createHarness(overrides: Parameters<typeof createInteractiveModeContext
 	const retired = new Set<UiNode>();
 	ctx.shell.transcript.attach({
 		retired: node => retired.has(node),
+		contentInHistory: node => retired.has(node),
 		replayHistory: () => {},
 		redescribe: () => {},
+		renew: () => {},
 	});
 	const helpers = new UiHelpers(ctx);
 	return {

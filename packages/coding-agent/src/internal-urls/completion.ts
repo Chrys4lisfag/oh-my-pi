@@ -6,6 +6,7 @@
 import { type AutocompleteItem, subsequenceMatch, subsequenceScore } from "../autocomplete/autocomplete";
 import { URL_TOKEN_RE } from "../autocomplete/tokens";
 import { InternalUrlRouter } from "./router";
+import type { ResolveContext } from "./types";
 
 /** Upper bound on candidates surfaced in the dropdown. */
 const MAX_URL_SUGGESTIONS = 25;
@@ -22,13 +23,10 @@ export interface InternalUrlContext {
 }
 
 /** Caller binding shared by tool execution and prompt completion. */
-export interface InternalUrlCallerContext {
-	cwd?: string;
-	sessionFile?: string;
-	sessionId?: string;
-	/** Focused session's model-filtered skill completion snapshot. */
-	skillCompletions?: readonly { name: string; description: string }[];
-}
+export type InternalUrlCallerContext = Pick<
+	ResolveContext,
+	"cwd" | "sessionFile" | "sessionId" | "activeRepoRoot" | "skillCompletions"
+>;
 
 /** Decode a completion `value` for fuzzy matching (the inserted value may be
  * percent-encoded, e.g. an ssh host `alice%40prod`); identity for plain values. */

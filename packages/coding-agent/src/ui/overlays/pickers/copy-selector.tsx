@@ -25,6 +25,7 @@ import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import type { CopyBlock, CopyPickSource } from "../../../modes/view-model/overlays/copy-selector";
 import { commandFromToolCall } from "../../../modes/view-model/overlays/copy-targets";
 import { isReplyWrite, toolResultReplies } from "../../../session/transcript/reply-write";
+import type { JobResultData } from "../../../session/transcript/tool-execution";
 import {
 	isUserRequestEntry,
 	recentTranscriptEntries,
@@ -46,6 +47,8 @@ import {
 
 export interface CopySelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
+	readonly jobResults?: ReadonlyMap<string, JobResultData>;
 	/** Replaces the "Copy" heading when the picker serves another purpose. */
 	readonly title?: string;
 	/** The pick verb (default "copy"). */
@@ -81,6 +84,11 @@ interface MarkdownToken {
 	items?: MarkdownToken[];
 }
 
+/**
+ * The turns of `entries`, tool results folded into their call's turn. An assistant message with
+ * neither prose nor tool calls (e.g. a cancelled reply, or one with only thinking) has nothing to
+ * copy, so it is not a target.
+ */
 function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 	const targets: Target[] = [];
 	for (const entry of entries) {
@@ -91,6 +99,12 @@ function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 			targets[targets.length - 1] = { ...previous, entries: [...previous.entries, entry] };
 			continue;
 		}
+		if (
+			message.role === "assistant" &&
+			!assistantText(entry) &&
+			!message.content.some(part => part.type === "toolCall")
+		)
+			continue;
 		targets.push({ turnId: entry.id, isUserTurn: isUserRequestEntry(entry), entries: [entry] });
 	}
 	return targets;
@@ -332,13 +346,13 @@ function timelineItem(target: Target): TspPickerItem {
 		return { id, label: label || "(empty)", node: "user", ...(at ? { facts: { at } } : {}) };
 	}
 	if (message?.role === "assistant") {
+		const prose = assistantText(entry);
+		if (prose) return { id, label: firstLine(prose), node: "assistant" };
+		// Targets keep only assistant messages with prose or tool calls, so this one has calls.
 		const calls = message.content.filter(part => part.type === "toolCall") as {
 			name: string;
 			arguments: Record<string, unknown>;
 		}[];
-		const prose = assistantText(entry);
-		if (prose || calls.length === 0)
-			return { id, label: firstLine(prose) || calls.map(c => c.name).join(", ") || "thinking", node: "assistant" };
 		return {
 			id,
 			label: calls.map(call => toolCallLabel(call.name, call.arguments)).join(" · "),
@@ -458,7 +472,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		return blocks;
 	};
 	const target = (): Target | undefined => targets()[selected()];
-	const views = new TurnViews();
+	const views = new TurnViews(props.jobResults);
 	const messagesOf = (t: Target): AgentMessage[] => t.entries.flatMap(entry => transcriptEntryMessage(entry) ?? []);
 	const action = props.actionLabel ?? "copy";
 

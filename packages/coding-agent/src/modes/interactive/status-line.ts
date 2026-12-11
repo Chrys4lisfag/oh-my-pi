@@ -2,7 +2,8 @@
  * The status line's data (see {@link StatusLineModel}): one {@link StatusFacts}
  * snapshot, recomputed when the viewed session emits an event, when the app
  * moves a mode or a badge, when a background read (git, usage quota, pull
- * request) lands, and on the wall clock while a segment shows time.
+ * request) lands, on the wall clock while a segment shows time, and when a
+ * shown tariff changes or a shown prompt-cache entry lapses.
  * Streaming deltas sample context usage and token rate; only changes propagate
  * to the bar. Foreground tool progress samples the job badge, account status,
  * speculation and rate without invalidating the transcript or compaction policy.
@@ -30,7 +31,14 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings } from "../../ui/status/facts";
+import {
+	BRAND_FADE_MS,
+	type StatusContext,
+	type StatusFacts,
+	type StatusLineSettings,
+	statusModel,
+} from "../../ui/status/facts";
+import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
@@ -43,7 +51,7 @@ import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
 const VCS_READ_INTERVAL_MS = 5_000;
-/** Usage reports are fetched at most this often. */
+/** With `usage.refreshInterval` off, cached usage is re-read at most this often (no endpoint polls). */
 const USAGE_TTL_MS = 5 * 60_000;
 /** First usage fetch waits this long so startup paints first. */
 const USAGE_START_DELAY_MS = 1_500;
@@ -90,13 +98,14 @@ interface ActiveMeter {
 	activeMs: number;
 	/** The open window's start; undefined while idle. */
 	since: number | undefined;
+	/** Last observed active timestamp for an open window. */
 	/** The session file the meter counts for. */
 	file: string | undefined;
 }
 
 /** Modes and badges the interactive mode pushes. */
 export interface StatusModes {
-	plan?: { enabled: boolean; paused: boolean };
+	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
@@ -124,7 +133,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #revision = signal(0);
 	readonly #streamRevision = signal(0);
 	readonly #toolRevision = signal(0);
-	/** Wall clock, advanced once a second while a segment shows time. */
+	/** Wall clock, advanced once a second while a segment shows time, and at the shown cost's and cache's edges. */
 	readonly #clock = signal(Date.now());
 	readonly #saved: Signal<StatusLineSettings>;
 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
@@ -150,9 +159,13 @@ export class SessionStatusLine implements StatusLineModel {
 	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
+	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
 	#pricingAt: number | undefined;
+	/** When the shown warm prompt-cache entry lapses, and the wakeup turning the `cache` marker cold at it. */
+	#cacheExpiryTimer: NodeJS.Timeout | undefined;
+	#cacheExpiryAt: number | undefined;
 	/** When the working state last changed (the brand's color fades across it). */
 	#brandEdgeAt: number | undefined;
 	/** Drops {@link #brandEdgeAt} once its fade is over. */
@@ -166,6 +179,8 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Pays an owed read once {@link VCS_READ_INTERVAL_MS} has passed. */
 	#vcsTimer: NodeJS.Timeout | undefined;
 	#vcsInFlight = false;
+	/** Whether the last git/jj read asked for the branch's pull request. */
+	#vcsReadWantsPr = false;
 	#vcsGeneration = 0;
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
@@ -174,8 +189,13 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
 	#usageKey = "";
 	#usageFetchedAt = 0;
+	/** Timestamp of the failed turn the last forced usage refresh answered. */
+	#usageFailedAt: number | undefined;
 	#usageInFlight = false;
 	#usageTimer: NodeJS.Timeout | undefined;
+	/** Fires {@link #usagePoll} one refresh interval after a fetch, so an idle session's quota stays current. */
+	#usagePollTimer: NodeJS.Timeout | undefined;
+	readonly #usagePoll = signal(0);
 	/** Bumped per usage fetch. */
 	#usageSequence = 0;
 	/** The newest fetch whose answer applied: an older fetch's late answer is dropped. */
@@ -187,8 +207,16 @@ export class SessionStatusLine implements StatusLineModel {
 	#onPullRequest: ((pr: { number: number; url: string } | undefined) => void) | undefined;
 	#lastPr: { number: number; url: string } | undefined;
 	#disposed = false;
+	readonly #live: Signal<boolean>;
+	/** The context shown until startup reads begin (the prepainted bar's prediction); dropped on a session switch. */
+	#startupContext: StatusContext | undefined;
 
 	readonly settings: Accessor<StatusLineSettings> = computed(() => ({ ...this.#saved(), ...this.#preview() }));
+	/** Segment ids the bar renders: a built-in preset's lists, not the stored custom ones (#20911). */
+	readonly #segments = computed(() => {
+		const { leftSegments, rightSegments } = effectiveStatusSettings(this.settings());
+		return [...leftSegments, ...rightSegments];
+	});
 
 	readonly #sessionFacts = computed(() => this.#buildSessionFacts());
 	readonly #context = computed((previous: StatusFacts["context"] | undefined) => this.#readContext(previous));
@@ -209,9 +237,12 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #accountLabel = computed(() => {
 		this.#sessionFacts();
 		this.#toolRevision();
+		this.#usagePoll();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
-		this.#syncUsage(model?.provider, model?.id);
+		const last = session.state.messages.at(-1);
+		const failedAt = last?.role === "assistant" && last.stopReason === "error" ? last.timestamp : undefined;
+		if (this.#live()) this.#syncUsage(model?.provider, model?.id, failedAt);
 		return session.getAnthropicSlowModeLabel();
 	});
 	readonly #speculation = computed(() => {
@@ -250,8 +281,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const sessionFacts = this.#sessionFacts();
 		const context = this.#context();
 		const boundaries = this.#boundaries();
-		const settings = this.settings();
 		const slowModeLabel = this.#accountLabel();
+		const promptCache = this.#segments().includes("cache")
+			? this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens)
+			: undefined;
+		this.#syncCacheExpiryTimer(promptCache, sessionFacts.now);
 		return {
 			...sessionFacts,
 			context,
@@ -260,16 +294,22 @@ export class SessionStatusLine implements StatusLineModel {
 			...(slowModeLabel ? { slowModeLabel } : {}),
 			speculation: this.#speculation(),
 			tokensPerSecond: this.#rate(),
-			...(settings.leftSegments?.includes("cache") || settings.rightSegments?.includes("cache")
-				? { promptCache: this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens) }
-				: {}),
+			...(this.#segments().includes("cache") ? { promptCache } : {}),
 		};
 	});
 
-	constructor(session: AgentViewSession) {
+	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean; startupContext?: StatusContext }) {
 		this.#session = session;
+		this.#live = signal(!options?.deferStartupReads);
+		this.#startupContext = options?.startupContext;
 		this.#saved = signal(statusLineHost.getSettings());
 		this.#attach(session);
+		this.#syncClock();
+	}
+
+	/** Start reading context, checkout and account usage once startup can spare the event loop. */
+	finishStartup(): void {
+		this.#live.set(true);
 	}
 
 	/** Called with the first PR the active branch resolves to (terminal title). */
@@ -323,6 +363,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
 	resetActiveTime(): void {
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.activeMs === 0 && meter.since === undefined) return;
 		meter.activeMs = 0;
@@ -332,22 +373,54 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityStart(): void {
+		const session = this.#session;
 		const meter = this.#meter();
 		if (meter.since !== undefined) return;
-		meter.since = Date.now();
-		this.#setBrandEdge(meter.since);
+		const now = Date.now();
+		meter.since = now;
+		this.#watchOpenMeter(session);
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
 	}
 
 	markActivityEnd(): void {
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
-		meter.activeMs += Math.max(0, Date.now() - meter.since);
+		const now = Date.now();
+		meter.activeMs += Math.max(0, now - meter.since);
 		meter.since = undefined;
-		this.#setBrandEdge(Date.now());
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
+	}
+
+	#watchOpenMeter(session: AgentViewSession): void {
+		if (this.#openMeterWatchers.has(session)) return;
+		const unsubscribe = session.subscribeRunState(state => {
+			if (state !== "idle") return;
+			this.#clearOpenMeterWatcher(session);
+			const current = this.#meters.get(session);
+			if (current && current.since !== undefined) {
+				const now = Date.now();
+				current.activeMs += Math.max(0, now - current.since);
+				current.since = undefined;
+				if (session === this.#session) {
+					this.#setBrandEdge(now);
+					this.#syncClock();
+					this.refresh();
+				}
+			}
+		});
+		this.#openMeterWatchers.set(session, unsubscribe);
+	}
+
+	#clearOpenMeterWatcher(session: AgentViewSession): void {
+		const unsubscribe = this.#openMeterWatchers.get(session);
+		if (!unsubscribe) return;
+		this.#openMeterWatchers.delete(session);
+		unsubscribe();
 	}
 
 	/**
@@ -422,7 +495,15 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#focusedAgentId = focusedAgentId;
 		if (session !== this.#session) {
 			this.#session = session;
+			this.#startupContext = undefined;
+			const existing = this.#meters.get(session);
+			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+				this.#clearOpenMeterWatcher(session);
+				existing.activeMs += Math.max(0, Date.now() - existing.since);
+				existing.since = undefined;
+			}
 			this.#attach(session);
+			this.#syncClock();
 		}
 		this.refresh();
 	}
@@ -473,10 +554,16 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
+		for (const unsubscribe of this.#openMeterWatchers.values()) {
+			unsubscribe();
+		}
+		this.#openMeterWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
+		clearTimeout(this.#usagePollTimer);
 		clearTimeout(this.#pricingTimer);
+		clearTimeout(this.#cacheExpiryTimer);
 		clearTimeout(this.#brandFade);
 		clearTimeout(this.#vcsTimer);
 	}
@@ -486,23 +573,39 @@ export class SessionStatusLine implements StatusLineModel {
 		const at = cost?.timeBased && !this.#disposed ? getNextTimeBasedPricingTransition(cost, now) : undefined;
 		if (at === this.#pricingAt) return;
 		clearTimeout(this.#pricingTimer);
-		this.#pricingTimer = undefined;
 		this.#pricingAt = at;
-		if (at === undefined) return;
-		this.#pricingTimer = setTimeout(
+		this.#pricingTimer = at === undefined ? undefined : this.#wakeAt(at, () => (this.#pricingAt = undefined));
+	}
+
+	/**
+	 * Wake when the shown warm prompt-cache entry lapses, idle or not, to turn the `cache` marker cold. An
+	 * entry still warm past its expiry (a warming refresh in flight) needs no wakeup: the refresh's events repaint.
+	 */
+	#syncCacheExpiryTimer(status: StatusFacts["promptCache"], now: number): void {
+		const expiresAt = status?.state === "warm" ? status.expiresAt : undefined;
+		const at = expiresAt !== undefined && expiresAt > now && !this.#disposed ? expiresAt : undefined;
+		if (at === this.#cacheExpiryAt) return;
+		clearTimeout(this.#cacheExpiryTimer);
+		this.#cacheExpiryAt = at;
+		this.#cacheExpiryTimer = at === undefined ? undefined : this.#wakeAt(at, () => (this.#cacheExpiryAt = undefined));
+	}
+
+	/** One-shot timer advancing {@link #clock} at `at`; `onFire` clears the caller's bookkeeping first. */
+	#wakeAt(at: number, onFire: () => void): NodeJS.Timeout {
+		const timer = setTimeout(
 			() => {
-				this.#pricingTimer = undefined;
-				this.#pricingAt = undefined;
+				onFire();
 				if (!this.#disposed) this.#clock.set(Date.now());
 			},
-			Math.max(0, at - now),
+			Math.max(0, at - Date.now()),
 		);
-		this.#pricingTimer.unref?.();
+		timer.unref?.();
+		return timer;
 	}
 
 	#attach(session: AgentViewSession): void {
 		this.#unsubscribe?.();
-		this.#unsubscribe = session.subscribe(event => {
+		const unsubscribeEvents = session.subscribe(event => {
 			// Every delta would rebuild the facts (account, context usage, compaction) hundreds of times a second.
 			if (event.type === "message_update") {
 				this.#queueStreamBump();
@@ -516,6 +619,18 @@ export class SessionStatusLine implements StatusLineModel {
 			else if (event.type === "agent_end") this.#settleVcs();
 			this.#queueBump("session");
 		});
+		// A run can settle before its agent_end is dispatched, or be abandoned without one.
+		const unsubscribeRunState = session.subscribeRunState(state => {
+			if (state === "idle") this.markActivityEnd();
+		});
+		const unsubscribeSpeculation = session.subscribeSpeculationState?.(() => {
+			this.#queueBump("session");
+		});
+		this.#unsubscribe = () => {
+			unsubscribeSpeculation?.();
+			unsubscribeRunState();
+			unsubscribeEvents();
+		};
 		this.#quota.set(undefined);
 		this.#usageKey = "";
 	}
@@ -548,8 +663,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Tick the wall clock once a second while a segment shows time or a turn's active window is open. */
 	#syncClock(): void {
-		const settings = this.settings();
-		const segments = [...(settings.leftSegments ?? []), ...(settings.rightSegments ?? [])];
+		const segments = this.#segments();
 		const needs =
 			segments.includes("time") ||
 			(segments.includes("time_spent") && this.#meter().since !== undefined) ||
@@ -569,31 +683,38 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#streamRevision();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
-		const usage = session.getContextUsage();
+		const live = this.#live();
+		const usage = live ? session.getContextUsage() : undefined;
 		let contextWindow = usage?.contextWindow ?? model?.contextWindow ?? 0;
 		let tokens = usage?.tokens ?? 0;
 		let percent: number | null =
-			usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
+			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
 		const collab = this.#collab();
+		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
+		const predicted = live ? undefined : this.#startupContext;
+		if (predicted) ({ tokens, window: contextWindow, percent } = predicted);
 		const override = collab?.stateOverride?.contextUsage;
 		if (override) {
 			contextWindow = override.contextWindow || contextWindow;
 			tokens = override.tokens ?? tokens;
 			percent = override.percent ?? percent;
 		}
-		return previous?.tokens === tokens && previous.window === contextWindow && previous.percent === percent
+		const compactions = session.sessionManager.getCompactionCount();
+		return previous?.tokens === tokens &&
+			previous.window === contextWindow &&
+			previous.percent === percent &&
+			(previous.compactions ?? 0) === compactions
 			? previous
-			: { tokens, window: contextWindow, percent };
+			: { tokens, window: contextWindow, percent, ...(compactions > 0 ? { compactions } : {}) };
 	}
 
 	#buildSessionFacts(): SessionFacts {
 		this.#revision();
 		const now = this.#clock();
 		const session = this.#session;
-		const settings = this.settings();
 		const modes = this.#modes();
 		const model = session.state.model ?? session.model;
-		const segments = [...(settings.leftSegments ?? []), ...(settings.rightSegments ?? [])];
+		const segments = this.#segments();
 		const stats = session.sessionManager.getUsageStatistics();
 		const collab = this.#collab();
 		const autoCompact = this.#autoCompact();
@@ -610,6 +731,7 @@ export class SessionStatusLine implements StatusLineModel {
 		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
 		const thinkingLevel = session.state.thinkingLevel;
 		const sessionManager = session.sessionManager;
+		const forkBaseline = sessionManager.getForkBaseline();
 		const subagents = this.#subagents();
 		const turnStartedAt = this.#meter().since;
 		const activeMs = this.activeMs(now);
@@ -630,17 +752,7 @@ export class SessionStatusLine implements StatusLineModel {
 				: undefined;
 
 		return {
-			...(model
-				? {
-						model: {
-							id: model.id,
-							...(model.name ? { name: model.name } : {}),
-							...(model.provider ? { provider: model.provider } : {}),
-							thinking: model.thinking !== undefined,
-							...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-						},
-					}
-				: {}),
+			...(model ? { model: statusModel(model) } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()
@@ -672,6 +784,7 @@ export class SessionStatusLine implements StatusLineModel {
 				output: stats.output,
 				cacheRead: stats.cacheRead,
 				cacheWrite: stats.cacheWrite,
+				agentCache: sessionManager.getAssistantCacheStatistics(),
 				orchestrationInput: stats.orchestrationInput,
 				orchestrationOutput: stats.orchestrationOutput,
 				premiumRequests: stats.premiumRequests,
@@ -683,6 +796,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
 				: {}),
+			...(this.#focusedAgentId === undefined && forkBaseline ? { forkBaseline } : {}),
 			...(advisorCost
 				? { advisorCost: { cost: advisorCost, usingSubscription: session.isAdvisorUsingSubscription() } }
 				: {}),
@@ -693,7 +807,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...vcsFacts,
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
-			...(modes.plan ? { plan: modes.plan } : {}),
+			...(modes.plan ? { plan: true } : {}),
 			...(session.getPrewalkState() ? { prewalk: true } : {}),
 			...(modes.goal
 				? {
@@ -739,14 +853,20 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Git facts for the bar when a git segment shows; starts a refresh when the cached ones are stale. */
 	#vcsFacts(segments: readonly string[]): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot"> {
 		// Tern reads and shows the checkout itself: nothing to read here.
-		if (this.#checkoutHomed) return {};
+		if (!this.#live() || this.#checkoutHomed) return {};
 		const wantsGit = segments.includes("git") || segments.includes("pr");
 		const wantsPath = segments.includes("path");
 		if (!statusLineHost.gitEnabled() || (!wantsGit && !wantsPath)) return {};
 		const snapshot = this.#vcs();
 		const cwd = getProjectDir();
+		const wantsPr = segments.includes("pr");
+		// A preset switch can newly show `pr`: the cached snapshot was read without it.
+		// Read again now — the rate-limited stale path would leave the segment empty for seconds.
+		if (snapshot && snapshot.cwd === cwd && wantsPr && !this.#vcsReadWantsPr && !this.#vcsInFlight) {
+			void this.#readVcs(cwd, true);
+		}
 		if (!this.#vcsInFlight && (this.#vcsStale || snapshot?.cwd !== cwd)) {
-			void this.#readVcs(cwd, segments.includes("pr"));
+			void this.#readVcs(cwd, wantsPr);
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
 		return {
@@ -782,6 +902,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
 		this.#vcsOwed = false;
+		this.#vcsReadWantsPr = wantsPr;
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;
 		const generation = this.#vcsGeneration;
@@ -825,8 +946,7 @@ export class SessionStatusLine implements StatusLineModel {
 		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
 		if (this.#vcsStale) this.refresh();
 		if (generation !== this.#vcsGeneration) return;
-		const previous = this.#vcs.peek();
-		if (JSON.stringify(previous) !== JSON.stringify(next)) this.#vcs.set(next);
+		if (!Bun.deepEquals(this.#vcs.peek(), next)) this.#vcs.set(next);
 		const pr = next.pr ?? undefined;
 		if (pr?.url !== this.#lastPr?.url) {
 			this.#lastPr = pr;
@@ -882,7 +1002,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (event) this.#onCodexResetFireworks?.(event);
 	}
 
-	#syncUsage(provider: string | undefined, modelId: string | undefined): void {
+	#syncUsage(provider: string | undefined, modelId: string | undefined, failedAt: number | undefined): void {
 		const session = this.#session;
 		if (this.#disposed || !provider || !statusLineHost.canFetchUsageReports(session)) return;
 		const identity = statusLineHost.activeAccount(session, provider);
@@ -892,7 +1012,13 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageFetchedAt = 0;
 			if (this.#quota.peek() !== undefined) queueMicrotask(() => this.#quota.set(undefined));
 		}
-		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < USAGE_TTL_MS)) return;
+		// A failed turn may have just recorded a usage limit (a retry-after block): refresh now, not at the TTL.
+		if (failedAt !== undefined && failedAt !== this.#usageFailedAt) {
+			this.#usageFailedAt = failedAt;
+			this.#usageFetchedAt = 0;
+		}
+		const ttl = statusLineHost.usageRefreshIntervalMs() ?? USAGE_TTL_MS;
+		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl)) return;
 		this.#usageInFlight = true;
 		this.#usageTimer = setTimeout(
 			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
@@ -909,10 +1035,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
 		const release = (): void => {
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			this.#usageFetchedAt = Date.now();
+			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();
@@ -935,6 +1062,12 @@ export class SessionStatusLine implements StatusLineModel {
 		} finally {
 			clearTimeout(deadline);
 			release();
+			const interval = statusLineHost.usageRefreshIntervalMs();
+			if (interval !== null && !this.#disposed) {
+				clearTimeout(this.#usagePollTimer);
+				this.#usagePollTimer = setTimeout(() => this.#usagePoll.set(this.#usagePoll.peek() + 1), interval);
+				this.#usagePollTimer.unref?.();
+			}
 		}
 	}
 }

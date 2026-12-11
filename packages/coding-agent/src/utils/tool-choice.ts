@@ -1,11 +1,12 @@
 import type { Api, Model, ToolChoice } from "@oh-my-pi/pi-ai";
+import { allowsForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
 
 /**
  * Build a provider-aware tool choice that targets one specific tool when supported.
  * Some providers only support "any tool" forcing, not a named tool.
  */
 export function buildNamedToolChoice(toolName: string, model?: Model<Api>): ToolChoice | undefined {
-	if (!model) return undefined;
+	if (!model || !allowsForcedToolChoice(model)) return undefined;
 
 	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") {
 		return { type: "tool", name: toolName };
@@ -20,11 +21,6 @@ export function buildNamedToolChoice(toolName: string, model?: Model<Api>): Tool
 		model.api === "azure-openai-responses" ||
 		model.api === "openrouter"
 	) {
-		// Both OpenAI transports drop tool_choice when the model has none and turn a
-		// forced choice into "auto" when forcing is unsupported. Such a choice never
-		// reaches the wire, so it must not be reported as a forced one.
-		const compat = model.compat as { supportsToolChoice?: boolean; supportsForcedToolChoice?: boolean };
-		if (compat?.supportsToolChoice === false || compat?.supportsForcedToolChoice === false) return undefined;
 		return { type: "function", name: toolName };
 	}
 

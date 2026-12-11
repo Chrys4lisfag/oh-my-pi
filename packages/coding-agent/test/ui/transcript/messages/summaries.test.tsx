@@ -2,10 +2,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
-import { setKeyHintPlatform } from "../../../../src/ui/keys/format";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import {
 	BranchSummaryBlock,
 	type CompactionSummary,
@@ -46,6 +48,49 @@ test("an expanded message-archive compaction counts source images, not snapcompa
 	const text = paintNode(staticEnvironment(loadThemeSync("dark")), node, 80).rows.map(stripEscapes).join("\n");
 	expect(text).toContain("2 source images attached");
 	expect(text).not.toContain("snapcompact frame");
+});
+
+test("terminal and native dividers follow the current symbol preset and the method that actually ran", () => {
+	const original = currentTheme();
+	const cases = [
+		["remote", "Server compacted"],
+		["snapcompact", "Snapcompacted"],
+		["spotlight", "Spotlighted"],
+		["shake", "Shaken"],
+		["smolscan", "Smolscanned"],
+		["handoff", "Handed off"],
+		["soft", "Soft compacted"],
+		[undefined, "Compacted"],
+		["extension-method", "Compacted"],
+	] as const;
+	const dividers = cases.map(([method, verb]) => ({
+		symbol: verb === "Compacted" ? "generic" : method,
+		verb,
+		node: single(
+			<CompactionSummaryBlock message={{ method, tokensBefore: 128, summary: "Earlier work" }} expanded={false} />,
+		),
+	}));
+	dividers.push({
+		symbol: "handoff",
+		verb: "Handed off",
+		node: single(<HandoffSummaryBlock content="Earlier work" expanded={false} />),
+	});
+	try {
+		for (const symbolPreset of ["unicode", "ascii", "nerd"] as const) {
+			const theme = loadThemeSync("dark", { symbolPreset });
+			setCurrentTheme(theme);
+			const env = staticEnvironment(theme);
+			for (const { symbol, verb, node } of dividers) {
+				const glyph = theme.symbols.symbol(`icon.compact.${symbol}`);
+				const label = glyph ? `${glyph} ${verb}` : verb;
+				expect(describeTree(node, env)).toMatchObject({ p: { head: [{ t: label, s: "muted" }] } });
+				const rows = paintNode(env, node, 80).rows.map(stripEscapes);
+				expect(rows.find(row => row.includes(verb))).toContain(`${theme.symbols.box.horizontal} ${label} `);
+			}
+		}
+	} finally {
+		setCurrentTheme(original);
+	}
 });
 
 function toggled(expanded: { set(value: boolean): void }, label: string): void {

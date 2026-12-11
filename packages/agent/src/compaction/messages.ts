@@ -14,10 +14,6 @@ import compactionSummaryContextPrompt from "./prompts/compaction-summary-context
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
 import unexecutedToolContinuation from "./prompts/unexecuted-tool-continuation.md" with { type: "text" };
 
-const COMPACTION_SUMMARY_TEMPLATE = compactionSummaryContextPrompt;
-const HANDOFF_SUMMARY_TEMPLATE = handoffSummaryContextPrompt;
-const BRANCH_SUMMARY_TEMPLATE = branchSummaryContextPrompt;
-
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;
@@ -66,6 +62,9 @@ export interface CompactionSummaryMessage {
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
 	blocks?: (TextContent | ImageContent)[];
+	/** User-written prompts of the summarized span, shown before `blocks` (see `retained-prompts.md`). Kept apart
+	 *  from `blocks` so a copy of the message still carries them and a text-only reader can swap the archive. */
+	retainedPrompts?: TextContent[];
 	/** Source images use ordinary vision pricing; absent retains legacy Snapcompact frame pricing. */
 	archiveKind?: "snapcompact" | "messages";
 	/** Snapcompact image blocks, kept for display counts / legacy consumers. */
@@ -113,11 +112,11 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 }
 
 export function renderBranchSummaryContext(summary: string): string {
-	return prompt.render(BRANCH_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(branchSummaryContextPrompt, { summary });
 }
 
 export function renderCompactionSummaryContext(summary: string): string {
-	return prompt.render(COMPACTION_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(compactionSummaryContextPrompt, { summary });
 }
 /**
  * Wrap a handoff document for injection into the successor context. Unlike the
@@ -127,7 +126,7 @@ export function renderCompactionSummaryContext(summary: string): string {
  * instructions (or tries to write the handoff again).
  */
 export function renderHandoffSummaryContext(summary: string): string {
-	return prompt.render(HANDOFF_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(handoffSummaryContextPrompt, { summary });
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {
@@ -145,6 +144,7 @@ export interface CompactionSummaryMessageOptions {
 	providerPayload?: ProviderPayload;
 	images?: ImageContent[];
 	blocks?: (TextContent | ImageContent)[];
+	retainedPrompts?: TextContent[];
 	archiveKind?: CompactionSummaryMessage["archiveKind"];
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
@@ -166,6 +166,7 @@ export function createCompactionSummaryMessage(
 		providerPayload,
 		images,
 		blocks,
+		retainedPrompts,
 		archiveKind,
 		warning,
 		method,
@@ -184,6 +185,7 @@ export function createCompactionSummaryMessage(
 		method,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
+		retainedPrompts: retainedPrompts && retainedPrompts.length > 0 ? retainedPrompts : undefined,
 		archiveKind,
 		images: imageBlocks && imageBlocks.length > 0 ? imageBlocks : undefined,
 		warning,
@@ -266,8 +268,12 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 				return {
 					role: "user",
 					content:
-						message.blocks !== undefined
-							? [{ type: "text" as const, text: message.summary }, ...message.blocks]
+						message.blocks !== undefined || message.retainedPrompts !== undefined
+							? [
+									{ type: "text" as const, text: message.summary },
+									...(message.retainedPrompts ?? []),
+									...(message.blocks ?? []),
+								]
 							: [
 									{
 										type: "text" as const,
@@ -288,36 +294,41 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 	}
 
 	switch (message.role) {
-		case "user":
-			return { ...message, attribution: message.attribution ?? "user" };
+		case "user": {
+			const { richText: _richText, ...user } = message;
+			return { ...user, attribution: user.attribution ?? "user" };
+		}
 		case "developer":
 			return { ...message, attribution: message.attribution ?? "agent" };
 		case "assistant":
 			return message;
-		case "toolResult":
+		case "toolResult": {
+			const toolResult = message as ToolResultMessage;
+			if (toolResult.collapsedAt !== undefined) return undefined;
 			if (
-				isRecord(message.details) &&
-				message.details.__synthetic === true &&
-				message.details.source === "assistant_stop_error" &&
-				message.details.executed === false
+				isRecord(toolResult.details) &&
+				toolResult.details.__synthetic === true &&
+				toolResult.details.source === "assistant_stop_error" &&
+				toolResult.details.executed === false
 			) {
 				// Project only verified execution state. Keep full provider diagnostics
 				// in the persisted event, never masquerading as a local tool failure.
 				return {
 					role: "toolResult",
-					toolCallId: message.toolCallId,
-					toolName: message.toolName,
+					toolCallId: toolResult.toolCallId,
+					toolName: toolResult.toolName,
 					content: [{ type: "text", text: unexecutedToolContinuation.trim() }],
 					isError: false,
-					timestamp: message.timestamp,
-					attribution: message.attribution ?? "agent",
+					timestamp: toolResult.timestamp,
+					attribution: toolResult.attribution ?? "agent",
 				};
 			}
 			return {
-				...message,
-				content: getPrunedToolResultContent(message as ToolResultMessage),
-				attribution: message.attribution ?? "agent",
+				...toolResult,
+				content: getPrunedToolResultContent(toolResult),
+				attribution: toolResult.attribution ?? "agent",
 			};
+		}
 		default:
 			return undefined;
 	}

@@ -120,6 +120,8 @@ The writer (`FrameWriter`):
    the shell never writes over the last history row.
 2. Anchors the mutable viewport immediately below history.
 3. Normalizes and width-fits rows, writes only changed rows with autowrap off.
+   Trailing spaces that paint nothing (no background, underline, inverse,
+   strike, overline or open hyperlink) become an erase to the line end.
 4. Parks the hardware cursor inside the synchronized-output frame.
 
 History and viewport have different update rules. History is an ordered
@@ -134,8 +136,17 @@ line, line feeds on the bottom row push them into scrollback, surviving rows
 shift into place with DL/IL (never deleting on the top row, which Terminal.app
 archives into scrollback), and only rows that still differ are rewritten. Every
 intermediate screen is the previous frame scrolled or shifted, never a row
-beside its stale copy or an erased band awaiting repaint. Frames with images or
+beside its stale copy or an erased band awaiting repaint. With synchronized
+output the terminal shows only whole frames, so the same shifting skips the
+stale-copy clears; it runs when history scrolls in, the viewport shrinks, or at
+least three rows changed and two of them only moved. Frames with images or
 OSC 66 text keep the plain row-rewrite path.
+
+On the alternate screen a frame whose changed rows mostly moved by the same
+distance scrolls them in place: DECSTBM margins around the changed band, DL or
+IL, margins reset, then only rows that still differ from the scrolled screen
+are rewritten. Images, Kitty placements and raster anchors keep the row
+rewrite.
 
 Visible overlays are screen-coordinate content. They composite over the
 viewport and never become history.
@@ -143,6 +154,19 @@ viewport and never become history.
 The writer is fail-stop: a sink write that throws stops it for good (no later
 write, no acknowledgement of the batch that failed) and rethrows. The process
 driver also stops on a failing or stalled stdout.
+
+On a TTY (a Windows console included) the process sink queues writes and hands
+them to the OS as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
+handling. A write that cannot take the rest of the queue ends between escape
+sequences (past a line end or a string terminator, or before a CSI; ConPTY
+pieces follow the same rule), and TSP messages go out in chunks that fit one
+write, so another process writing to the terminal lands between sequences, never
+inside one. While more than 64 KiB wait, the driver holds frames and repaints once
+the queue drains. A crash or hard exit cannot await the queue: a running
+session drops the stale frame backlog (a short tail still goes out), closes
+whatever the cut left open without moving the cursor, and tears down afresh; a
+stop already in progress writes its queued teardown out synchronously, since it
+cannot be produced again.
 
 ### 2.1 Viewport allocation
 
@@ -164,8 +188,15 @@ popup) draw over the transcript instead of taking room from it: the room for
 Once the viewport has reached the bottom of the screen it keeps its height
 there: when live content shrinks, blank rows between the live main rows and the
 dock keep the dock at the bottom. Those rows are not live rows: retirement and
-allocation never count them. A replay and a resize reset it; a fullscreen
-layer leaves the normal screen, and so the pinned viewport, as it was.
+allocation never count them. The dock stays on the bottom row when the backend
+replays history because previously emitted rows changed or retired blocks were
+replaced. A caller rebuilding the same transcript can request the same behavior
+with `replayHistory({ preserveDock: true })`, as the coding agent does during
+compaction. When a settled resize clears the normal screen and rebuilds history
+(for example, on ConPTY), a dock that already occupied the last row there
+returns to the last row at the new size. Other resize scrollback policies keep
+their existing placement. A plain `replayHistory()` or a display reset starts
+a fresh viewport. A fullscreen layer leaves the normal screen in place.
 
 ### 2.2 Fullscreen screen mode
 
@@ -180,9 +211,13 @@ is left as it was.
   natural height (what inline history would hold): no allocation, no summary
   row, no retirement, no history batch. Layers composite over the frame;
   a fullscreen layer replaces it as it does inline.
-- The window follows the tail, or is anchored to a `main` node and a row of its
-  entry (its separator rows first). Output below an anchored window never moves
-  it. The scrollbar shows the position without taking a transcript row.
+- The window follows the tail or stays anchored to a row of a `main` block.
+  When a width change rewraps matching plain text, the window keeps the original
+  reading point or paragraph gap until you scroll again. If the rows no longer
+  match, for example when a tool card adds a gutter on each wrapped row, the
+  window keeps the last displayed row number within that block. Output below
+  the window never moves it. The scrollbar shows the position without taking
+  a transcript row.
   With the scrollbar off, its last row reads `↓ N lines below` if room allows.
   Leading blank dock padding yields to transcript rows. An anchor whose rows from
   there on fit (scrolled to the end, a taller screen, the blocks below
@@ -260,8 +295,9 @@ resize, so a same-size handoff conservatively preserves history for that next
 resize too. Later resizes use the configured policy. Terminal replies and
 focus/mouse-motion reports do not end it; explicit display resets still replay.
 
-In-place resize (Warp by default outside multiplexers/ConPTY, or forced with
-`PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
+In-place resize (by default: Warp outside multiplexers/ConPTY, Herdr panes,
+and Herdr desktop terminals outside multiplexers and native Windows ConPTY; or
+forced with `PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
 settles. `PI_TUI_RESIZE_IN_PLACE=0` forces the borrowed-buffer path.
 See [runtime resize details](./tui-runtime-internals.md#resize).
 
@@ -330,7 +366,8 @@ native TSP surfaces keep their own image transport.
 ### Native rendering (Tern Surface Protocol)
 
 `ProcessTerminal` also sends the TSP `hello` query (APC `tsp`) behind a `tsp`
-DA1 sentinel owner. `PI_TUI_NATIVE=0` disables it; multiplexers, devenv's
+DA1 sentinel owner. `PI_TUI_NATIVE=0` or Tern's `TERN_TSP=0` (which outranks
+`PI_TUI_NATIVE=1`) disables it; multiplexers, devenv's
 reloading shell (`DEVENV_RELOAD_FILE`: its terminal layer forwards DA1 but drops
 APC) and Bun tests skip it by default, while `PI_TUI_NATIVE=1` forces the probe
 (tmux still needs `@tern-tsp`). With `TERM_PROGRAM=tern` only a multiplexer's

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
-import { SkillDescriptionCatalog } from "@oh-my-pi/pi-coding-agent/extensibility/skill-descriptions";
+import * as skillDescriptions from "@oh-my-pi/pi-coding-agent/extensibility/skill-descriptions";
 import {
 	isSkillAdvertisementVisible,
 	isSkillAvailable,
@@ -110,16 +110,14 @@ describe("skill advertisement visibility", () => {
 	});
 
 	it("filters original descriptions before compression even with the model display disabled", async () => {
-		const catalog = new SkillDescriptionCatalog();
-		const render = spyOn(catalog, "render");
+		const render = spyOn(skillDescriptions, "renderSkillDescriptions");
 		const { systemPrompt } = await buildSystemPrompt({
 			cwd: process.cwd(),
 			contextFiles: [],
 			activeRepoContext: null,
 			workspaceTree: { rootPath: process.cwd(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
-			systemPromptTemplate: "{{#each skills}}{{name}}: {{description}}{{/each}}",
+			systemPromptTemplate: "{% for skill in skills %}{{ skill.name }}: {{ skill.description }}{% endfor %}",
 			skills: [skill, { ...skill, name: "visible", description: "Safe instructions" }],
-			skillDescriptions: catalog,
 			skillsSettings: { hideForModels: ["model"], hideKeywords: ["[release]*"] },
 			model: "vendor/model",
 			includeModelInPrompt: false,

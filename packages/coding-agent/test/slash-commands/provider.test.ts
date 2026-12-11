@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { buildModelSelectorCompletions } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-completions";
+import { buildModelRoleCompletions } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-completions";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
@@ -39,6 +39,7 @@ function harness(
 	const choices = [...(options.choices ?? [])];
 	const showHookSelector = vi.fn<InteractiveModeContext["showHookSelector"]>(async () => choices.shift());
 	const setText = vi.fn();
+	const clearDraft = vi.fn();
 	const refresh = vi.fn();
 	return {
 		session,
@@ -48,6 +49,7 @@ function harness(
 		notifyConfigChanged,
 		showHookSelector,
 		setText,
+		clearDraft,
 		refresh,
 		runtime: { session, settings, output, notifyConfigChanged } as unknown as SlashCommandRuntime,
 		tuiRuntime: {
@@ -57,7 +59,7 @@ function harness(
 				settings,
 				showStatus: output,
 				showHookSelector,
-				composer: { setText },
+				composer: { setText, clearDraft },
 				statusLine: { refresh },
 			} as unknown as InteractiveModeContext,
 		},
@@ -102,7 +104,7 @@ describe("/provider command", () => {
 		Object.assign(h.session, {
 			modelRegistry: { getAvailable: () => models.filter(model => !h.session.isProviderForbidden(model.provider)) },
 		});
-		const completions = buildModelSelectorCompletions(h.tuiRuntime);
+		const completions = buildModelRoleCompletions(h.tuiRuntime);
 		expect(completions("@smol")).toBeNull();
 		expect(completions("@slow")?.map(item => item.label)).toEqual(["@slow"]);
 		await h.session.setForbiddenProviders([]);
@@ -229,7 +231,7 @@ describe("/provider command", () => {
 		expect(h.setForbiddenProviders.mock.calls).toEqual([[["openai"]]]);
 		expect(h.outputs[0]).toContain("Use /model");
 		expect(h.refresh).toHaveBeenCalledTimes(1);
-		expect(h.setText).toHaveBeenCalledWith("");
+		expect(h.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(h.settings.set).not.toHaveBeenCalled();
 	});
 

@@ -1,29 +1,28 @@
-/**
- * A turn's states as Tern holds them (settled blocks that change after all: a
- * display toggle, a background job's frames; the composer's Stop and mode
- * chip; the todo reminder's place in `main`) and as terminal rows draw them.
- */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { describe, expect, it, vi } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
+import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	cfgCompactionIdleEnabled,
+	cfgCompactionIdleMethodOrder,
+	cfgCompactionIdleThresholdTokens,
+	cfgCompactionSpotlightTargetTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { compactionLabel } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { todoReminderBlock } from "../../src/modes/controllers/event-blocks";
-import { initTheme } from "../../src/ui/theme/service";
-import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
 import { nativeShell } from "../helpers/native-shell";
+import { useModeHarness } from "../helpers/tcodingagen19";
+import { createModeTerminal } from "../helpers/mode-terminal";
 
 const USAGE = {
 	input: 0,
@@ -40,61 +39,38 @@ function parentOf(node: { readonly id: string; readonly parent: string | null })
 	return node.parent;
 }
 
+const message: AssistantMessage = {
+	role: "assistant",
+	content: [
+		{ type: "thinking", thinking: "Considering the request carefully." },
+		{ type: "text", text: "Answer after thinking." },
+	],
+	api: "anthropic-messages",
+	provider: "anthropic",
+	model: "claude-sonnet-4-5",
+	stopReason: "stop",
+	usage: USAGE,
+	timestamp: 10,
+};
+
+const reminder: TranscriptEvent = {
+	type: "todo_reminder",
+	todos: [{ content: "Add tests", status: "in_progress" }],
+	attempt: 1,
+	maxAttempts: 3,
+};
+
 describe("turn states", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-	let term: ModeTerminal;
-
-	beforeAll(() => {
-		initTheme();
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-turn-states-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
-		});
-		term = createModeTerminal({ columns: 120, rows: 32 });
-		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, new EventBus(), term.frame);
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		mode?.stop();
-		await mode?.shell.stop();
-		term?.dispose();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		resetSettingsForTest();
+	const harness = useModeHarness({
+		eventBus: true,
+		setToolUIContext: () => {},
+		terminal: { columns: 120, rows: 32 },
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
 	});
 
 	it("hides and shows a finished reply’s thinking when thinking visibility changes", async () => {
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{ type: "thinking", thinking: "Considering the request carefully." },
-				{ type: "text", text: "Answer after thinking." },
-			],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: USAGE,
-			timestamp: 10,
-		};
+		const { mode } = harness;
+
 		mode.noteDisplayableThinkingContent(message);
 		mode.presentAssistant(message);
 		await using ui = await nativeShell(mode.shell);
@@ -109,34 +85,29 @@ describe("turn states", () => {
 	});
 
 	it("hides thinking from the first reply when the setting is on at startup", async () => {
-		mode.stop();
-		await mode.shell.stop();
-		term.dispose();
+		const { session, mode: original } = harness;
+		original.stop();
+		await original.shell.stop();
+		harness.term.dispose();
 		session.setThinkingLevel(Effort.High);
 		cfgHideThinkingBlock.set(settings, true);
-		term = createModeTerminal({ columns: 120, rows: 32 });
-		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, new EventBus(), term.frame);
-		// No reasoning has streamed yet: the reply renders straight from the startup state.
-		mode.presentAssistant({
-			role: "assistant",
-			content: [
-				{ type: "thinking", thinking: "Considering the request carefully." },
-				{ type: "text", text: "Answer after thinking." },
-			],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: USAGE,
-			timestamp: 10,
-		});
-		await using ui = await nativeShell(mode.shell);
-		const reply = parentOf(ui.node("md"));
-		expect(ui.get(reply).c.map(child => ui.get(child).k)).toEqual(["md"]);
-		expect(ui.node("md").p.text).toBe("Answer after thinking.");
+		const term = createModeTerminal({ columns: 120, rows: 32 });
+		const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, new EventBus(), term.frame);
+		try {
+			mode.presentAssistant(message);
+			await using ui = await nativeShell(mode.shell);
+			const reply = parentOf(ui.node("md"));
+			expect(ui.get(reply).c.map(child => ui.get(child).k)).toEqual(["md"]);
+			expect(ui.node("md").p.text).toBe("Answer after thinking.");
+		} finally {
+			mode.stop();
+			await mode.shell.stop();
+			term.dispose();
+		}
 	});
 
 	it("keeps filling a returned background card with its job’s frames", async () => {
+		const { mode } = harness;
 		const card = mode.presentToolCall({
 			name: "bash",
 			args: { command: "sleep 30" },
@@ -156,14 +127,8 @@ describe("turn states", () => {
 	});
 
 	it("sends the todo reminder as a checklist of its own in main, hidden with tool activity", async () => {
-		mode.present(() =>
-			todoReminderBlock(
-				[{ content: "Add tests", status: "in_progress" }],
-				1,
-				3,
-				() => mode.toolActivity !== "hidden",
-			),
-		);
+		const { mode } = harness;
+		mode.presentEvent(() => reminder);
 		await using ui = await nativeShell(mode.shell);
 		const checklist = ui.node("checklist");
 		expect(parentOf(checklist).endsWith("main")).toBe(true);
@@ -173,9 +138,8 @@ describe("turn states", () => {
 	});
 
 	it("keeps the todo reminder box’s filled padding rows in terminal rows", () => {
-		const block = mode.present(() =>
-			todoReminderBlock([{ content: "Add tests", status: "in_progress" }], 1, 3, () => true),
-		);
+		const { mode } = harness;
+		const block = mode.presentEvent(() => reminder);
 		const rows = paintNode(staticEnvironment(loadThemeSync("dark"), { now: 0 }), block.node, 60).rows;
 		// A filled row above the header and one below the list; the blank row above the box is the separator's.
 		expect(rows.map(row => stripEscapes(row).trim())).toEqual([
@@ -189,6 +153,7 @@ describe("turn states", () => {
 	});
 
 	it("offers Send again once a stopped submission has returned", async () => {
+		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell);
 		const input = mode.startPendingSubmission({ text: "stop me" });
 		expect(ui.node("text", "stop").p.text).toBe("Stop");
@@ -199,6 +164,7 @@ describe("turn states", () => {
 	});
 
 	it("clears the optimistic loading animation when prompt returns without a model turn", async () => {
+		const { mode, session } = harness;
 		vi.spyOn(session, "prompt").mockResolvedValue(true);
 		vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
 		const input = mode.startPendingSubmission({ text: "/extension-no-turn" });
@@ -214,6 +180,7 @@ describe("turn states", () => {
 	});
 
 	it("names a `?` draft’s mode on the composer and leads it with the btw chip", async () => {
+		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell);
 		mode.composer.setText("? what is this");
 		mode.isBtwMode = true;
@@ -223,7 +190,8 @@ describe("turn states", () => {
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor.btw-ask");
 		const chip = ui.get(line.c[0]!);
 		expect(chip.p).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(ui.get(chip.c[0]!).p.spans).toEqual([{ s: "btwMode", t: "btw" }]);
+		expect(ui.get(chip.c[0]!).k).toBe("icon");
+		expect(ui.get(chip.c[0]!).p).toMatchObject({ name: "question" });
 		// The chip stands in for the sigil; the question stays prose.
 		expect(editor.p.decor).toEqual([{ from: 0, to: 2, s: "hide" }]);
 		expect(editor.p.lang).toBeUndefined();
@@ -231,5 +199,57 @@ describe("turn states", () => {
 		mode.updateEditorBorderColor();
 		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor");
+	});
+
+	it("shows a cancellable leading compaction chip on cold resume and model switch, and dismisses it on Backspace at offset 0", async () => {
+		const { mode, session } = harness;
+		session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: 1 });
+		session.sessionManager.appendMessage(message);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		cfgCompactionIdleEnabled.set(session.settings, true);
+		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionIdleThresholdTokens.set(session.settings, 1);
+		cfgCompactionSpotlightTargetTokens.set(session.settings, 80_000);
+		session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		mode.eventController.subscribeToAgent();
+		new InputController(mode).setupKeyHandlers();
+		mode.syncComposerState();
+		await using ui = await nativeShell(mode.shell);
+
+		const line = () => ui.get(parentOf(ui.node("editor")));
+		// Old resumed session (timestamp: 10) already shows the chip before any model switch.
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "idle-timeout",
+			targetTokens: 80_000,
+		});
+		const initialChip = ui.get(line().c[0]!);
+		expect(initialChip.p).toMatchObject({
+			role: "omp.composer.mode",
+			tone: "accent",
+			title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
+			actions: { click: "compaction.cancel" },
+		});
+		const symbols = currentTheme().symbols;
+		const cold = compactionLabel("shake", "pending", symbols, "cold-resume");
+		expect(ui.get(initialChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${cold} <80k` }]);
+
+		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the chip.
+		mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(line().c).toHaveLength(1);
+
+		// Switching models afterwards re-arms the chip as a model-switch compaction.
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		await session.setModel(other);
+		await Promise.resolve();
+		expect(session.getPendingColdCompaction()).toMatchObject({
+			method: "shake",
+			reason: "model-switch",
+			targetTokens: 80_000,
+		});
+		const switchedChip = ui.get(line().c[0]!);
+		const switched = compactionLabel("shake", "pending", symbols);
+		expect(ui.get(switchedChip.c[0]!).p.spans).toEqual([{ s: "accent strong", t: `${switched} <80k` }]);
 	});
 });

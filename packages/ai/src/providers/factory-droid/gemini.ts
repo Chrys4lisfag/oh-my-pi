@@ -23,6 +23,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
+import { rawSseEvent } from "../../utils/sse-debug";
 import { dereferenceJsonSchema, normalizeSchemaForFactoryDroid, toolWireSchema } from "../../utils/schema";
 import {
 	extractGoogleErrorMessage,
@@ -38,6 +39,7 @@ import type { Content, GenerateContentResponse, Part } from "../google-types";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
+import { failStream } from "../assistant-stream";
 
 /** Factory's Gemini endpoint speaks native generateContent SSE at `/api/llm/g/v1/generate`. */
 
@@ -508,7 +510,7 @@ export function streamFactoryDroidGemini(
 			clearTimeout(firstEventTimer);
 			const chunks = iterateWithIdleTimeout(
 				readSseJson<GenerateContentResponse>(response.body, tracker.requestSignal, event =>
-					options.onSseEvent?.({ event: event.event, data: event.data, raw: [...event.raw] }, model),
+					options.onSseEvent?.(rawSseEvent(event), model),
 				),
 				{
 					idleTimeoutMs,
@@ -631,14 +633,7 @@ export function streamFactoryDroidGemini(
 				provider: model.provider,
 				abortTracker: tracker,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime !== undefined) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		} finally {
 			clearTimeout(firstEventTimer);
 		}

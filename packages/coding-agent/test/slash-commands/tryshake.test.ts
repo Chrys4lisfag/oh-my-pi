@@ -1,9 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	ACP_BUILTIN_SLASH_COMMANDS,
-	executeAcpBuiltinSlashCommand,
-} from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-lifecycle";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 
@@ -99,6 +97,7 @@ describe("/tryshake slash command", () => {
 		const malformed = createRuntime();
 		expect(await executeAcpBuiltinSlashCommand("/tryshake step nope", malformed.runtime)).toEqual({
 			consumed: true,
+			failed: true,
 		});
 		expect(malformed.setTryShakeCheckpointStepTokens).not.toHaveBeenCalled();
 		expect(malformed.output).toHaveBeenCalledWith("Usage: /tryshake step <tokens> (for example 150k)");
@@ -109,7 +108,7 @@ describe("/tryshake slash command", () => {
 			["/tryshake step 2m", 2_000_000],
 		] as const) {
 			const h = createRuntime();
-			expect(await executeAcpBuiltinSlashCommand(command, h.runtime)).toEqual({ consumed: true });
+			expect(await executeAcpBuiltinSlashCommand(command, h.runtime)).toEqual({ consumed: true, failed: true });
 			expect(h.setTryShakeCheckpointStepTokens).toHaveBeenCalledWith(parsed);
 			expect(h.stepTokens()).toBe(150_000);
 			expect(h.output).toHaveBeenCalledWith("step out of range");
@@ -133,9 +132,12 @@ describe("/tryshake slash command", () => {
 	});
 
 	it("advertises step argument metadata to ACP and TUI clients", () => {
-		const advertised = ACP_BUILTIN_SLASH_COMMANDS.find(command => command.name === "tryshake");
+		// ACP advertises handled builtins with `acpInputHint ?? inlineHint` as the input hint.
+		const advertised = BUILTIN_SLASH_COMMANDS_INTERNAL.find(
+			command => command.name === "tryshake" && command.handle !== undefined,
+		);
 		expect(advertised).toBeDefined();
-		expect(advertised?.input?.hint).toBe("[on|off|status|step <tokens>]");
+		expect(advertised?.acpInputHint ?? advertised?.inlineHint).toBe("[on|off|status|step <tokens>]");
 		const lifecycle = BUILTIN_LIFECYCLE_SLASH_COMMANDS.find(command => command.name === "tryshake");
 		expect(lifecycle?.subcommands?.find(subcommand => subcommand.name === "step")).toMatchObject({
 			description: expect.stringContaining("checkpoint spacing"),

@@ -53,10 +53,9 @@ function transportIdentity(model: Model<Api>): string {
 /**
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the model's
- * opt-in TLS relaxation (`models.yml` → `tls`), the per-provider proxy, and
- * `PI_REQ_DEBUG` request/response recording — then calls `fetchImpl` (or the
- * model's default fetch) exactly once. Providers never layer transport concerns
- * themselves.
+ * opt-in TLS relaxation (`models.yml` → `tls`), the proxy, and `PI_REQ_DEBUG`
+ * request/response recording — then calls `fetchImpl` (or the model's default
+ * fetch) exactly once. Providers never layer transport concerns themselves.
  *
  * The TLS relaxation is applied after the CA bundle so `rejectUnauthorized`
  * lands beside `tls.ca` rather than replacing it: a private gateway can carry
@@ -97,6 +96,8 @@ export function transportFetch(
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	const configuredExtraBody = getConfiguredExtraBody(model);
+	// Cowork uses node:https, which does not read the standard proxy variables.
+	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing
@@ -112,7 +113,7 @@ export function transportFetch(
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (model.tls?.rejectUnauthorized === false) init = withInsecureTlsInit(init);
-		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		if (!isRequestDebugEnabled()) return base(input, init);
 		const session = await createFetchRequestDebugSession(input, init);
 		return session.wrapResponse(await base(input, init));

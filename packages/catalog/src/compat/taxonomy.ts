@@ -431,8 +431,10 @@ export function stripThinkingVariantSuffix(model: string): string | undefined {
  * Classifies a model into its structured identity: reviewed override first,
  * then suffix collapse, then class/family/revision ranks over the logical id.
  *
- * Results are memoized per (provider, model, lenient) — the rule tree is
- * static per process. Cached identities are frozen and each caller receives
+ * Results are memoized per (provider, model) — the rule tree is static per
+ * process. A successful strict classification also serves lenient tokenizer
+ * and discovery lookups. A lenient classification may have suppressed an
+ * ambiguity, so it never serves a strict lookup. Each caller receives
  * a shallow copy, so a consumer that mutates its copy (e.g. `buildModel`
  * storing `policy.identity` on the model) cannot poison the cache or any
  * other model classified under the same key. Calls with an explicit
@@ -442,19 +444,16 @@ export function stripThinkingVariantSuffix(model: string): string | undefined {
  * reviewed-pattern matches unless `opts.lenient`.
  */
 // LRU sized above the bundled catalog so catalog-wide passes stay hot (a full `clear()` thrashed them).
-const classifyMemo = new LRUCache<string, ModelIdentity>({ max: 16384 });
-
-function classifyMemoKey(provider: string, modelId: string, lenient: boolean): string {
-	return `${provider.length}:${provider}${modelId.length}:${modelId}${lenient ? 1 : 0}`;
-}
+const classifyMemo = new LRUCache<string, { identity: ModelIdentity; strict: boolean }>({ max: 16384 });
 
 export function classifyModel(provider: string, modelId: string, opts?: ClassifyOptions): ModelIdentity {
 	if (opts?.observedAtMs === undefined) {
-		const key = classifyMemoKey(provider, modelId, opts?.lenient === true);
+		const key = `${provider.length}:${provider}${modelId}`;
+		const lenient = opts?.lenient === true;
 		const cached = classifyMemo.get(key);
-		if (cached !== undefined) return { ...cached };
+		if (cached && (cached.strict || lenient)) return { ...cached.identity };
 		const identity = classifyModelUncached(provider, modelId, opts);
-		classifyMemo.set(key, Object.freeze(identity));
+		classifyMemo.set(key, { identity, strict: !lenient });
 		return { ...identity };
 	}
 	return classifyModelUncached(provider, modelId, opts);
@@ -507,6 +506,25 @@ export function billingVariantPlain(wireModel: string): string | undefined {
 }
 
 /**
+ * Strips a declared frontier-fold trailing marker (`:tee`, `-tee`, `-maas`)
+ * from a wire identifier, returning the id of the model it serves, so the
+ * frontier chart plots that route as the model. The route is separately
+ * priced, so a reference found by stripping it lends no cost. Reference-only
+ * markers outside that set (`-search`) name a distinct model and stay on their
+ * own point.
+ */
+export function frontierMarkerPlain(wireModel: string): string | undefined {
+	const lower = wireModel.toLowerCase();
+	for (const marker of rules.taxonomy.discovery.frontierTrailingMarkers) {
+		const split = wireModel.length - marker.length - 1;
+		if (split <= 0 || !lower.endsWith(marker)) continue;
+		const separator = wireModel[split];
+		if (separator === "-" || separator === ":") return wireModel.slice(0, split);
+	}
+	return undefined;
+}
+
+/**
  * Returns the plain wire identifier when `wireModel` is a declared
  * provider-scoped routing variant (`gpt-5.6-luna-wm` → `gpt-5.6-luna`).
  */
@@ -519,47 +537,6 @@ export function routingVariantPlain(provider: string, wireModel: string): string
 		if (wireModel.slice(split).toLowerCase() === rule.suffix) return wireModel.slice(0, split);
 	}
 	return undefined;
-}
-
-/** Whether `provider`'s discovery recovers canonical intrinsic parameters. */
-export function recoversCanonicalParams(provider: string): boolean {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.discovery.canonicalRecovery.includes(lower);
-}
-
-/** The full responses-route hint group containing `provider`, when declared. */
-export function responsesHintGroup(provider: string): readonly string[] | undefined {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.discovery.responsesHintGroups.find(group => group.includes(lower));
-}
-
-/** Exact model ids authored onto a provider's responses route. */
-export function responsesRouteModels(provider: string): readonly string[] | undefined {
-	return rules.taxonomy.discovery.responsesRouteModels[provider.toLowerCase()];
-}
-
-/** Whether `provider` declares dynamic effort-sibling families. */
-export function supportsDynamicEffortSiblings(provider: string): boolean {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.collapse.effortFamilies.some(family => family.provider === lower && family.logical.length > 0);
-}
-
-/** The reviewed effort-family seeds declared for `provider`. */
-export function effortFamiliesFor(provider: string): readonly { logical: string; aliases: readonly string[] }[] {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.collapse.effortFamilies.filter(family => family.provider === lower);
-}
-
-/** The standard-lane id when `model` ends in a declared effort lane for `provider`. */
-export function stripEffortLane(provider: string, model: string): string {
-	const lowerProvider = provider.toLowerCase();
-	for (const lane of rules.taxonomy.collapse.lanes) {
-		if (!lane.providers.includes(lowerProvider)) continue;
-		const split = model.length - lane.suffix.length;
-		if (split < 0) continue;
-		if (model.slice(split).toLowerCase() === lane.suffix) return model.slice(0, split);
-	}
-	return model;
 }
 
 /** The declared collapse suffix vocabulary (read-only view for collapse logic). */

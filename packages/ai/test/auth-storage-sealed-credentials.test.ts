@@ -35,19 +35,15 @@ describe("sealed credential rows", () => {
 		new SqliteAuthCredentialStore(new Database(dbPath), options);
 
 	function rawRows(): Array<{ data: string; salt: string | null }> {
-		const db = new Database(dbPath, { readonly: true });
-		try {
-			return db.query("SELECT data, salt FROM auth_credentials ORDER BY id").all() as Array<{
-				data: string;
-				salt: string | null;
-			}>;
-		} finally {
-			db.close();
-		}
+		using db = new Database(dbPath, { readonly: true });
+		return db.query("SELECT data, salt FROM auth_credentials ORDER BY id").all() as Array<{
+			data: string;
+			salt: string | null;
+		}>;
 	}
 
 	beforeEach(() => {
-		dir = TempDir.createSync("@pi-auth-sealed-");
+		dir = TempDir.createSync("pi-auth-sealed-");
 		dbPath = path.join(dir.path(), "agent.db");
 	});
 
@@ -108,7 +104,7 @@ describe("sealed credential rows", () => {
 		expect(rawRows().map(row => row.salt === null)).toEqual([true, true]);
 
 		dir.removeSync();
-		dir = TempDir.createSync("@pi-auth-sealed-");
+		dir = TempDir.createSync("pi-auth-sealed-");
 		dbPath = path.join(dir.path(), "agent.db");
 		const sealing = open({ cipher, encrypt: true });
 		await sealing.upsertAuthCredential(PROVIDER, login);
@@ -131,5 +127,25 @@ describe("sealed credential rows", () => {
 		optedOut.close();
 
 		expect(rawRows().map(row => row.salt === null)).toEqual([false, true]);
+	});
+
+	it("forcing encryption off unseals what the key opens, so later opens need no vault", async () => {
+		const sealing = open({ cipher, encrypt: true });
+		await sealing.upsertAuthCredential(PROVIDER, login);
+		sealing.close();
+		const foreign = open({ cipher: new CredentialCipher(new Uint8Array(32).fill(9)), encrypt: true });
+		await foreign.upsertAuthCredential("perplexity", { type: "api_key", key: "pplx-foreign" });
+		foreign.close();
+
+		const optedOut = open({ cipher });
+		await optedOut.unlock({ encrypt: false });
+		optedOut.close();
+		const [unsealed, stillSealed] = rawRows();
+		expect(unsealed!.salt).toBeNull();
+		expect(stillSealed!.salt).not.toBeNull();
+
+		const vaultless = open();
+		expect(vaultless.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([login]);
+		vaultless.close();
 	});
 });
