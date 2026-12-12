@@ -40,18 +40,24 @@ import {
 	forkConversation,
 	readConversationCheckpoint,
 } from "./conversation-store";
+import { splitHostPrompt } from "./host-prompt";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
+	instructionsDigest,
 	type Ledger,
 	lateToolResultPrompt,
 	ledgerEntries,
 	planTurn,
+	promptTextBytes,
 	replayPrompt,
+	systemInstructionsDelivery,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
+
+const NO_INSTRUCTIONS = instructionsDigest("");
 
 const AGENT_NAME = "bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
@@ -138,9 +144,18 @@ interface AgyProcess extends AgyTransport {
 	onClosed(): void;
 }
 
+/** The `_meta` that sets agy's session system prompt, with its digest. */
+interface SessionPrompt {
+	meta: { antigravity: { systemPrompt: { append: string } } };
+	digest: string;
+}
+
 interface Conversation {
 	id: string;
-	systemKey: string;
+	/** Digest of the host instructions the conversation history holds; undefined when unknown. */
+	instructions: string | undefined;
+	/** Digest of the system prompt agy last created or loaded the session with. */
+	session: string;
 	loaded: boolean;
 	/** omp model id the conversation was last configured for. */
 	model?: string;
@@ -176,10 +191,18 @@ interface PendingCall {
 
 interface Turn {
 	conversationId: string;
+	/** Set while the turn only delivers a part of the host instructions. */
+	priming?: Priming;
 	response: PromiseWithResolvers<PromptResponse>;
 	stopped: PromiseWithResolvers<never>;
 	cancelling: boolean;
 	cancellation?: Promise<void>;
+}
+
+interface Priming {
+	acknowledged: PromiseWithResolvers<void>;
+	/** Acknowledgement text; never reaches the step. */
+	text: string;
 }
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
@@ -270,8 +293,13 @@ export class AgyHost implements ProviderSessionState {
 			const cwd = options.cwd ?? process.cwd();
 			const tools = (context.tools ?? []).map(toMcpTool);
 			const toolsKey = stableStringifyJson(tools);
-			const system = (context.systemPrompt ?? []).join("\n\n");
-			const systemKey = system;
+			const hostPrompt = splitHostPrompt(context.systemPrompt ?? []);
+			const system = hostPrompt.core;
+			const instructions = instructionsDigest(system);
+			const session: SessionPrompt = {
+				meta: { antigravity: { systemPrompt: { append: hostPrompt.session } } },
+				digest: instructionsDigest(hostPrompt.session),
+			};
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
@@ -280,8 +308,7 @@ export class AgyHost implements ProviderSessionState {
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
 				(processMoves ||
-					this.#conversation?.systemKey !== systemKey ||
-					this.#conversation.model !== model.id ||
+					this.#conversation?.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
 			if (
 				plan.kind === "resume" &&
@@ -300,10 +327,16 @@ export class AgyHost implements ProviderSessionState {
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
+			let loadedInstructions: string | undefined;
 			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
-				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
+				// session/load replaces agy's system prompt, so a changed one reloads once nothing is in flight.
+				const sessionMoves = conversation.session !== session.digest && !this.#pending && !this.#turn;
+				if (!conversation.loaded || sessionMoves) {
+					loadId = conversation.id;
+					loadedInstructions = conversation.instructions;
+				}
 			} else if (plan.kind === "restore") {
 				let forkId: string | undefined;
 				try {
@@ -314,11 +347,12 @@ export class AgyHost implements ProviderSessionState {
 				if (forkId) {
 					this.#ownedConversations.add(forkId);
 					loadId = forkId;
+					loadedInstructions = plan.instructions;
 				} else plan = { kind: "fresh", replay: [...context.messages] };
 			}
 			if (loadId) {
 				try {
-					await this.#setup(this.#loadConversation(loadId, system, systemKey, cwd));
+					await this.#setup(this.#loadConversation(loadId, cwd, loadedInstructions, session));
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
@@ -331,13 +365,14 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
-					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
+					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: session.meta }),
 				);
 				conversationStorePath(this.#geminiDir, created.sessionId);
 				this.#ownedConversations.add(created.sessionId);
 				this.#conversation = {
 					id: created.sessionId,
-					systemKey,
+					instructions: NO_INSTRUCTIONS,
+					session: session.digest,
 					loaded: true,
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
@@ -351,14 +386,22 @@ export class AgyHost implements ProviderSessionState {
 				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && pending?.state === "detached") {
 					this.#releasePending();
-					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
+					await this.#promptWithInstructions(
+						system,
+						instructions,
+						lateToolResultPrompt(plan.toolResult),
+						plan.input.flatMap(inputBlocks),
+						!this.#turn,
+					);
 				} else {
 					pending?.expiry.cancel();
 					const delivery = plan.toolResult && toolResultDelivery(plan.toolResult);
-					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
-					if (steer.length > 0) {
+					const prefix = delivery?.prompt ?? [];
+					const input = plan.input.flatMap(inputBlocks);
+					if (prefix.length + input.length > 0) {
 						const previous = this.#turn;
-						this.#prompt(steer);
+						// Without priming this sends synchronously, so the steer still precedes the held tool.
+						await this.#promptWithInstructions(system, instructions, prefix, input, !previous && !pending);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
 						if (previous)
 							await this.#setup(
@@ -382,7 +425,7 @@ export class AgyHost implements ProviderSessionState {
 				}
 			} else {
 				if (!replay?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
-				this.#prompt(replay);
+				await this.#promptWithInstructions(system, instructions, [], replay, true);
 			}
 			await step.done.promise;
 		} catch (error) {
@@ -557,7 +600,12 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	async #loadConversation(id: string, system: string, systemKey: string, cwd: string): Promise<void> {
+	async #loadConversation(
+		id: string,
+		cwd: string,
+		instructions: string | undefined,
+		session: SessionPrompt,
+	): Promise<void> {
 		conversationStorePath(this.#geminiDir, id);
 		const agy = this.#requireProcess();
 		await this.#unloadConversation();
@@ -569,13 +617,14 @@ export class AgyHost implements ProviderSessionState {
 				sessionId: id,
 				cwd,
 				mcpServers: [],
-				_meta: systemMeta(system),
+				_meta: session.meta,
 			});
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");
 			this.#conversation = {
 				id,
-				systemKey,
+				instructions,
+				session: session.digest,
 				loaded: true,
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
@@ -616,11 +665,57 @@ export class AgyHost implements ProviderSessionState {
 		conversation.requestedEffort = effort;
 	}
 
-	#prompt(blocks: ContentBlock[]): void {
+	/**
+	 * Sends `prefix`, the host instructions when the conversation lacks the current text, then `input`.
+	 * Parts that do not fit beside the input are primed first as acknowledged turns; the conversation
+	 * counts as holding the instructions only once the prompt with the last part is sent. Priming is
+	 * impossible while another turn or a parked tool owns the conversation: delivery then waits.
+	 */
+	async #promptWithInstructions(
+		system: string,
+		instructions: string,
+		prefix: ContentBlock[],
+		input: ContentBlock[],
+		canPrime: boolean,
+	): Promise<void> {
+		const conversation = this.#conversation;
+		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
+		let delivered: ContentBlock[] = [];
+		if (input.length > 0 && conversation.instructions !== instructions) {
+			const delivery = systemInstructionsDelivery(
+				system,
+				conversation.instructions !== NO_INSTRUCTIONS,
+				promptTextBytes([...prefix, ...input]),
+			);
+			if (delivery.priming.length === 0 || canPrime) {
+				if (delivery.priming.length > 0) conversation.instructions = undefined;
+				for (const part of delivery.priming) await this.#prime(part);
+				if (this.#conversation !== conversation)
+					throw new Error("Antigravity CLI conversation changed while sending its system instructions");
+				delivered = delivery.final;
+				conversation.instructions = instructions;
+			} else {
+				logger.debug("Antigravity CLI defers changed system instructions until the running turn ends");
+			}
+		}
+		this.#prompt([...prefix, ...delivered, ...input]);
+	}
+
+	/** One instructions part as its own turn; agy only acknowledges it and nothing reaches the step. */
+	async #prime(blocks: ContentBlock[]): Promise<void> {
+		const step = this.#step;
+		if (!step) throw new Error("Antigravity CLI request ended while sending its system instructions");
+		const acknowledged = Promise.withResolvers<void>();
+		this.#prompt(blocks, { acknowledged, text: "" });
+		await Promise.race([acknowledged.promise, step.interrupted.promise]);
+	}
+
+	#prompt(blocks: ContentBlock[], priming?: Priming): void {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const turn: Turn = {
 			conversationId: conversation.id,
+			priming,
 			response: Promise.withResolvers<PromptResponse>(),
 			stopped: Promise.withResolvers<never>(),
 			cancelling: false,
@@ -725,6 +820,10 @@ export class AgyHost implements ProviderSessionState {
 			return errorOutput(`Unknown tool: ${shownName}; no execution occurred.`);
 		}
 		const announced = await this.#awaitAnnouncement(name);
+		if (this.#process === agy && this.#turn?.priming) {
+			this.#fail(new Error("Antigravity CLI called a tool while receiving the host system instructions"));
+			return errorOutput("Tool call rejected; no execution occurred.");
+		}
 		const step = this.#step;
 		const live = step && !step.writer.done && !step.aborted ? step : undefined;
 		const conversationId = this.#conversation?.id;
@@ -813,6 +912,14 @@ export class AgyHost implements ProviderSessionState {
 			case "agent_message_chunk":
 			case "agent_thought_chunk": {
 				if (update.content.type !== "text") return;
+				const priming = this.#turn.priming;
+				if (priming) {
+					if (update.sessionUpdate !== "agent_message_chunk") return;
+					priming.text += update.content.text;
+					const exhausted = quotaNotice(RETRY_NOTICE, priming.text);
+					if (exhausted) this.#rateLimited(exhausted);
+					return;
+				}
 				this.#stream(
 					update.sessionUpdate === "agent_message_chunk" ? "text" : "thinking",
 					update.content.text,
@@ -820,9 +927,13 @@ export class AgyHost implements ProviderSessionState {
 				);
 				return;
 			}
-			case "usage_update":
+			case "usage_update": {
+				// agy compacts its own context without an ACP signal; collapsed usage means the instructions may be gone.
+				const conversation = this.#conversation;
+				if (conversation && update.used < this.#contextTokens / 2) conversation.instructions = undefined;
 				this.#contextTokens = update.used;
 				return;
+			}
 			case "tool_call": {
 				const name = MCP_TOOL_NAME.exec(update.title)?.[1];
 				if (!name) return;
@@ -874,6 +985,10 @@ export class AgyHost implements ProviderSessionState {
 	#turnEnded(turn: Turn, response: PromptResponse): void {
 		if (this.#turn !== turn || turn.cancelling) return;
 		this.#turn = undefined;
+		if (turn.priming) {
+			this.#primed(turn.priming, response);
+			return;
+		}
 		const step = this.#step;
 		if (!step || step.writer.done || this.#pending) {
 			this.#fail(new Error("Antigravity CLI ended a turn while its tool was still parked"));
@@ -914,9 +1029,27 @@ export class AgyHost implements ProviderSessionState {
 			conversationId: turn.conversationId,
 			digest,
 			checkpoint,
+			instructions: this.#conversation?.id === turn.conversationId ? this.#conversation.instructions : undefined,
 		});
 		this.#ledger = { entries: ledgerEntries(transcript) };
 		step.done.resolve();
+	}
+
+	/** Accepts a priming turn only when agy ended it normally with an acknowledgement and no warning. */
+	#primed(priming: Priming, response: PromptResponse): void {
+		const text = priming.text.trim();
+		const exhausted = quotaNotice(FINAL_NOTICE, text);
+		if (exhausted) {
+			this.#fail(rateLimitError(exhausted));
+			return;
+		}
+		const warning = /⚠[^\n]*/.exec(text)?.[0];
+		if (response.stopReason !== "end_turn" || warning || !text) {
+			const cause = warning ?? (text ? `stop reason ${response.stopReason}` : "no acknowledgement");
+			this.#fail(new Error(`Antigravity CLI did not accept the host system instructions: ${cause}`));
+			return;
+		}
+		priming.acknowledged.resolve();
 	}
 
 	#fail(error: unknown): void {
@@ -962,10 +1095,6 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 			process.close();
 		},
 	};
-}
-
-function systemMeta(system: string): Record<string, unknown> {
-	return { antigravity: { systemPrompt: { append: system } } };
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {

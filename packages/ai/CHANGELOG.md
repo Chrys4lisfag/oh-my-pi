@@ -4,6 +4,7 @@
 
 ### Changed
 ### Fixed
+- The Antigravity CLI provider no longer fails every request with a rate-limit or content-filter error caused by omp's system prompt: agy's system prompt now holds its own short identity plus omp's skill list and command/MCP catalogs, and the rest of omp's system prompt is sent at the top of the conversation's first message (again when it changes or the conversation is rebuilt). A changed skill or MCP list reloads the same conversation with the new system prompt. Text larger than agy's 192,000-byte message limit is sent in parts that agy acknowledges before the request; if Google rejects those instructions, the request fails with "Antigravity CLI did not accept the host system instructions" and the reason
 - Models flagged `foldUserAfterToolResult` now receive a user message that arrives right after a tool result inside that tool result, instead of as a separate turn
 - LiteLLM requests now switch to another configured key when a 422 budget-exceeded response stops the current key ([#19860](https://github.com/can1357/oh-my-pi/issues/19860)).
 - GPT-6.2 system prompts are now sent as leading `developer` input messages on third-party Responses proxies too, so they hit the prompt cache instead of billing at the full input rate every turn ([openai/codex#62312](https://github.com/openai/codex/issues/62312))

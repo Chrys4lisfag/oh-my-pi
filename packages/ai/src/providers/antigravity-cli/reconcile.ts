@@ -15,6 +15,8 @@ import type {
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
+import systemInstructionsPartTemplate from "./system-instructions-part.md" with { type: "text" };
+import systemInstructionsTemplate from "./system-instructions.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
@@ -23,6 +25,20 @@ type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" 
 
 // agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
 const REPLAY_TEXT_LIMIT = 150_000;
+
+/** agy truncates the text of one user step (prompt blocks plus its own wrapping) to this many UTF-8 bytes. */
+export const AGY_STEP_BYTES = 192_000;
+/** Room left for agy's `<USER_REQUEST>` and `<ADDITIONAL_METADATA>` wrapping. */
+const STEP_MARGIN_BYTES = 16_000;
+export const STEP_BUDGET_BYTES = AGY_STEP_BYTES - STEP_MARGIN_BYTES;
+
+/** Host system instructions split to fit agy's user-step limit. */
+export interface InstructionsDelivery {
+	/** Leading parts, each sent as its own prompt that agy only acknowledges. */
+	priming: ContentBlock[][];
+	/** Blocks that precede the user input in the final prompt; empty when every part was primed. */
+	final: ContentBlock[];
+}
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -50,6 +66,8 @@ export type TurnPlan =
 			conversationId: string;
 			digest: string;
 			checkpoint: AntigravityCliCheckpoint;
+			/** Digest of the host instructions the checkpointed conversation holds; undefined when unrecorded. */
+			instructions?: string;
 			replay: Message[];
 	  }
 	| { kind: "fresh"; replay: Message[] };
@@ -85,6 +103,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			conversationId: payload.conversationId,
 			digest: payload.digest,
 			checkpoint: payload.checkpoint,
+			instructions: payload.instructions,
 			replay: messages.slice(index + 1),
 		};
 	}
@@ -99,6 +118,110 @@ export function transcriptDigest(messages: readonly Message[]): string {
 		hash.update("\n");
 	}
 	return hash.digest("hex");
+}
+
+/** Fingerprint of host system instructions; the empty text's digest means none were delivered. */
+export function instructionsDigest(system: string): string {
+	return new Bun.SHA256().update(system).digest("hex");
+}
+
+/**
+ * Host system instructions for the top of a user prompt. Text that does not fit one agy step
+ * alongside `followingBytes` of prompt text is split on paragraph (else line) boundaries into
+ * numbered parts; the last part travels with the request, earlier ones are primed separately.
+ */
+export function systemInstructionsDelivery(
+	system: string,
+	replaces: boolean,
+	followingBytes: number,
+): InstructionsDelivery {
+	const whole = wrapInstructions(system, { replaces });
+	if (byteLength(whole) + followingBytes <= STEP_BUDGET_BYTES)
+		return { priming: [], final: [{ type: "text", text: whole }] };
+	const overhead = byteLength(primingText("", { replaces: true, part: 9_999, parts: 9_999, last: false }));
+	const capacity = STEP_BUDGET_BYTES - overhead;
+	const units = instructionUnits(system, capacity);
+	// Fill from the end so the request carries the largest part that still fits beside it.
+	const reversed: string[] = [];
+	let current: string[] = [];
+	let size = 0;
+	let limit = Math.max(0, capacity - followingBytes);
+	for (let index = units.length - 1; index >= 0; index--) {
+		const unit = units[index]!;
+		const bytes = byteLength(unit);
+		if (size + bytes > limit) {
+			reversed.push(current.reverse().join(""));
+			current = [];
+			size = 0;
+			limit = capacity;
+		}
+		current.push(unit);
+		size += bytes;
+	}
+	reversed.push(current.reverse().join(""));
+	const [last = "", ...earlier] = reversed;
+	const primed = earlier.reverse();
+	const parts = primed.length + (last ? 1 : 0);
+	return {
+		priming: primed.map((text, index) => [
+			{
+				type: "text",
+				text: primingText(text, {
+					replaces: replaces && index === 0,
+					part: index + 1,
+					parts,
+					last: index + 1 === parts,
+				}),
+			},
+		]),
+		final: last ? [{ type: "text", text: wrapInstructions(last, { replaces: false, part: parts, parts }) }] : [],
+	};
+}
+
+/** UTF-8 size of the text agy receives from these prompt blocks. */
+export function promptTextBytes(blocks: readonly ContentBlock[]): number {
+	let bytes = 0;
+	for (const block of blocks) if (block.type === "text") bytes += byteLength(block.text);
+	return bytes;
+}
+
+type InstructionsPart = {
+	replaces: boolean;
+	part?: number;
+	parts?: number;
+};
+
+function wrapInstructions(text: string, part: InstructionsPart): string {
+	const opening = prompt.render(systemInstructionsTemplate, part);
+	return `${opening}\n${text.replace(/\n+$/, "")}\n</system_instructions>\n\n`;
+}
+
+function primingText(text: string, part: InstructionsPart & { part: number; parts: number; last: boolean }): string {
+	return wrapInstructions(text, part) + prompt.render(systemInstructionsPartTemplate, part);
+}
+
+/** Paragraphs, with any paragraph larger than `capacity` split into lines; joined they equal `text`. */
+function instructionUnits(text: string, capacity: number): string[] {
+	const units: string[] = [];
+	for (const paragraph of text.split(/(?<=\n\n)/)) {
+		if (byteLength(paragraph) <= capacity) {
+			units.push(paragraph);
+			continue;
+		}
+		for (const line of paragraph.split(/(?<=\n)/)) {
+			if (byteLength(line) > capacity) {
+				throw new Error(
+					`Antigravity CLI cannot deliver the system prompt: one of its lines exceeds agy's ${AGY_STEP_BYTES}-byte user message limit`,
+				);
+			}
+			units.push(line);
+		}
+	}
+	return units;
+}
+
+function byteLength(text: string): number {
+	return Buffer.byteLength(text, "utf8");
 }
 
 /** Record `messages` as the transcript the live conversation now holds. */

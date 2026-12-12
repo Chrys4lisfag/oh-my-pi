@@ -1,0 +1,1 @@
+This message carries part {{ part }} of {{ parts }} of the host's system instructions; {% if last %}the request follows in the next message{% else %}the next part follows in the next message{% endif %}. Reply with only `OK` and call no tools.

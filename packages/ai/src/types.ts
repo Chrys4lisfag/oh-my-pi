@@ -1406,6 +1406,8 @@ export interface AntigravityCliPayload {
 	digest: string;
 	/** Present on the step that ended agy's turn. */
 	checkpoint?: AntigravityCliCheckpoint;
+	/** SHA-256 of the host system instructions agy's conversation had received by this step. */
+	instructions?: string;
 }
 
 export type ProviderPayload =
