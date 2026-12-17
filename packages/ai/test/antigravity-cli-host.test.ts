@@ -123,16 +123,16 @@ function readResult(writer: StepWriter, text: string): ToolResultMessage {
 	};
 }
 
-it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
+it("rejects an oversized UTF-8 request before starting a new conversation", async () => {
 	const harness = new Harness();
 	const host = new AgyHost(harness.geminiDir, {
 		schedule: harness.schedule,
 		startTransport: harness.startTransport,
 	});
 	try {
-		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
-		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
-			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
+		const history = assistantMessage([{ type: "text", text: "earlier answer" }], { stopReason: "stop" });
+		await expect(harness.step([user("earlier request"), history, user("é".repeat(75_000))], host)).rejects.toThrow(
+			/Antigravity CLI request is 150002 bytes.*byte limit.*prompt was not sent/,
 		);
 		expect(harness.sessions).toEqual([]);
 	} finally {
@@ -292,5 +292,52 @@ describe("AgyHost sibling tool calls", () => {
 		expect(harness.sessions).toHaveLength(1);
 		expect(harness.transports).toHaveLength(1);
 		expect(harness.transports[0].closed).toBe(false);
+	});
+});
+
+describe("AgyHost text-only requests", () => {
+	it("refuses agy's tool call in the turn and finishes the step with its text answer", async () => {
+		const harness = new Harness();
+		const outputs: McpToolOutput[] = [];
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({}),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async () => ({ configOptions: [] }),
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string }) => {
+						options.onUpdate({
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+						});
+						outputs.push(await options.onCall("read", { path: "foo" }, params.sessionId));
+						harness.emitText(options, params.sessionId, "all stable");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => ({}),
+				} as unknown as AgyConnection;
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		const writer = harness.writer();
+		const context = { messages: [user("any issues?")], tools: [READ_TOOL] } as Context;
+		await host.step(harness.model, context, { refuseTools: true }, writer);
+
+		expect(outputs).toHaveLength(1);
+		expect(outputs[0].isError).toBe(true);
+		expect(writer.output.stopReason).toBe("stop");
+		expect(writer.output.content.some(block => block.type === "toolCall")).toBe(false);
+		expect(writer.output.content.find(block => block.type === "text")).toMatchObject({ text: "all stable" });
+		expect(host.hasPendingTurn).toBe(false);
 	});
 });

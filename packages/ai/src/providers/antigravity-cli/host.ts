@@ -45,16 +45,21 @@ import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOut
 import {
 	inputBlocks,
 	instructionsDigest,
+	instructionsPriming,
+	LIFTED_STEP_LIMITS,
 	type Ledger,
 	lateToolResultPrompt,
 	ledgerEntries,
 	planTurn,
 	promptTextBytes,
-	replayPrompt,
+	replayDelivery,
+	STOCK_STEP_LIMITS,
+	type StepLimits,
 	systemInstructionsDelivery,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
+import { liftStepCap } from "./step-cap";
 import type { StepWriter } from "./step-writer";
 
 const NO_INSTRUCTIONS = instructionsDigest("");
@@ -75,6 +80,14 @@ const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
+/** Runaway guard: tool calls refused during one priming turn before it fails the request. */
+const PRIMING_TOOL_CALLS = 25;
+const PRIMING_TOOL_REFUSAL =
+	"Tool call rejected; no execution occurred. This turn only delivers context: call no tools and reply with only `OK`.";
+const TEXT_ONLY_TOOL_REFUSAL =
+	"Tool call rejected; no execution occurred. This request cannot run tools: answer now in text, using only the conversation so far.";
+const PRIMING_TOOL_REFUSAL_REPEATED =
+	"Tool call rejected; no execution occurred. Every tool call in this turn will be rejected. This turn only delivers context; the work resumes after the next message. End this turn now by replying with only `OK`.";
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -83,6 +96,8 @@ export interface AgyStepOptions {
 	signal?: AbortSignal;
 	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
 	credentialVersion?: string;
+	/** Answer every tool call with a refusal so the turn ends in text; the caller runs no tools. */
+	refuseTools?: boolean;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -103,6 +118,8 @@ export interface AgyTransport {
 	connection: AgyConnection;
 	exited: Promise<number>;
 	close(): void;
+	/** Settles before the first prompt: whether agy's cap on a user message was lifted (see `liftStepCap`). */
+	stepCapLifted?: Promise<boolean>;
 }
 
 /** Arguments for the production transport or an isolated test transport. */
@@ -175,6 +192,8 @@ interface ActiveStep {
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
 	aborted: boolean;
+	/** Tool calls refused so far; defined only for a step whose caller runs no tools. */
+	refusedCalls?: number;
 }
 
 interface PendingCall {
@@ -191,7 +210,7 @@ interface PendingCall {
 
 interface Turn {
 	conversationId: string;
-	/** Set while the turn only delivers a part of the host instructions. */
+	/** Set while the turn only delivers a part of the host instructions or the conversation replay. */
 	priming?: Priming;
 	response: PromiseWithResolvers<PromptResponse>;
 	stopped: PromiseWithResolvers<never>;
@@ -201,8 +220,12 @@ interface Turn {
 
 interface Priming {
 	acknowledged: PromiseWithResolvers<void>;
+	/** What the part belongs to, for errors. */
+	subject: string;
 	/** Acknowledgement text; never reaches the step. */
 	text: string;
+	/** Tool calls refused during this turn. */
+	refusedCalls: number;
 }
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
@@ -278,6 +301,7 @@ export class AgyHost implements ProviderSessionState {
 			interrupted: Promise.withResolvers<never>(),
 			controller: new AbortController(),
 			aborted: false,
+			refusedCalls: options.refuseTools ? 0 : undefined,
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
@@ -361,7 +385,7 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			const replay = plan.kind === "resume" ? undefined : replayDelivery(plan.replay, await this.#stepLimits());
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -424,8 +448,17 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				if (!replay?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
-				await this.#promptWithInstructions(system, instructions, [], replay, true);
+				if (!replay?.final.length) throw new Error("Antigravity CLI has nothing new to send for this request");
+				// Primed history goes after every instructions part, so agy reads it under the host's rules
+				// and nothing but the request (or the resume note) follows it. A failed part stops the process
+				// and drops the ledger, so the next request reseeds from scratch.
+				if (replay.priming.length > 0) {
+					if (this.#turn || this.#pending)
+						throw new Error("Antigravity CLI cannot replay the conversation while a turn is running");
+					await this.#primeInstructions(system, instructions);
+					for (const part of replay.priming) await this.#prime(part, "the conversation replay");
+				}
+				await this.#promptWithInstructions(system, instructions, [], replay.final, true);
 			}
 			await step.done.promise;
 		} catch (error) {
@@ -537,6 +570,7 @@ export class AgyHost implements ProviderSessionState {
 			connection: transport.connection,
 			exited: transport.exited,
 			close: () => transport.close(),
+			stepCapLifted: transport.stepCapLifted,
 			token,
 			toolsKey,
 			credentialVersion,
@@ -566,6 +600,8 @@ export class AgyHost implements ProviderSessionState {
 				clientInfo: { name: "bridge", title: "Host tool bridge", version: "1" },
 			}),
 		);
+		// The patch ran beside the handshake; no prompt may reach agy while it is still being written.
+		await this.#setup(Promise.resolve(agy.stepCapLifted));
 	}
 
 	#stopProcess(): void {
@@ -686,10 +722,11 @@ export class AgyHost implements ProviderSessionState {
 				system,
 				conversation.instructions !== NO_INSTRUCTIONS,
 				promptTextBytes([...prefix, ...input]),
+				await this.#stepLimits(),
 			);
 			if (delivery.priming.length === 0 || canPrime) {
 				if (delivery.priming.length > 0) conversation.instructions = undefined;
-				for (const part of delivery.priming) await this.#prime(part);
+				for (const part of delivery.priming) await this.#prime(part, "the host system instructions");
 				if (this.#conversation !== conversation)
 					throw new Error("Antigravity CLI conversation changed while sending its system instructions");
 				delivered = delivery.final;
@@ -701,12 +738,31 @@ export class AgyHost implements ProviderSessionState {
 		this.#prompt([...prefix, ...delivered, ...input]);
 	}
 
-	/** One instructions part as its own turn; agy only acknowledges it and nothing reaches the step. */
-	async #prime(blocks: ContentBlock[]): Promise<void> {
+	/** Message budgets of the running agy: larger once its user-step cap is lifted. */
+	async #stepLimits(): Promise<StepLimits> {
+		return (await this.#process?.stepCapLifted) ? LIFTED_STEP_LIMITS : STOCK_STEP_LIMITS;
+	}
+
+	/** Primes every part of the host instructions the conversation lacks, ahead of primed history. */
+	async #primeInstructions(system: string, instructions: string): Promise<void> {
+		const conversation = this.#conversation;
+		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
+		if (conversation.instructions === instructions) return;
+		const replaces = conversation.instructions !== NO_INSTRUCTIONS;
+		conversation.instructions = undefined;
+		for (const part of instructionsPriming(system, replaces, await this.#stepLimits()))
+			await this.#prime(part, "the host system instructions");
+		if (this.#conversation !== conversation)
+			throw new Error("Antigravity CLI conversation changed while sending its system instructions");
+		conversation.instructions = instructions;
+	}
+
+	/** One part of `subject` as its own turn; agy only acknowledges it and nothing reaches the step. */
+	async #prime(blocks: ContentBlock[], subject: string): Promise<void> {
 		const step = this.#step;
-		if (!step) throw new Error("Antigravity CLI request ended while sending its system instructions");
+		if (!step) throw new Error(`Antigravity CLI request ended while sending ${subject}`);
 		const acknowledged = Promise.withResolvers<void>();
-		this.#prompt(blocks, { acknowledged, text: "" });
+		this.#prompt(blocks, { acknowledged, subject, text: "", refusedCalls: 0 });
 		await Promise.race([acknowledged.promise, step.interrupted.promise]);
 	}
 
@@ -813,16 +869,40 @@ export class AgyHost implements ProviderSessionState {
 	async #onToolCall(token: object, name: string, args: unknown, callerId: string | undefined): Promise<McpToolOutput> {
 		const agy = this.#process;
 		if (!agy || agy.token !== token) return errorOutput("Tool call belongs to a stopped process.");
+		const announced = await this.#awaitAnnouncement(name);
+		const priming = this.#process === agy ? this.#turn?.priming : undefined;
+		if (priming) {
+			// A replay ending in unfinished work tempts agy to resume it; refuse and keep waiting.
+			const refused = ++priming.refusedCalls;
+			logger.debug("Antigravity CLI tool call refused during priming", {
+				tool: name.slice(0, MAX_DIAGNOSTIC_TOOL_NAME),
+				refused,
+				subject: priming.subject,
+			});
+			if (refused > PRIMING_TOOL_CALLS) {
+				this.#fail(new Error(`Antigravity CLI called a tool while receiving ${priming.subject}`));
+				return errorOutput("Tool call rejected; no execution occurred.");
+			}
+			return errorOutput(refused === 1 ? PRIMING_TOOL_REFUSAL : PRIMING_TOOL_REFUSAL_REPEATED);
+		}
+		const textOnly = this.#process === agy ? this.#step : undefined;
+		if (textOnly?.refusedCalls !== undefined && !textOnly.writer.done && !textOnly.aborted) {
+			const refused = ++textOnly.refusedCalls;
+			logger.debug("Antigravity CLI tool call refused for a text-only request", {
+				tool: name.slice(0, MAX_DIAGNOSTIC_TOOL_NAME),
+				refused,
+			});
+			if (refused > PRIMING_TOOL_CALLS) {
+				this.#fail(new Error("Antigravity CLI kept calling tools in a request that cannot run them"));
+				return errorOutput("Tool call rejected; no execution occurred.");
+			}
+			return errorOutput(TEXT_ONLY_TOOL_REFUSAL);
+		}
 		const tool = agy.tools.get(name);
 		if (!tool) {
 			const shownName = name.slice(0, MAX_DIAGNOSTIC_TOOL_NAME);
-			this.#fail(new Error(`Antigravity CLI requested an unknown tool: ${shownName}`));
+			if (this.#process === agy) this.#fail(new Error(`Antigravity CLI requested an unknown tool: ${shownName}`));
 			return errorOutput(`Unknown tool: ${shownName}; no execution occurred.`);
-		}
-		const announced = await this.#awaitAnnouncement(name);
-		if (this.#process === agy && this.#turn?.priming) {
-			this.#fail(new Error("Antigravity CLI called a tool while receiving the host system instructions"));
-			return errorOutput("Tool call rejected; no execution occurred.");
 		}
 		const step = this.#step;
 		const live = step && !step.writer.done && !step.aborted ? step : undefined;
@@ -1035,7 +1115,7 @@ export class AgyHost implements ProviderSessionState {
 		step.done.resolve();
 	}
 
-	/** Accepts a priming turn only when agy ended it normally with an acknowledgement and no warning. */
+	/** Accepts a priming turn whenever agy ended it normally without a quota notice or warning; any text counts. */
 	#primed(priming: Priming, response: PromptResponse): void {
 		const text = priming.text.trim();
 		const exhausted = quotaNotice(FINAL_NOTICE, text);
@@ -1044,9 +1124,10 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		const warning = /⚠[^\n]*/.exec(text)?.[0];
-		if (response.stopReason !== "end_turn" || warning || !text) {
-			const cause = warning ?? (text ? `stop reason ${response.stopReason}` : "no acknowledgement");
-			this.#fail(new Error(`Antigravity CLI did not accept the host system instructions: ${cause}`));
+		// Any end_turn delivers the part; the text is not required to be `OK`.
+		if (response.stopReason !== "end_turn" || warning) {
+			const cause = warning ?? `stop reason ${response.stopReason}`;
+			this.#fail(new Error(`Antigravity CLI did not accept ${priming.subject}: ${cause}`));
 			return;
 		}
 		priming.acknowledged.resolve();
@@ -1090,6 +1171,8 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	return {
 		connection: process.connection,
 		exited: process.exited,
+		// Runs beside agy's own startup; the first prompt awaits it through `#stepLimits`.
+		stepCapLifted: liftStepCap(process.pid, binary),
 		close: () => {
 			bridge.close();
 			process.close();

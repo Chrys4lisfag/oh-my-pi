@@ -3,7 +3,11 @@
 ## [Unreleased]
 
 ### Changed
+- On Windows the Antigravity CLI provider no longer cuts a user message at agy's 192,000-byte cap, so long system prompts and conversation replays up to 1.4 MB go in one message instead of numbered parts. With an agy build where the cap cannot be lifted safely, omp keeps splitting as before; set `PI_AGY_KEEP_STEP_CAP=1` to keep the cap
+
 ### Fixed
+- `/btw` and other side questions on the Antigravity CLI provider no longer come back empty when agy tries a tool: the call is refused inside the turn and agy answers in text
+- Switching a long conversation to the Antigravity CLI provider no longer fails with "conversation replay is … bytes, above the 150000-byte limit": history too large for one agy message is now sent in numbered parts that agy acknowledges before the request. If agy does not accept a part, the request fails with "Antigravity CLI did not accept the conversation replay" and the next request starts a fresh conversation
 - The Antigravity CLI provider no longer fails every request with a rate-limit or content-filter error caused by omp's system prompt: agy's system prompt now holds its own short identity plus omp's skill list and command/MCP catalogs, and the rest of omp's system prompt is sent at the top of the conversation's first message (again when it changes or the conversation is rebuilt). A changed skill or MCP list reloads the same conversation with the new system prompt. Text larger than agy's 192,000-byte message limit is sent in parts that agy acknowledges before the request; if Google rejects those instructions, the request fails with "Antigravity CLI did not accept the host system instructions" and the reason
 - Models flagged `foldUserAfterToolResult` now receive a user message that arrives right after a tool result inside that tool result, instead of as a separate turn
 - LiteLLM requests now switch to another configured key when a 422 budget-exceeded response stops the current key ([#19860](https://github.com/can1357/oh-my-pi/issues/19860)).

@@ -23,6 +23,7 @@
 - Advisor tool usage now restores alongside costs in the bounded background scan without delaying session startup.
 
 ### Fixed
+- `/btw` no longer shows "No answer text." when the model calls a tool instead of answering: the turn retries on the fallback model or reports the cause
 
 - Fixed `/btw` stopping on provider timeouts without consulting configured retry fallback chains; side-turn recovery now keeps the main session unchanged and never combines partial replies or bypasses model restrictions.
 - Fixed editing or deleting recent tree/rewind messages replaying the entire conversation when the affected turn is still on screen; older changes still rewrite native history exactly.

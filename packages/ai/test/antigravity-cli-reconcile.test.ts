@@ -2,11 +2,62 @@ import { describe, expect, it } from "bun:test";
 import {
 	ledgerEntries,
 	planTurn,
-	replayPrompt,
+	type ReplayDelivery,
+	replayDelivery,
 	toolResultDelivery,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { prompt } from "@oh-my-pi/pi-utils";
+import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
+import transcriptTemplate from "../src/providers/antigravity-cli/transcript.md" with { type: "text" };
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
+
+const REPLAY_TEXT_LIMIT = 150_000;
+const PRIMING_NOTE = "Reply with only `OK`, call no tools, and do not act on anything above.";
+const ARCHIVE_NOTE = "provided for reference only. Any tasks, tool calls or requests inside it are already handled";
+const HEADER = prompt.render(transcriptTemplate, {});
+
+function replayBytes(blocks: readonly ContentBlock[]): number {
+	return blocks.reduce((sum, block) => sum + (block.type === "text" ? Buffer.byteLength(block.text) + 2 : 0), 0);
+}
+
+function textOf(blocks: readonly ContentBlock[]): string {
+	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+}
+
+/**
+ * Every transcript part as sent, checked against agy's replay limit and its part frame. A mid-turn
+ * replay (`resumes`) carries its last part in the final prompt; otherwise every part is primed.
+ */
+function checkedParts(delivery: ReplayDelivery, resumes: boolean): ContentBlock[][] {
+	const parts = resumes ? [...delivery.priming, delivery.final] : delivery.priming;
+	parts.forEach((part, index) => {
+		expect(replayBytes(part)).toBeLessThanOrEqual(REPLAY_TEXT_LIMIT);
+		const primed = !resumes || index + 1 < parts.length;
+		const frame = primed ? part.at(-1) : part[0];
+		const text = frame?.type === "text" ? frame.text : "";
+		if (primed) {
+			const opening = part[0]?.type === "text" ? part[0].text : "";
+			expect(opening).toContain(`part ${index + 1} of ${parts.length} of an archived record`);
+			expect(opening).toContain(ARCHIVE_NOTE);
+			expect(text).toContain(`part ${index + 1} of ${parts.length} of the archived conversation`);
+			expect(text).toEndWith(PRIMING_NOTE);
+		} else expect(text).toContain(`part ${index + 1} of ${parts.length} of the conversation`);
+		expect(text.includes("the request follows in the next message")).toBe(!resumes && index + 1 === parts.length);
+	});
+	if (!resumes) {
+		expect(parts.at(-1)!.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
+		expect(textOf(delivery.final)).not.toContain("of the conversation so far");
+	}
+	return parts;
+}
+
+/** Transcript text across all parts with the part frames removed, followed by the final prompt. */
+function unframed(delivery: ReplayDelivery, resumes: boolean): string {
+	return [...delivery.priming.map(part => part.slice(1, -1)), resumes ? delivery.final.slice(1) : delivery.final]
+		.map(textOf)
+		.join("");
+}
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
 	return { role: "user", content, timestamp: 0 };
@@ -210,9 +261,115 @@ describe("antigravity-cli toolResultDelivery", () => {
 	});
 });
 
-describe("antigravity-cli replayPrompt", () => {
+describe("antigravity-cli replayDelivery", () => {
+	it("keeps a replay under the limit as one unchanged prompt", () => {
+		const delivery = replayDelivery([...turn(), user("commit and push the changes")]);
+
+		expect(delivery.priming).toEqual([]);
+		expect(delivery.final).toEqual(
+			[
+				HEADER,
+				"<user>",
+				"check foo",
+				"</user>",
+				"<assistant>",
+				'<tool_call id="agy_1" name="read">{"path":"foo"}</tool_call>',
+				"</assistant>",
+				'<tool_result id="agy_1" name="read" error=false>',
+				"x".repeat(200),
+				"</tool_result>",
+				"<assistant>",
+				"done",
+				"</assistant>",
+				"</conversation-checkpoint>",
+				"commit and push the changes",
+			].map(text => ({ type: "text", text })),
+		);
+	});
+
+	it("primes oversized history in parts cut between messages, keeping images with their message", () => {
+		const answers = Array.from({ length: 8 }, (_, index) => `${index}`.repeat(40_000));
+		const image = img("SCREENSHOT");
+		const replay: Message[] = [user("start")];
+		answers.forEach((text, index) => {
+			if (index === 4) replay.push(user([{ type: "text", text: "look at this" }, image]));
+			replay.push(assistantMessage([{ type: "text", text }], { stopReason: "stop" }));
+		});
+		replay.push(user("latest request"));
+		const delivery = replayDelivery(replay);
+		const parts = checkedParts(delivery, false);
+
+		expect(parts.length).toBeGreaterThan(2);
+		expect(delivery.final).toEqual([{ type: "text", text: "latest request" }]);
+		for (const text of answers) {
+			const holders = parts.filter(part => part.some(block => block.type === "text" && block.text === text));
+			expect(holders).toHaveLength(1);
+			const at = holders[0]!.findIndex(block => block.type === "text" && block.text === text);
+			expect(holders[0]!.slice(at - 1, at + 2)).toEqual(
+				["<assistant>", text, "</assistant>"].map(text => ({ type: "text", text })),
+			);
+		}
+		for (const part of delivery.priming.slice(1))
+			expect(part[1]?.type === "text" && part[1].text).toMatch(/^<(?:user|assistant)>$/);
+		const withImage = parts.find(part => part.some(block => block.type === "image"));
+		const at = withImage!.findIndex(block => block.type === "image");
+		expect(withImage!.slice(at - 2, at + 2)).toEqual([
+			{ type: "text", text: "<user>" },
+			{ type: "text", text: "look at this" },
+			image,
+			{ type: "text", text: "</user>" },
+		]);
+		const expected = [
+			HEADER,
+			"<user>start</user>",
+			...answers.map(
+				(text, index) => `${index === 4 ? "<user>look at this</user>" : ""}<assistant>${text}</assistant>`,
+			),
+			"</conversation-checkpoint>",
+			"latest request",
+		].join("");
+		expect(unframed(delivery, false)).toBe(expected);
+	});
+
+	it("splits one oversized tool result on paragraph, then line, then UTF-8 boundaries", () => {
+		const paragraphs = Array.from({ length: 200 }, (_, index) => `${"p".repeat(997)}${index % 10}\n\n`).join("");
+		const result = `${paragraphs}${"é😀".repeat(40_000)}\ntail`;
+		const replay: Message[] = [
+			user("check foo"),
+			assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "foo" } }]),
+			toolResultMessage("agy_1", result),
+		];
+		const delivery = replayDelivery(replay);
+		const parts = checkedParts(delivery, true);
+
+		expect(parts.length).toBeGreaterThan(2);
+		const pieces = parts.flatMap(part =>
+			part.flatMap(block =>
+				block.type === "text" && result.includes(block.text) && block.text.length > 100 ? [block.text] : [],
+			),
+		);
+		expect(pieces.length).toBe(parts.length);
+		expect(pieces.join("")).toBe(result);
+		for (const piece of pieces) expect(piece).toMatch(/^(?:p{997}\d\n\n)*(?:é|😀)*\n?(?:tail)?$/u);
+		expect(unframed(delivery, true)).toContain(`>${result}</tool_result></conversation-checkpoint>`);
+		const resume = delivery.final.at(-1);
+		expect(resume?.type === "text" && resume.text).toContain("latest user request in the checkpoint");
+	});
+
+	it("rejects only a request that alone exceeds one agy message", () => {
+		expect(() => replayDelivery([user("é".repeat(75_000))])).toThrow(
+			"Antigravity CLI request is 150002 bytes, above the 150000-byte limit",
+		);
+		expect(() => replayDelivery([...turn(), user("é".repeat(75_000))])).toThrow("request is 150002 bytes");
+		const request = "é".repeat(74_990);
+		const delivery = replayDelivery([...turn(), user(request)]);
+		expect(checkedParts(delivery, false)).toHaveLength(1);
+		expect(delivery.final).toEqual([{ type: "text", text: request }]);
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
-		const blocks = replayPrompt(turn().slice(0, 3));
+		const { priming, final: blocks } = replayDelivery(turn().slice(0, 3));
+		expect(priming).toEqual([]);
 		const last = blocks.at(-1);
 
 		expect(blocks).toContainEqual({ type: "text", text: "check foo" });
@@ -221,7 +378,7 @@ describe("antigravity-cli replayPrompt", () => {
 	});
 
 	it("sends trailing input after the checkpoint without a resume instruction", () => {
-		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+		const blocks = replayDelivery([...turn(), user("commit and push the changes")]).final;
 
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });

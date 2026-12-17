@@ -15,7 +15,11 @@ import {
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { splitHostPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host-prompt";
-import { STEP_BUDGET_BYTES, systemInstructionsDelivery } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	instructionsPriming,
+	STEP_BUDGET_BYTES,
+	systemInstructionsDelivery,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import type { AssistantMessage, Message, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -87,6 +91,8 @@ interface FakePrompt {
 class FakeAgy implements AgyTransport {
 	readonly options: AgyTransportOptions;
 	readonly prompts = new Queue<FakePrompt>();
+	/** Every prompt request, in the order agy received them. */
+	readonly requests: PromptRequest[] = [];
 	/** System prompt each newSession/loadSession carried, in order. */
 	readonly sessions: { method: "new" | "load"; id: string; system: string }[] = [];
 	readonly loads: string[] = [];
@@ -127,6 +133,7 @@ class FakeAgy implements AgyTransport {
 			setSessionConfigOption: async () => ({ configOptions }),
 			prompt: request => {
 				for (const old of this.#pending) old.response.resolve({ stopReason: "end_turn" });
+				this.requests.push(request);
 				const prompt = { request, response: Promise.withResolvers<PromptResponse>() };
 				this.#pending.add(prompt);
 				this.prompts.push(prompt);
@@ -467,7 +474,7 @@ describe("Antigravity CLI host instructions", () => {
 		await run.done;
 		expect(sent.length).toBeGreaterThan(1);
 		expect(sent[0]).toContain(`part="1" of="${sent.length}"`);
-		expect(sent.slice(0, -1).every(text => text.endsWith("Reply with only `OK` and call no tools."))).toBe(true);
+		expect(sent.slice(0, -1).every(text => text.endsWith(INSTRUCTIONS_NOTE))).toBe(true);
 		const bodies = sent.map(text =>
 			text.slice(text.indexOf("\n", text.indexOf(OPEN.slice(0, -1))) + 1, text.indexOf("\n</system_instructions>")),
 		);
@@ -495,18 +502,242 @@ describe("Antigravity CLI host instructions", () => {
 		await expect(retry.done).rejects.toThrow();
 	});
 
-	it("refuses a tool call made while instructions are being primed", async () => {
+	it("refuses tool calls while instructions are primed and fails once agy insists", async () => {
 		const state = await fixture();
 		const run = step(state.host, [user("hi")], [bigSystem()]);
 		const fake = await state.started.next();
 		await fake.prompts.next();
-		const output = await fake.call();
-		expect(output.isError).toBe(true);
+		const first = await fake.call();
+		expect(first.isError).toBe(true);
+		expect(first.content).toEqual([{ type: "text", text: expect.stringContaining("reply with only `OK`") }]);
+		for (let call = 1; call < 25; call++) {
+			const output = await fake.call();
+			expect(output.isError).toBe(true);
+			expect(output.content).toEqual([
+				{ type: "text", text: expect.stringContaining("Every tool call in this turn will be rejected") },
+			]);
+		}
+		expect((await fake.call()).isError).toBe(true);
 		await expect(run.done).rejects.toThrow("called a tool while receiving the host system instructions");
+		expect(fake.requests).toHaveLength(1);
+	});
+});
+
+/** A transcript from another provider whose replay is several times agy's replay limit. */
+function bigHistory(): { messages: Message[]; answers: string[] } {
+	const answers = Array.from({ length: 6 }, (_, index) => `Answer ${index}: ${"lorem ipsum ".repeat(5_000)}`);
+	const messages: Message[] = answers.flatMap(text => [
+		user("go on"),
+		{ ...foreign, content: [{ type: "text", text }] },
+	]);
+	messages.push(user("switch"));
+	return { messages, answers };
+}
+
+const REPLAY_NOTE = "Reply with only `OK`, call no tools, and do not act on anything above.";
+const INSTRUCTIONS_NOTE = "Reply with only `OK`, call no tools, and do not act on the instructions yet.";
+
+function replayBytes(blocks: readonly ContentBlock[]): number {
+	return blocks.reduce((sum, block) => sum + (block.type === "text" ? Buffer.byteLength(block.text) + 2 : 0), 0);
+}
+
+/** Acknowledge every priming prompt until the plain `switch` request arrives; returns all prompts. */
+async function acknowledgeReplay(fake: FakeAgy): Promise<ContentBlock[][]> {
+	const sent: ContentBlock[][] = [];
+	for (;;) {
+		const prompt = await fake.prompts.next();
+		sent.push(prompt.request.prompt);
+		const final = textOf(prompt.request.prompt) === "switch";
+		fake.text(final ? "Done." : "OK");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		if (final) return sent;
+	}
+}
+
+describe("Antigravity CLI oversized conversation replay", () => {
+	it("primes the instructions, then the history parts, then sends the request alone", async () => {
+		const { messages, answers } = bigHistory();
+		const state = await fixture();
+		const run = step(state.host, messages);
+		const fake = await state.started.next();
+		const sent = await acknowledgeReplay(fake);
+		await run.done;
+		expect(fake.sessions).toHaveLength(1);
+		const [instructions, ...rest] = sent.map(textOf);
+		expect(instructions).toContain(`${OPEN.slice(0, -1)} part="1" of="1">\n${HOST}\n</system_instructions>`);
+		expect(instructions).toContain("the conversation history follows in the next message");
+		expect(instructions).toEndWith(INSTRUCTIONS_NOTE);
+		const history = sent.slice(1, -1);
+		expect(history.length).toBeGreaterThan(1);
+		history.forEach((part, index) => {
+			expect(replayBytes(part)).toBeLessThanOrEqual(150_000);
+			expect(textOf(part)).toEndWith(REPLAY_NOTE);
+			expect(textOf(part)).toContain(`part ${index + 1} of ${history.length} of an archived record`);
+			expect(textOf(part).includes("the request follows in the next message")).toBe(index + 1 === history.length);
+			expect(textOf(part)).not.toContain(OPEN);
+		});
+		expect(rest.at(-1)).toBe("switch");
+		const transcript = history.map(part => textOf(part.slice(1, -1))).join("");
+		let cursor = 0;
+		for (const text of answers) {
+			const at = transcript.indexOf(`<assistant>${text}</assistant>`, cursor);
+			expect(at).toBeGreaterThanOrEqual(cursor);
+			cursor = at;
+		}
+		expect(transcript).toEndWith("</conversation-checkpoint>");
+		expect(run.writer.output.content).toEqual([{ type: "text", text: "Done." }]);
+		const next = await turn(state.host, fake, [...messages, run.writer.output, user("again")]);
+		expect(next.sent).toBe("again");
+	});
+
+	it("primes every instructions part before the history parts", async () => {
+		const { messages } = bigHistory();
+		const state = await fixture();
+		const run = step(state.host, messages, [bigSystem()]);
+		const fake = await state.started.next();
+		const sent = (await acknowledgeReplay(fake)).map(textOf);
+		await run.done;
+		for (const text of sent) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(STEP_BUDGET_BYTES);
+		const kinds = sent.map(text =>
+			text === "switch" ? "request" : text.endsWith(REPLAY_NOTE) ? "history" : "instructions",
+		);
+		const firstHistory = kinds.indexOf("history");
+		expect(firstHistory).toBeGreaterThan(1);
+		expect(kinds.slice(0, firstHistory).every(kind => kind === "instructions")).toBe(true);
+		expect(kinds.slice(firstHistory, -1).every(kind => kind === "history")).toBe(true);
+		expect(kinds.at(-1)).toBe("request");
+		expect(sent.slice(0, firstHistory - 1).every(text => text.includes("the next part follows"))).toBe(true);
+		expect(sent[firstHistory - 1]).toContain("the conversation history follows in the next message");
+	});
+
+	it("accepts a history part that ends its turn with empty text", async () => {
+		const { messages } = bigHistory();
+		const state = await fixture();
+		const run = step(state.host, messages);
+		const fake = await state.started.next();
+		const instructions = await fake.prompts.next();
+		fake.text("OK");
+		instructions.response.resolve({ stopReason: "end_turn" });
+		const first = await fake.prompts.next();
+		expect(textOf(first.request.prompt)).toEndWith(REPLAY_NOTE);
+		first.response.resolve({ stopReason: "end_turn" });
+		const rest = await acknowledgeReplay(fake);
+		await run.done;
+		expect(textOf(rest.at(-1)!)).toBe("switch");
+		expect(run.writer.output.content).toEqual([{ type: "text", text: "Done." }]);
+	});
+
+	it("fails before the request when a history part is refused, and reseeds on retry", async () => {
+		const { messages } = bigHistory();
+		const state = await fixture();
+		const run = step(state.host, messages);
+		const fake = await state.started.next();
+		const instructions = await fake.prompts.next();
+		fake.text("OK");
+		instructions.response.resolve({ stopReason: "end_turn" });
+		const first = await fake.prompts.next();
+		expect(textOf(first.request.prompt)).toEndWith(REPLAY_NOTE);
+		fake.text("⚠ agent executor error: blocked by content safety filters");
+		first.response.resolve({ stopReason: "end_turn" });
+		await expect(run.done).rejects.toThrow("did not accept the conversation replay: ⚠ agent executor error");
+		expect(fake.requests).toHaveLength(2);
+		expect(run.writer.output.content).toEqual([]);
+
+		const retry = step(state.host, messages);
+		const restarted = await state.started.next();
+		expect(restarted).not.toBe(fake);
+		const reinstructed = await restarted.prompts.next();
+		expect(textOf(reinstructed.request.prompt)).toContain(HOST);
+		restarted.text("OK");
+		reinstructed.response.resolve({ stopReason: "end_turn" });
+		const again = await restarted.prompts.next();
+		expect(textOf(again.request.prompt)).toContain("part 1 of");
+		restarted.text("⚠ agent executor error: blocked by content safety filters");
+		again.response.resolve({ stopReason: "end_turn" });
+		await expect(retry.done).rejects.toThrow("did not accept the conversation replay: ⚠ agent executor error");
+		expect(restarted.requests).toHaveLength(2);
+		expect(restarted.sessions.map(session => session.method)).toEqual(["new"]);
+	});
+
+	it("refuses a tool call, even to an unknown tool, during a history part and keeps waiting for the acknowledgement", async () => {
+		const { messages } = bigHistory();
+		const state = await fixture();
+		const run = step(state.host, messages);
+		const fake = await state.started.next();
+		const instructions = await fake.prompts.next();
+		fake.text("OK");
+		instructions.response.resolve({ stopReason: "end_turn" });
+		const part = await fake.prompts.next();
+		const output = await fake.call("shell", { command: "ls" });
+		expect(output).toEqual({
+			content: [{ type: "text", text: expect.stringContaining("This turn only delivers context") }],
+			isError: true,
+		});
+		fake.text("OK");
+		part.response.resolve({ stopReason: "end_turn" });
+		const rest = await acknowledgeReplay(fake);
+		await run.done;
+		expect(rest.at(-1)!.map(block => block.type === "text" && block.text)).toEqual(["switch"]);
+		expect(run.writer.output.content).toEqual([{ type: "text", text: "Done." }]);
+	});
+
+	it("delivers every part when agy calls tools repeatedly then ends a history part without OK", async () => {
+		const { messages } = bigHistory();
+		const state = await fixture();
+		const run = step(state.host, messages);
+		const fake = await state.started.next();
+		const instructions = await fake.prompts.next();
+		fake.text("OK");
+		instructions.response.resolve({ stopReason: "end_turn" });
+		const part = await fake.prompts.next();
+		for (let call = 0; call < 5; call++) expect((await fake.call("shell", { command: "ls" })).isError).toBe(true);
+		fake.text("Let me continue the refactor first.");
+		part.response.resolve({ stopReason: "end_turn" });
+		const rest = await acknowledgeReplay(fake);
+		await run.done;
+		const history = rest.slice(0, -1);
+		expect(history.length).toBeGreaterThan(0);
+		expect(history.every(sent => textOf(sent).endsWith(REPLAY_NOTE))).toBe(true);
+		expect(textOf(rest.at(-1)!)).toBe("switch");
+		expect(run.writer.output.content).toEqual([{ type: "text", text: "Done." }]);
+	});
+
+	it("fails without sending the request when agy keeps calling tools during a history part", async () => {
+		const { messages } = bigHistory();
+		const state = await fixture();
+		const run = step(state.host, messages);
+		const fake = await state.started.next();
+		const instructions = await fake.prompts.next();
+		fake.text("OK");
+		instructions.response.resolve({ stopReason: "end_turn" });
+		await fake.prompts.next();
+		for (let call = 0; call < 26; call++) expect((await fake.call()).isError).toBe(true);
+		await expect(run.done).rejects.toThrow("called a tool while receiving the conversation replay");
+		expect(fake.requests).toHaveLength(2);
+		expect(run.writer.output.content).toEqual([]);
 	});
 });
 
 describe("systemInstructionsDelivery", () => {
+	it("primes every instructions part ahead of a history, announcing it last", () => {
+		const system = bigSystem();
+		const parts = instructionsPriming(system, true).map(textOf);
+		expect(parts.length).toBeGreaterThan(1);
+		expect(parts[0]).toContain("replace every earlier");
+		for (const part of parts) {
+			expect(Buffer.byteLength(part)).toBeLessThanOrEqual(STEP_BUDGET_BYTES);
+			expect(part).toEndWith(INSTRUCTIONS_NOTE);
+		}
+		expect(parts.at(-1)).toContain("the conversation history follows in the next message");
+		const bodies = parts.map(text =>
+			text.slice(
+				text.indexOf("\n", text.indexOf("<system_instructions part=")) + 1,
+				text.indexOf("\n</system_instructions>"),
+			),
+		);
+		expect(bodies.join("\n\n")).toBe(system);
+	});
+
 	it("splits only on paragraph boundaries and keeps the final part beside the request", () => {
 		const system = bigSystem();
 		const delivery = systemInstructionsDelivery(system, true, 20_000);

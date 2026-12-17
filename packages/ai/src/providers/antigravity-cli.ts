@@ -87,6 +87,7 @@ async function runStep(
 		reasoning: options.reasoning,
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
+		refuseTools: options.refuseToolCalls,
 	};
 	const sessions = options.providerSessionState;
 	const sessionId = options.sessionId ?? "default";

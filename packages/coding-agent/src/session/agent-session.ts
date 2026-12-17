@@ -17100,6 +17100,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					hideThinkingSummary: this.agent.hideThinkingSummary,
 					serviceTier: this.#models.effectiveServiceTier(model),
 					maxTokens: args.maxTokens,
+					// Tool calls are stripped from a side reply; a transport running its own tool loop must not park on one.
+					refuseToolCalls: true,
 					signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
 				},
 				model.provider,
@@ -17189,6 +17191,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return {
 					failure: new Error("Ephemeral turn ended without a final message"),
 					replaySafe: emittedReplyText.length === 0,
+				};
+			}
+			// The tool calls are dropped below, so a reply made only of them would read as an empty answer.
+			if (
+				providerReplyText.trim().length === 0 &&
+				assistantMessage.content.some(block => block.type === "toolCall")
+			) {
+				return {
+					failure: new Error("The model called a tool instead of answering; side requests cannot run tools"),
+					replaySafe: true,
 				};
 			}
 			const replyText = providerReplyText;

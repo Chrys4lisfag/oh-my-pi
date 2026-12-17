@@ -31,6 +31,7 @@ const OPTION_TIERS = {
 	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
+	refuseToolCalls: "client",
 	taskBudget: "client",
 	include: "client",
 	// The gateway builds Anthropic's top-level `compaction` parameter from it.

@@ -19,6 +19,7 @@ import systemInstructionsPartTemplate from "./system-instructions-part.md" with 
 import systemInstructionsTemplate from "./system-instructions.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
+import transcriptPartTemplate from "./transcript-part.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
@@ -32,11 +33,32 @@ export const AGY_STEP_BYTES = 192_000;
 const STEP_MARGIN_BYTES = 16_000;
 export const STEP_BUDGET_BYTES = AGY_STEP_BYTES - STEP_MARGIN_BYTES;
 
+/** UTF-8 budgets for the text one agy user message can carry. */
+export interface StepLimits {
+	/** A whole prompt: host instructions plus the request. */
+	step: number;
+	/** A replayed transcript with its trailing input. */
+	replay: number;
+}
+
+/** Budgets under agy's own cap on a user step. */
+export const STOCK_STEP_LIMITS: StepLimits = { step: STEP_BUDGET_BYTES, replay: REPLAY_TEXT_LIMIT };
+/** Budgets once `liftStepCap` removed that cap: agy and Google's API take 1.5 MB in one message. */
+export const LIFTED_STEP_LIMITS: StepLimits = { step: 1_500_000 - STEP_MARGIN_BYTES, replay: 1_400_000 };
+
 /** Host system instructions split to fit agy's user-step limit. */
 export interface InstructionsDelivery {
 	/** Leading parts, each sent as its own prompt that agy only acknowledges. */
 	priming: ContentBlock[][];
 	/** Blocks that precede the user input in the final prompt; empty when every part was primed. */
+	final: ContentBlock[];
+}
+
+/** A conversation replay split to fit agy's replay limit. */
+export interface ReplayDelivery {
+	/** Leading transcript parts, each sent as its own prompt that agy only acknowledges. */
+	priming: ContentBlock[][];
+	/** The last transcript part followed by the resume note or the trailing input. */
 	final: ContentBlock[];
 }
 
@@ -134,12 +156,13 @@ export function systemInstructionsDelivery(
 	system: string,
 	replaces: boolean,
 	followingBytes: number,
+	limits: StepLimits = STOCK_STEP_LIMITS,
 ): InstructionsDelivery {
 	const whole = wrapInstructions(system, { replaces });
-	if (byteLength(whole) + followingBytes <= STEP_BUDGET_BYTES)
+	if (byteLength(whole) + followingBytes <= limits.step)
 		return { priming: [], final: [{ type: "text", text: whole }] };
 	const overhead = byteLength(primingText("", { replaces: true, part: 9_999, parts: 9_999, last: false }));
-	const capacity = STEP_BUDGET_BYTES - overhead;
+	const capacity = limits.step - overhead;
 	const units = instructionUnits(system, capacity);
 	// Fill from the end so the request carries the largest part that still fits beside it.
 	const reversed: string[] = [];
@@ -178,6 +201,49 @@ export function systemInstructionsDelivery(
 	};
 }
 
+/**
+ * Host system instructions primed whole ahead of a replayed history: every part, split on
+ * paragraph (else line) boundaries, is its own acknowledged turn, the last announcing the history.
+ */
+export function instructionsPriming(
+	system: string,
+	replaces: boolean,
+	limits: StepLimits = STOCK_STEP_LIMITS,
+): ContentBlock[][] {
+	const overhead = Math.max(
+		...[false, true].map(last =>
+			byteLength(primingText("", { replaces: true, part: 9_999, parts: 9_999, last, history: true })),
+		),
+	);
+	const capacity = limits.step - overhead;
+	const texts: string[] = [];
+	let current = "";
+	let size = 0;
+	for (const unit of instructionUnits(system, capacity)) {
+		const bytes = byteLength(unit);
+		if (current && size + bytes > capacity) {
+			texts.push(current);
+			current = "";
+			size = 0;
+		}
+		current += unit;
+		size += bytes;
+	}
+	texts.push(current);
+	return texts.map((text, index) => [
+		{
+			type: "text",
+			text: primingText(text, {
+				replaces: replaces && index === 0,
+				part: index + 1,
+				parts: texts.length,
+				last: index + 1 === texts.length,
+				history: true,
+			}),
+		},
+	]);
+}
+
 /** UTF-8 size of the text agy receives from these prompt blocks. */
 export function promptTextBytes(blocks: readonly ContentBlock[]): number {
 	let bytes = 0;
@@ -196,12 +262,26 @@ function wrapInstructions(text: string, part: InstructionsPart): string {
 	return `${opening}\n${text.replace(/\n+$/, "")}\n</system_instructions>\n\n`;
 }
 
-function primingText(text: string, part: InstructionsPart & { part: number; parts: number; last: boolean }): string {
+function primingText(
+	text: string,
+	part: InstructionsPart & { part: number; parts: number; last: boolean; history?: boolean },
+): string {
 	return wrapInstructions(text, part) + prompt.render(systemInstructionsPartTemplate, part);
 }
 
-/** Paragraphs, with any paragraph larger than `capacity` split into lines; joined they equal `text`. */
 function instructionUnits(text: string, capacity: number): string[] {
+	return boundaryUnits(text, capacity, () => {
+		throw new Error(
+			`Antigravity CLI cannot deliver the system prompt: one of its lines exceeds agy's ${AGY_STEP_BYTES}-byte user message limit`,
+		);
+	});
+}
+
+/**
+ * Paragraphs, with any paragraph larger than `capacity` split into lines and any line larger
+ * than that split by `oversizedLine`; joined they equal `text`.
+ */
+function boundaryUnits(text: string, capacity: number, oversizedLine: (line: string) => string[]): string[] {
 	const units: string[] = [];
 	for (const paragraph of text.split(/(?<=\n\n)/)) {
 		if (byteLength(paragraph) <= capacity) {
@@ -209,19 +289,42 @@ function instructionUnits(text: string, capacity: number): string[] {
 			continue;
 		}
 		for (const line of paragraph.split(/(?<=\n)/)) {
-			if (byteLength(line) > capacity) {
-				throw new Error(
-					`Antigravity CLI cannot deliver the system prompt: one of its lines exceeds agy's ${AGY_STEP_BYTES}-byte user message limit`,
-				);
-			}
-			units.push(line);
+			if (byteLength(line) <= capacity) units.push(line);
+			else units.push(...oversizedLine(line));
 		}
 	}
 	return units;
 }
 
+/** Consecutive slices of at most `capacity` UTF-8 bytes that never split a code point. */
+function byteChunks(text: string, capacity: number): string[] {
+	const chunks: string[] = [];
+	let start = 0;
+	let bytes = 0;
+	for (let index = 0; index < text.length;) {
+		const code = text.codePointAt(index)!;
+		const width = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+		if (bytes + width > capacity) {
+			chunks.push(text.slice(start, index));
+			start = index;
+			bytes = 0;
+		}
+		bytes += width;
+		index += code > 0xffff ? 2 : 1;
+	}
+	chunks.push(text.slice(start));
+	return chunks;
+}
+
 function byteLength(text: string): number {
 	return Buffer.byteLength(text, "utf8");
+}
+
+/** Replay text size as agy counts it: UTF-8 bytes plus a separator per text block. */
+function replayTextBytes(blocks: readonly ContentBlock[]): number {
+	let bytes = 0;
+	for (const block of blocks) if (block.type === "text") bytes += byteLength(block.text) + 2;
+	return bytes;
 }
 
 /** Record `messages` as the transcript the live conversation now holds. */
@@ -271,60 +374,162 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 /**
  * Replay earlier turns as labelled history, then send trailing input directly. A replay without
  * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
- * Reject oversized replay instead of letting agy silently truncate its tail.
+ * History larger than agy's replay limit is cut into numbered parts in transcript order, primed
+ * as acknowledged turns. Trailing input then follows alone as a plain request, so agy does not
+ * read it as more history; a mid-turn replay sends its last part with the resume note instead.
+ * Rejects only trailing input that cannot fit one agy message.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+export function replayDelivery(replay: readonly Message[], limits: StepLimits = STOCK_STEP_LIMITS): ReplayDelivery {
+	const limit = limits.replay;
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const blocks: ContentBlock[] = [];
-	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
-			const tag = message.role === "toolResult" ? "tool_result" : message.role;
-			const attrs =
-				message.role === "toolResult"
-					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
-			else
-				for (const part of message.content) {
-					switch (part.type) {
-						case "text":
-							blocks.push({ type: "text", text: part.text });
-							break;
-						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
-						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-							break;
-						case "toolCall":
-							blocks.push({
-								type: "text",
-								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-							});
-							break;
-					}
-				}
-			blocks.push({ type: "text", text: `</${tag}>` });
-		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
-	}
+	const groups = split > 0 ? transcriptGroups(replay.slice(0, split)) : [];
+	const history = groups.flat();
+	const tail: ContentBlock[] = [];
+	if (split > 0 && split === replay.length) tail.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+		if (isInputMessage(message)) tail.push(...inputBlocks(message));
 	}
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
+	if (replayTextBytes(history) + replayTextBytes(tail) <= limit) return { priming: [], final: [...history, ...tail] };
+	const note = (
+		part: number,
+		parts: number,
+		frame: { position?: "opening"; last?: boolean; complete?: boolean; final?: boolean } = {},
+	) => prompt.render(transcriptPartTemplate, { part, parts, ...frame });
+	// A primed part carries the archive frame on both sides: opening note, history, closing note.
+	const primed = (
+		chunk: ContentBlock[],
+		part: number,
+		parts: number,
+		closing: { last?: boolean; complete?: boolean },
+	) => [
+		{ type: "text" as const, text: note(part, parts, { position: "opening" }) },
+		...chunk,
+		{ type: "text" as const, text: note(part, parts, closing) },
+	];
+	const capacity =
+		limit -
+		byteLength(note(9_999, 9_999, { position: "opening" })) -
+		Math.max(...[{}, { last: true }, { complete: true }].map(frame => byteLength(note(9_999, 9_999, frame)))) -
+		4;
+	if (split < replay.length) {
+		const bytes = replayTextBytes(tail);
+		if (bytes > limit) {
+			throw new Error(
+				`Antigravity CLI request is ${bytes} bytes, above the ${limit}-byte limit of one agy message. Shorten the request; the prompt was not sent.`,
+			);
+		}
+		const chunks = replayChunks(groups, capacity, capacity);
+		return {
+			priming: chunks.map((chunk, index) =>
+				primed(chunk, index + 1, chunks.length, { complete: index + 1 === chunks.length }),
+			),
+			final: tail,
+		};
 	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-		);
+	// The resume note is small, so the closing checkpoint tag always fits beside it.
+	const finalCapacity = limit - (byteLength(note(9_999, 9_999, { final: true })) + 2) - replayTextBytes(tail);
+	const chunks = replayChunks(groups, capacity, finalCapacity);
+	const parts = chunks.length;
+	return {
+		priming: chunks
+			.slice(0, -1)
+			.map((chunk, index) => primed(chunk, index + 1, parts, { last: index + 2 === parts })),
+		final: [{ type: "text", text: note(parts, parts, { final: true }) }, ...chunks.at(-1)!, ...tail],
+	};
+}
+
+/** Blocks that stay in one part; pieces of one split text block rejoin when they share a part. */
+type ReplayUnit = { blocks: ContentBlock[]; piece?: { origin: number; text: string } };
+
+/**
+ * Cut transcript groups into consecutive chunks whose replay text fits `capacity`, the last one
+ * `finalCapacity`. A group (one labelled message) stays whole unless it alone exceeds `capacity`;
+ * then its text blocks are split on paragraph, then line, then byte boundaries. Images keep
+ * their position among their message's blocks.
+ */
+function replayChunks(groups: readonly ContentBlock[][], capacity: number, finalCapacity: number): ContentBlock[][] {
+	const units: ReplayUnit[] = [];
+	let origin = 0;
+	for (const group of groups) {
+		if (replayTextBytes(group) <= capacity) {
+			units.push({ blocks: group });
+			continue;
+		}
+		for (const block of group) {
+			origin++;
+			if (block.type !== "text" || byteLength(block.text) + 2 <= capacity) units.push({ blocks: [block] });
+			else
+				for (const text of boundaryUnits(block.text, capacity - 2, line => byteChunks(line, capacity - 2)))
+					units.push({ blocks: [{ type: "text", text }], piece: { origin, text } });
+		}
 	}
-	return blocks;
+	// Fill from the end so the request carries the largest last part that fits beside it. Every unit
+	// fits an empty chunk, and the first one (the closing tag) fits the last chunk.
+	const chunks: ReplayUnit[][] = [];
+	let chunk: ReplayUnit[] = [];
+	let size = 0;
+	let limit = finalCapacity;
+	for (let index = units.length - 1; index >= 0; index--) {
+		const unit = units[index]!;
+		const next = chunk.at(-1);
+		const joined = unit.piece && next?.piece?.origin === unit.piece.origin ? next.piece.text : undefined;
+		const bytes = replayTextBytes(unit.blocks) - (joined === undefined ? 0 : 2);
+		if (size + bytes > limit) {
+			chunks.push(chunk);
+			chunk = [];
+			size = 0;
+			limit = capacity;
+			index++;
+			continue;
+		}
+		if (joined !== undefined && unit.piece) {
+			const text = unit.piece.text + joined;
+			chunk[chunk.length - 1] = { blocks: [{ type: "text", text }], piece: { origin: unit.piece.origin, text } };
+		} else chunk.push(unit);
+		size += bytes;
+	}
+	chunks.push(chunk);
+	return chunks.reverse().map(units => units.reverse().flatMap(unit => unit.blocks));
+}
+
+/** Checkpoint header, one group per labelled message, then the closing tag. */
+function transcriptGroups(messages: readonly Message[]): ContentBlock[][] {
+	const groups: ContentBlock[][] = [[{ type: "text", text: prompt.render(transcriptTemplate, {}) }]];
+	for (const message of messages) {
+		const blocks: ContentBlock[] = [];
+		groups.push(blocks);
+		const tag = message.role === "toolResult" ? "tool_result" : message.role;
+		const attrs =
+			message.role === "toolResult"
+				? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
+				: "";
+		blocks.push({ type: "text", text: `<${tag}${attrs}>` });
+		if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+		else
+			for (const part of message.content) {
+				switch (part.type) {
+					case "text":
+						blocks.push({ type: "text", text: part.text });
+						break;
+					case "image":
+						blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+						break;
+					case "thinking":
+						blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+						break;
+					case "toolCall":
+						blocks.push({
+							type: "text",
+							text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+						});
+						break;
+				}
+			}
+		blocks.push({ type: "text", text: `</${tag}>` });
+	}
+	groups.push([{ type: "text", text: "</conversation-checkpoint>" }]);
+	return groups;
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */

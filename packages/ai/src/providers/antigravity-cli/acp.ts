@@ -40,6 +40,7 @@ export interface AgyAcpLaunch {
 
 /** A running `agy acp`; `close` kills it and is idempotent. */
 export interface AgyAcpProcess {
+	pid: number;
 	connection: ClientSideConnection;
 	exited: Promise<number>;
 	close(): void;
@@ -93,7 +94,7 @@ export function spawnAgyAcp(launch: AgyAcpLaunch): AgyAcpProcess {
 			}),
 			ndJsonStream(input, child.stdout),
 		);
-		return { connection, exited: child.exited, close };
+		return { pid: child.pid, connection, exited: child.exited, close };
 	} catch (error) {
 		close();
 		throw error;

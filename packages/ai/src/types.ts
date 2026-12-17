@@ -736,6 +736,12 @@ export interface StreamOptions {
 	 */
 	parentSessionId?: string;
 	/**
+	 * The caller runs no tools for this request and discards any tool call it returns (side
+	 * questions). A transport whose model drives its own tool loop answers each call with a
+	 * refusal, so the turn ends in text instead of parking on a call nobody resolves.
+	 */
+	refuseToolCalls?: boolean;
+	/**
 	 * Plan OpenAI `configuration_update` effort against a copy of this
 	 * session's controls: the request replays the conversation's recorded
 	 * updates, so it shares the turn's cached prefix, and its own effort never
