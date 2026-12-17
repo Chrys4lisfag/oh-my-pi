@@ -66,6 +66,74 @@
 - Fixed `google-vertex` API-key mode ignoring `GOOGLE_CLOUD_PROJECT`: with a project configured, requests now use the `projects/{project}/locations/{location}` path so models published only on `locations/global` no longer 404 in the key's default region ([#18827](https://github.com/can1357/oh-my-pi/issues/18827))
 - Fixed OAuth login failing on Android/Termux when interface enumeration (`getifaddrs`) is denied; the callback server now falls back to IPv4 loopback ([#16127](https://github.com/can1357/oh-my-pi/issues/16127))
 - Fixed Anthropic rate limits sent inside a streaming response carrying no HTTP status: they now report 429 like a rate limit returned as an HTTP response, also after text has streamed, where they were treated as a dropped connection. An overload sent before the response starts now reports 529 ([#20835](https://github.com/can1357/oh-my-pi/pull/20835) by [@sjawhar](https://github.com/sjawhar))
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Added the `xiaomi-tts` speech API for Xiaomi MiMo text-to-speech ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
+- Antigravity CLI now checks daily for saved conversations that have been idle for 14 days and deletes them. To disable this cleanup, call `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store`.
+- Managed `agy` updates now free disk space by removing downloaded releases older than the previous version.
+
+### Fixed
+
+- Antigravity CLI now resumes saved conversations after an account rotation or restart, even when the conversation exceeds agy's roughly 150 KB replay limit.
+- Fixed Antigravity CLI turns failing when tool call notifications arrive late.
+- OpenAI usage-policy refusals now end the request without retrying, even when a gateway reports them as a 5xx error ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix)).
+- Fixed Z.ai Coding Plan sign-in after Z.ai retired its API key-copy endpoint. Sign-in now uses short-lived project tokens that renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz)).
+
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- GPT-5.4 and later on OpenAI and OpenCode Go can enable tools mid-conversation without invalidating the cached prompt prefix or losing earlier reasoning. Disabled tools remain declared until compaction. Endpoints that reject incremental tool declarations fall back to standard declarations for the rest of the session.
+- Gemini 3 and later on Vertex AI and Google AI Ultra can stream tool-call arguments as they are generated. Enable `streamFunctionCallArguments` to see progress on large calls; it is off by default because long streamed calls are more likely to fail as malformed.
+
+### Changed
+
+- Custom grammar tools on OpenAI Responses and Codex accept a trailing `*** End Patch` line and strip it from live previews and final tool input unless the grammar explicitly includes it.
+
+### Fixed
+
+- OpenAI Codex now cuts off and retries tool calls that repeat the same lines instead of letting them exhaust the model’s output budget.
+- Slow or unreachable quota endpoints no longer delay model requests. Credential selection uses the last known quota while reports refresh in the background.
+- Google AI Ultra now retries malformed Gemini tool calls with a corrective reminder and shows the provider’s reason if the turn still fails. Gemini no longer carries unparseable calls or their “not executed” results into later turns.
+- When an Anthropic API key runs out of credit, requests can switch to another key or a configured usage-limit fallback instead of stopping on HTTP 400 ([#22952](https://github.com/can1357/oh-my-pi/issues/22952)).
+- Reduced Claude prompt-cache invalidations in conversations with more than 20 images by keeping previously downscaled images at a consistent size.
+- Reduced prompt-cache invalidations on models that require a thinking block on every turn, such as DeepSeek through an Anthropic-compatible endpoint, by preserving the placeholder for turns without reasoning.
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed transient errors marked with `x-should-retry: false` so they skip retries on the same model and proceed directly to the fallback chain, or end the turn if no fallback is available ([#22735](https://github.com/can1357/oh-my-pi/issues/22735)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
+- Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+- Native judges answer through GitHub Copilot decision models with the stored Copilot login, on each credential's own plan or enterprise host, honoring `COPILOT_INTEGRATION_ID` ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
+- `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
+- With `cacheRetention: "none"`, side requests now keep their own session route on every provider (Codex, OpenCode, `x-session-id` gateways) instead of routing to the parent conversation ([#22717](https://github.com/can1357/oh-my-pi/pull/22717) by [@TatsukiMeng](https://github.com/TatsukiMeng))
+
+### Fixed
+
+- Auth-gateway judgment routes now send the routed model's configured headers, including `models.yml` header overrides
+- Fixed Kimi receiving a dot instead of available reasoning on tool calls after a model switch, and Responses repeating that reasoning in visible history.
+- Chat Completions and Ollama now show distinct native and inline thinking together, without repeating mirrored text or showing placeholders.
+- Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.
+- Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
+- Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
+- Fixed side requests (composer predictions, titles, recaps) to OpenAI and OpenAI-compatible gateways missing the conversation's prompt cache: they now send the parent conversation's `session-id`, so gateways that route by it reach the cache-warm backend ([#22717](https://github.com/can1357/oh-my-pi/pull/22717) by [@TatsukiMeng](https://github.com/TatsukiMeng))
+- Fixed completed streaming text blocks appearing cut off when secrets are configured and the provider pauses before its next event ([#22608](https://github.com/can1357/oh-my-pi/issues/22608)).
+- Fixed `CredentialPool.poll()` returning before credentials another process stored were loaded when a poll was already reloading them; concurrent polls now wait for that reload ([#22632](https://github.com/can1357/oh-my-pi/pull/22632) by [@loup-peluso](https://github.com/loup-peluso)).
+- Fixed encrypted credential stores logging "Stored credentials are sealed under a master key this machine's credential vault does not hold" at startup even when the vault key opens every sealed row; sealed OAuth logins now also get their account identity backfilled ([#22606](https://github.com/can1357/oh-my-pi/pull/22606) by [@loup-peluso](https://github.com/loup-peluso))
+- Fixed Antigravity CLI token counts and cost leaving out requests that were interrupted because a tool ran longer than the hold limit or a message arrived mid-turn ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed
@@ -2707,3 +2775,4 @@
 Older entries are archived in [packages/ai/CHANGELOG.md@f6e1fbe1c735](https://github.com/can1357/oh-my-pi/blob/f6e1fbe1c735f06b8084102619f59e44e6f61d0f/packages/ai/CHANGELOG.md).
 Older entries are archived in [packages/ai/CHANGELOG.md@483bfd489943](https://github.com/can1357/oh-my-pi/blob/483bfd48994357938b5996cfabec020e388ee87b/packages/ai/CHANGELOG.md).
 Older entries are archived in [packages/ai/CHANGELOG.md@3b53a5c6228a](https://github.com/can1357/oh-my-pi/blob/3b53a5c6228a1836f3c9b0b70ac9930be12f0d81/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@d38b8d5e20f9](https://github.com/can1357/oh-my-pi/blob/d38b8d5e20f9ebeaf2892fef4054d8edc92c2576/packages/ai/CHANGELOG.md).

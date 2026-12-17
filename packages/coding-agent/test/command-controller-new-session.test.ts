@@ -39,7 +39,7 @@ it.each([false, true])("resets transcript state on /new with a focused subagent:
 
 	expect(unfocus).toHaveBeenCalledTimes(1);
 	expect(ctx.focusedAgentId).toBeUndefined();
-	expect(calls.toSorted()).toEqual(["anchors", "new", "present", "transcript"]);
+	expect(calls.toSorted()).toEqual(["anchors", "new", "transcript"]);
 });
 
 it("reports a persistence conflict without an unhandled rejection or clearing the transcript", async () => {

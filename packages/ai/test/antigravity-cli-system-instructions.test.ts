@@ -200,9 +200,12 @@ async function tempDir(): Promise<string> {
 	return dir;
 }
 
+/** The agy configuration directory each test host steps in; a step option since agy dirs are per account. */
+const hostDirs = new WeakMap<AgyHost, string>();
+
 function hostIn(dir: string) {
 	const started = new Queue<FakeAgy>();
-	const host = new AgyHost(dir, {
+	const host = new AgyHost({
 		startupTimeoutMs: 500,
 		cancelTimeoutMs: 60,
 		announcementTimeoutMs: 30,
@@ -213,6 +216,7 @@ function hostIn(dir: string) {
 			return fake;
 		},
 	});
+	hostDirs.set(host, dir);
 	cleanup.push(() => host.dispose());
 	return { host, started };
 }
@@ -226,12 +230,13 @@ function step(
 	host: AgyHost,
 	messages: Message[],
 	system: string[] = [HOST],
-	options: AgyStepOptions = {},
+	options: Partial<AgyStepOptions> = {},
 	stepModel = model,
 ) {
 	const stream = new AssistantMessageEventStream();
 	const writer = new StepWriter(stepModel, stream);
-	const done = host.step(stepModel, { systemPrompt: system, messages, tools }, options, writer);
+	const stepOptions: AgyStepOptions = { geminiDir: hostDirs.get(host) ?? "", ...options };
+	const done = host.step(stepModel, { systemPrompt: system, messages, tools }, stepOptions, writer);
 	done.catch(() => undefined);
 	return { writer, done };
 }
@@ -254,7 +259,7 @@ async function turn(
 	fake: FakeAgy | Queue<FakeAgy>,
 	messages: Message[],
 	system: string[] = [HOST],
-	options: AgyStepOptions = {},
+	options: Partial<AgyStepOptions> = {},
 	stepModel = model,
 ): Promise<{ messages: Message[]; sent: string; fake: FakeAgy; output: AssistantMessage }> {
 	const run = step(host, messages, system, options, stepModel);

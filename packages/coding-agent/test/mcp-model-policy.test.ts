@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Type } from "@sinclair/typebox";
 import { Settings } from "../src/config/settings";
 import { readMcpResource } from "../src/internal-urls/mcp-protocol";
@@ -19,8 +20,24 @@ function policySettings(): Settings {
 	return settings;
 }
 
+/** A catalog-built model, so identity-derived prompt facts resolve as in a real session. */
+function testModel(id: string): Model {
+	return buildModel({
+		id,
+		name: id,
+		provider: "test",
+		api: "openai-completions",
+		baseUrl: "",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 1024,
+	} as ModelSpec<Api>) as Model;
+}
+
 function fixture(settings = policySettings(), commandsEnabled = false) {
-	let model = { provider: "test", id: "ordinary" } as Model;
+	let model = testModel("ordinary");
 	let calls = 0;
 	const agent = new Agent();
 	const host: SessionToolsHost = {
@@ -35,14 +52,15 @@ function fixture(settings = policySettings(), commandsEnabled = false) {
 		isDisposed: () => false,
 		isStreaming: () => false,
 		steeringArrivalSignal: () => new AbortController().signal,
-		steeringArrivalSeq: () => 0,
-		steeringArrivalAdmitted: () => undefined,
-		steeringArrivalRelease: () => {},
+		steeringArrivalPromote: () => false,
 		queuedMessageCount: () => 0,
 		planModeEnabled: () => false,
 		model: () => model,
 		memoryBackendSession: () => ({}) as never,
-		clearInheritedProviderPromptCacheKey: () => {},
+		forcedSeq: () => 0,
+		headFoldAllowed: () => true,
+		onHeadFolded: () => {},
+		persistedHead: () => undefined,
 		clearMemoryPromotionSnapshot: () => {},
 		captureMemoryPromotionSnapshot: () => {},
 		emitNotice: () => {},
@@ -98,7 +116,7 @@ function fixture(settings = policySettings(), commandsEnabled = false) {
 		tool,
 		calls: () => calls,
 		switchModel: (id: string) => {
-			model = { ...model, id };
+			model = testModel(id);
 		},
 	};
 }
@@ -109,14 +127,19 @@ describe("model-scoped MCP exclusions", () => {
 		await f.tools.refreshMCPTools([f.tool]);
 		expect(f.tools.getMountedToolCommandNames()).toContain(f.tool.name);
 		expect(
-			f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice?.details?.added,
+			f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice
+				?.details?.added,
 		).toContain(f.tool.name);
 		f.switchModel("restricted");
 		f.tools.resetAnnouncedMounts();
 		// Projection must enforce the new policy before asynchronous reconciliation.
-		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice).toBeUndefined();
-		await f.tools.syncAfterModelChange("none");
-		expect(f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice).toBeUndefined();
+		expect(
+			f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice,
+		).toBeUndefined();
+		await f.tools.reconcileHead();
+		expect(
+			f.tools.peekPendingToolCommandMountNotice({ baseCatalogDelivered: false, baseRoutesDelivered: false })?.notice,
+		).toBeUndefined();
 		expect(f.tools.getMountedToolCommandNames()).not.toContain(f.tool.name);
 	});
 	it("uses literal model substrings and exact configured server names", () => {
@@ -135,7 +158,7 @@ describe("model-scoped MCP exclusions", () => {
 		const retained = f.agent.state.tools.find(tool => tool.name === f.tool.name)!;
 		expect(f.tools.getToolForEvalBridge(f.tool.name)).toBeDefined();
 		f.switchModel("restricted");
-		await f.tools.syncAfterModelChange("none", { retryFallback: true });
+		await f.tools.reconcileHead();
 		expect(f.tools.getAllToolNames()).not.toContain(f.tool.name);
 		expect(f.tools.getActiveToolNames()).not.toContain(f.tool.name);
 		expect(f.tools.getToolByName(f.tool.name)).toBeUndefined();
@@ -145,7 +168,7 @@ describe("model-scoped MCP exclusions", () => {
 		await f.tools.refreshMCPTools([f.tool]);
 		expect(f.tools.getToolByName(f.tool.name)).toBeUndefined();
 		f.switchModel("ordinary");
-		await f.tools.syncAfterModelChange("none");
+		await f.tools.reconcileHead();
 		expect(f.tools.getActiveToolNames()).toContain(f.tool.name);
 		expect(f.tools.getToolForEvalBridge(f.tool.name)).toBeDefined();
 	});
@@ -156,7 +179,7 @@ describe("model-scoped MCP exclusions", () => {
 		await f.tools.refreshMCPTools([f.tool]);
 		expect(f.tools.getAllToolNames()).not.toContain(f.tool.name);
 		f.switchModel("ordinary");
-		await f.tools.syncAfterModelChange("none");
+		await f.tools.reconcileHead();
 		expect(f.tools.getActiveToolNames()).toContain(f.tool.name);
 	});
 
@@ -170,10 +193,10 @@ describe("model-scoped MCP exclusions", () => {
 		expect(first.tools.getToolByName(first.tool.name)).toBeUndefined();
 		expect(second.tools.getToolByName(second.tool.name)).toBeDefined();
 		cfgMcpDisabledForMatchingModels.set(settings, []);
-		await first.tools.refreshBaseSystemPrompt();
+		await first.tools.proposeHeadRefresh();
 		expect(first.tools.getActiveToolNames()).toContain(first.tool.name);
 		cfgMcpDisabledForMatchingModels.set(settings, ["alpha"]);
-		await first.tools.refreshBaseSystemPrompt();
+		await first.tools.proposeHeadRefresh();
 		expect(first.tools.getToolByName(first.tool.name)).toBeUndefined();
 		expect(second.tools.getToolByName(second.tool.name)).toBeDefined();
 	});

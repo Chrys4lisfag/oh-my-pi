@@ -4,12 +4,36 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { LIVE_MODEL } from "../../live/protocol";
 import { previewLine, shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";
 import { canonicalizeMessage } from "./thinking-display";
 
 type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
+
+const SPOKEN_USAGE: AssistantMessage["usage"] = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+/** Adapts voice text to the assistant presenter, not to the agent transcript or usage tally. */
+export function spokenAssistantMessage(text: string, timestamp: number): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		model: LIVE_MODEL,
+		usage: SPOKEN_USAGE,
+		stopReason: "stop",
+		timestamp,
+	};
+}
 
 /**
  * Whether an assistant turn has visible text, thinking, or image content — i.e.
@@ -104,7 +128,9 @@ export type AssistantErrorPresentation =
 	| { kind: "compact-recovered"; text: string; outcome: string; detail: string; isError: false };
 
 /** Qualify provider failures without clipping their sanitized multiline body. */
-export function formatAssistantProviderError(message: Pick<AssistantMessage, "provider" | "model" | "errorMessage">): string {
+export function formatAssistantProviderError(
+	message: Pick<AssistantMessage, "provider" | "model" | "errorMessage">,
+): string {
 	const text = `[${message.provider}/${message.model}]\n${message.errorMessage || "Unknown error"}`;
 	return shortenEmbeddedPaths(replaceTabs(sanitizeText(text.replace(/\r\n?/g, "\n"))), os.homedir(), true);
 }

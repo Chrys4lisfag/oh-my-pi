@@ -4,7 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { AssistantView } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { workingMessage, type WorkingSpec } from "../src/ui/dock/working";
+import { workingLabel, workingMessage, type WorkingSpec } from "../src/ui/dock/working";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { assistant, emit, thinkingTracker, useEventControllerEnv } from "./helpers/t-coding-agen-1";
 import { blockText, transcriptText } from "./helpers/transcript-text";
@@ -131,10 +131,16 @@ describe("EventController error banner", () => {
 			errorMessage,
 			errorId: message.errorId,
 		});
+		const now = Date.now();
 		expect(ctx.showWorking).toHaveBeenCalledWith(
 			"retry",
-			expect.objectContaining({ variant: expect.objectContaining({ reason: label }) }),
+			expect.objectContaining({
+				variant: expect.objectContaining({ reason: "Zai account usage limit reached", resetAt: now + 3_600_000 }),
+			}),
 		);
+		const showWorking = ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } };
+		const spec = showWorking.mock.calls.at(-1)![1];
+		expect(workingLabel(spec, now)).toBe(`Retrying · attempt 1 of 3 · ${label}`);
 	});
 
 	it("suppresses a recoverable empty-output error while session continuation starts", async () => {

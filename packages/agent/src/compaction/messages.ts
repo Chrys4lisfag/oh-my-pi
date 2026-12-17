@@ -5,10 +5,12 @@ import type {
 	ProviderPayload,
 	TextContent,
 	ToolResultMessage,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
+import type { IdleCompactionInfo } from "./idle";
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
@@ -57,6 +59,7 @@ export interface CompactionSummaryMessage {
 	tokensAfter?: number;
 	/** Harness compaction method that produced this summary (display metadata). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	providerPayload?: ProviderPayload;
 	/** Runtime-only ordered archive blocks for snapcompact: old text region,
 	 *  imaged middle, then new text region. When present, `summary` is already
@@ -93,7 +96,7 @@ declare module "../types" {
 }
 export type ConvertToLlm = (messages: AgentMessage[]) => Message[];
 
-function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | ImageContent)[] {
+function getPrunedToolResultContent(message: ToolResultMessage): UserContentBlock[] {
 	if (message.prunedAt === undefined) {
 		return message.content;
 	}
@@ -102,7 +105,7 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 	const firstTextIndex = message.content.findIndex(content => content.type === "text");
 	if (firstTextIndex < 0) return [{ type: "text", text }, ...message.content];
 
-	const content: (TextContent | ImageContent)[] = [];
+	const content: UserContentBlock[] = [];
 	for (let index = 0; index < message.content.length; index++) {
 		const block = message.content[index];
 		if (block.type !== "text") content.push(block);
@@ -149,6 +152,7 @@ export interface CompactionSummaryMessageOptions {
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	/** Estimated context tokens after the rewrite, for display alongside `tokensBefore`. */
 	tokensAfter?: number;
 	/** See {@link CompactionSummaryMessage.historyRewriteAt}. */
@@ -170,6 +174,7 @@ export function createCompactionSummaryMessage(
 		archiveKind,
 		warning,
 		method,
+		idle,
 		tokensAfter,
 		historyRewriteAt,
 	} = options;
@@ -183,6 +188,7 @@ export function createCompactionSummaryMessage(
 		tokensBefore,
 		tokensAfter,
 		method,
+		idle,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
 		retainedPrompts: retainedPrompts && retainedPrompts.length > 0 ? retainedPrompts : undefined,
