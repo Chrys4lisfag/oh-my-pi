@@ -547,9 +547,7 @@ describe("AuthStorage codex oauth ranking", () => {
 			accountPolicies: [{ provider: CODEX, account: { accountId: "acct-priority" }, priority: 10 }],
 			defaultReservePct: 10,
 		});
-		expect(await authStorage.keys.get(CODEX, "priority-paid-gate", { modelId: "gpt-5.6-sol" })).toBe(
-			"api-acct-paid",
-		);
+		expect(await authStorage.keys.get(CODEX, "priority-paid-gate", { modelId: "gpt-5.6-sol" })).toBe("api-acct-paid");
 		const accounts = authStorage.oauth.accounts(CODEX);
 		expect(authStorage.sessions.pin(CODEX, "explicit-priority", accounts[1]!.credentialId)).toBe(true);
 		expect(await authStorage.keys.get(CODEX, "explicit-priority")).toBe("api-acct-paid");

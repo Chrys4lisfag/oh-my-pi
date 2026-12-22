@@ -28,8 +28,8 @@ function model(reports: UsageReport[]): UsageDashboardModel {
 	return new UsageDashboardModel({
 		reports,
 		renderDetail: () => "classic details",
-		loadActivity: async () => { },
-		onClose: () => { },
+		loadActivity: async () => {},
+		onClose: () => {},
 		terminalRows: () => 40,
 		now: () => NOW,
 	});
@@ -38,7 +38,10 @@ function model(reports: UsageReport[]): UsageDashboardModel {
 describe("usage accounts view", () => {
 	it("lists each account's own limits instead of averaging a multi-account provider", () => {
 		const accounts = accountUsages(
-			[report("first@example.com", "plus", 0.9, NOW + 3_600_000), report("second@example.com", "pro", 0.2, NOW + 7_200_000)],
+			[
+				report("first@example.com", "plus", 0.9, NOW + 3_600_000),
+				report("second@example.com", "pro", 0.2, NOW + 7_200_000),
+			],
 			NOW,
 		);
 		expect(accounts.map(account => `${account.identity} · plan: ${account.plan}`)).toEqual([

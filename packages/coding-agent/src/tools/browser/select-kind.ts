@@ -115,7 +115,9 @@ export function selectBrowserKind(
 				env,
 			));
 	if (app === "relay" && !relay) {
-		throw new ToolError("browser.open app.relay:true is disabled by PI_BROWSER_RELAY; no managed browser was opened.");
+		throw new ToolError(
+			"browser.open app.relay:true is disabled by PI_BROWSER_RELAY; no managed browser was opened.",
+		);
 	}
 	if (params.allow_file_access && app !== "webkit") {
 		throw new ToolError(
@@ -253,6 +255,8 @@ export async function resolveBrowserKind(
 }
 
 /** Agent-managed Chromium: always the visible, global, persistent profile. */
-export function chromiumKind(params: Pick<BrowserParams, "insecure">): Extract<PuppeteerBrowserKind, { kind: "headless" }> {
+export function chromiumKind(
+	params: Pick<BrowserParams, "insecure">,
+): Extract<PuppeteerBrowserKind, { kind: "headless" }> {
 	return { kind: "headless", headless: false, globalState: true, insecure: params.insecure };
 }

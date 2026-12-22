@@ -49,6 +49,7 @@ import {
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
+import { namespacedMCPToolNames } from "../mcp/namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { guardMcpTool, isMcpToolAllowed } from "../mcp/model-policy";
 import { cfgMcpDisabledForMatchingModels } from "../mcp/settings";
@@ -84,7 +85,8 @@ import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
 	isMountableAsToolCommand,
-	listToolCommands,
+	listUngroupedToolCommands,
+	mountedMCPCommands,
 	planToolCommandPromptDocs,
 	type ToolCommandState,
 	toolCommandDocsFor,
@@ -118,6 +120,7 @@ import {
 	cfgSkillful,
 	systemPromptTemplatePatterns,
 } from "./settings";
+import type { ModelInstruction } from "./model-instructions";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
@@ -258,12 +261,16 @@ interface SessionToolsOptions {
 	 */
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
+	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
 	 * Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`)
 	 * while `eval` is top-level; read at every apply.
 	 */
 	bindsMcpToEval?: () => boolean;
+	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
+	mcpNamespaceThreshold?: () => number;
 	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
 	evalBoundToolNames?: Iterable<string>;
 	toolCommands?: ToolCommandState;
@@ -713,6 +720,9 @@ export class SessionTools {
 	 */
 	#announcedMounts = new Set<string>();
 	#announcedMountsSeeded = false;
+	/** Presented mounted command names → member tool names of the last applied slate; resolves presented names of tools the registry already dropped. */
+	#presentedMounts: ReadonlyMap<string, readonly string[]> = new Map();
+	#mcpNamespaceThreshold: SessionToolsOptions["mcpNamespaceThreshold"];
 	#presentationPinnedToolNames: ReadonlySet<string> | undefined;
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
@@ -763,6 +773,7 @@ export class SessionTools {
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
+	readonly #modelInstructions: SessionToolsOptions["modelInstructions"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
 	 * Session-lifetime factory shared by every custom-tool wrapper. Defining it
@@ -835,8 +846,10 @@ export class SessionTools {
 		this.#ensureGoalRegistered = options.ensureGoalRegistered;
 		this.#reconcileSettingsGatedTools = options.reconcileSettingsGatedTools;
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
+		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
+		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
 		this.#toolCommands = options.toolCommands;
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
 			throw new Error("tool command state must reference the canonical session tool map");
@@ -871,6 +884,7 @@ export class SessionTools {
 				.filter(tool => !this.#modelExcludedTools.has(tool.name))
 				.map(tool => this.#wrapToolForAcpPermission(tool)),
 		);
+		this.#presentedMounts = this.#collectPresentedMounts();
 		this.#promptSurface = this.#derivePromptSurface();
 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
 		this.#restartSeq = host.forcedSeq();
@@ -1196,18 +1210,22 @@ export class SessionTools {
 		const template = matchModelPattern(systemPromptTemplatePatterns.get(settings), id) ?? "";
 		const shown = cfgIncludeModelInPrompt.get(settings) ? id : "";
 		const inline = shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), model.id);
-		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}|${this.#currentSkillVisibilityKey()}`;
+		// JSON keeps instruction text from colliding with the separator.
+		const instructions = JSON.stringify(this.#modelInstructions?.(model) ?? []);
+		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}|${this.#currentSkillVisibilityKey()}|${instructions}`;
 	}
 
 	/** The bounded mounted-MCP projection the route guidance renders: labels, command names, omission flag. */
 	#mountedMCPRouteSignature(): string {
 		const projection = projectMountedMCPToolCommandGuidance(
-			collectMountedMCPToolRoutes(this.#toolCommands ? listToolCommands(this.#toolCommands) : []),
+			collectMountedMCPToolRoutes(this.#toolCommands ? listUngroupedToolCommands(this.#toolCommands) : []),
 		);
+		const commands = this.#toolCommands ? mountedMCPCommands(this.#toolCommands) : [];
 		return (
 			JSON.stringify({
 				mappings: projection.mappings.map(mapping => [mapping.label, mapping.path] as const),
 				hasOmittedMappings: projection.hasOmittedMappings,
+				commands: commands.map(command => [command.name, command.tree.size] as const),
 			}) ?? "{}"
 		);
 	}
@@ -1559,8 +1577,16 @@ export class SessionTools {
 			this.#toolRegistry.delete(name);
 			this.#enabledToolNames.delete(name);
 			this.#toolCommands?.mountedNames.delete(name);
-			this.#pendingToolCommandMountDelta?.added.delete(name);
-			this.#pendingToolCommandMountDelta?.removed.delete(name);
+			const pending = this.#pendingToolCommandMountDelta;
+			if (pending) {
+				// Pending names are presented commands: an MCP server's command stands for all its tools.
+				let presentedName = name;
+				for (const [command, members] of this.#presentedMounts) {
+					if (members.includes(name)) presentedName = command;
+				}
+				pending.added.delete(presentedName);
+				pending.removed.delete(presentedName);
+			}
 			changed = true;
 		}
 		const policyKey = JSON.stringify(
@@ -1860,7 +1886,12 @@ export class SessionTools {
 	 * Applies an enabled tool set: executable tools follow at once; the head folds only when
 	 * `foldCause` is given or a fold is allowed (see {@link #headFoldAllowed}), else the change is held.
 	 */
-	async #applyActiveToolsByName(toolNames: string[], foldCause?: string, signal?: AbortSignal): Promise<void> {
+	async #applyActiveToolsByName(
+		toolNames: string[],
+		foldCause?: string,
+		signal?: AbortSignal,
+		leavingPlanMode = false,
+	): Promise<void> {
 		const force = foldCause !== undefined;
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
@@ -1893,22 +1924,34 @@ export class SessionTools {
 			selectedTools.some(({ name }) => name === "bash");
 		const isPresentationPinned = (name: string): boolean =>
 			this.#presentationPinnedToolNames?.has(name) === true || this.#runtimeSelectedToolNames?.has(name) === true;
-		// The setting, not a pin, decides MCP presentation: eval namespaces replace
-		// both surfaces whenever `eval` (essential, so never mounted) is selected.
+		// The setting, not a pin, decides MCP presentation: with `eval` (essential, so
+		// never mounted) selected, `mcp.evalNamespaces` replaces both surfaces with eval
+		// namespaces, and servers above `mcp.namespaceThreshold` gain one beside their
+		// bash command while leaving the top-level list.
+		const evalSelected = selectedTools.some(({ name }) => name === "eval");
+		const exclusive = evalSelected && this.#bindsMcpToEval?.() === true;
+		const namespaced = namespacedMCPToolNames(
+			selectedTools.map(({ tool }) => tool),
+			this.#mcpNamespaceThreshold?.() ?? 0,
+		);
 		const evalBound = new Set(
-			this.#bindsMcpToEval?.() === true && selectedTools.some(({ name }) => name === "eval")
-				? selectedTools.filter(({ tool }) => isEvalNamespaceTool(tool)).map(({ name }) => name)
+			evalSelected
+				? selectedTools
+						.filter(({ name, tool }) => isEvalNamespaceTool(tool) && (exclusive || namespaced.has(name)))
+						.map(({ name }) => name)
 				: [],
 		);
 		const mountEligible = selectedTools.filter(
 			({ name, tool }) =>
 				this.#toolCommands !== undefined &&
-				!evalBound.has(name) &&
+				!(exclusive && evalBound.has(name)) &&
 				!isPresentationPinned(name) &&
 				isMountableAsToolCommand(tool),
 		);
 		const mountNames = new Set(commandTransportActive ? mountEligible.map(({ name }) => name) : []);
-		const transportDemotedNames = new Set(commandTransportActive ? [] : mountEligible.map(({ name }) => name));
+		const transportDemotedNames = new Set(
+			commandTransportActive ? [] : mountEligible.filter(({ name }) => !evalBound.has(name)).map(({ name }) => name),
+		);
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const { name, tool } of selectedTools) {
@@ -1917,7 +1960,8 @@ export class SessionTools {
 			validToolNames.push(name);
 		}
 		if (!commandTransportActive) {
-			const planModeEnabled = this.#host.planModeEnabled();
+			// A restore that leaves plan mode builds the roster plan mode is leaving for, while plan state still guards `write`.
+			const planModeEnabled = !leavingPlanMode && this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
 				if (!special || !specialToolApplies(name, { tools, planModeEnabled })) continue;
@@ -1927,6 +1971,7 @@ export class SessionTools {
 		}
 
 		const previousMounted = new Set(this.#toolCommands?.mountedNames ?? []);
+		const previousPresented = this.#livePresentedMounts();
 		const previousActiveToolNames = this.getActiveToolNames();
 		const previousEnabledToolNames = this.#enabledToolNames;
 		const previousEvalBoundNames = this.#evalBoundNames;
@@ -1980,7 +2025,7 @@ export class SessionTools {
 			return;
 		}
 
-		this.#notifyToolCommandMountDelta(previousMounted);
+		this.#notifyToolCommandMountDelta(previousPresented);
 		const currentTools = this.#host.agent.state.tools;
 		if (currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index])) {
 			this.#host.agent.setTools(tools);
@@ -1998,6 +2043,41 @@ export class SessionTools {
 			this.#commitHead(undefined, "tool-change", true);
 		}
 		this.#stepNoticesDue = true;
+	}
+
+	/** Live presented command names mapped to the registry tools each stands for. */
+	#collectPresentedMounts(): Map<string, readonly string[]> {
+		const presented = new Map<string, readonly string[]>();
+		if (!this.#toolCommands) return presented;
+		const commandMembers = new Map(
+			mountedMCPCommands(this.#toolCommands).map(command => [
+				command.name,
+				[
+					...command.tree.members.map(member => member.tool.name),
+					...command.tree.groups.flatMap(group => group.members.map(member => member.tool.name)),
+				],
+			]),
+		);
+		for (const { name } of toolCommandEntries(this.#toolCommands)) {
+			presented.set(name, commandMembers.get(name) ?? [name]);
+		}
+		return presented;
+	}
+
+	/** Live presented mounts plus mounted names whose tools the registry already dropped, named as the last snapshot presented them. */
+	#livePresentedMounts(): Map<string, readonly string[]> {
+		const presented = this.#collectPresentedMounts();
+		if (!this.#toolCommands) return presented;
+		const snapshotOwner = new Map<string, string>();
+		for (const [name, members] of this.#presentedMounts) {
+			for (const member of members) snapshotOwner.set(member, name);
+		}
+		for (const name of this.#toolCommands.mountedNames) {
+			if (this.#toolCommands.tools.has(name)) continue;
+			const owner = snapshotOwner.get(name) ?? name;
+			if (!presented.has(owner)) presented.set(owner, this.#presentedMounts.get(owner) ?? [name]);
+		}
+		return presented;
 	}
 
 	#setMountedNames(names: Iterable<string>): void {
@@ -2021,7 +2101,9 @@ export class SessionTools {
 			cfgToolsCommandInline.get(this.#host.settings),
 		);
 		return new Set(
-			projectMountedMCPToolCommandGuidance(collectMountedMCPToolRoutes(listToolCommands(this.#toolCommands)))
+			projectMountedMCPToolCommandGuidance(
+				collectMountedMCPToolRoutes(listUngroupedToolCommands(this.#toolCommands)),
+			)
 				.mappings.filter(mapping => docsPlan.catalog.has(mapping.name))
 				.map(mapping => mapping.name),
 		);
@@ -2388,13 +2470,16 @@ export class SessionTools {
 	 * (or while the session is idle) forces an unsolicited extra assistant turn
 	 * — so it is coalesced into {@link #pendingToolCommandMountDelta} and rides along
 	 * with the next prompt (usage stays one `<tool> --help` away).
-	 * Full docs join the system prompt opportunistically on a rebuild.
+	 * Full docs join the system prompt opportunistically on a rebuild. Names are
+	 * presented command names: `previous` comes from {@link #livePresentedMounts} at
+	 * apply start, and the live result becomes the new {@link #presentedMounts}.
 	 */
-	#notifyToolCommandMountDelta(previousMounted: ReadonlySet<string>): void {
-		const current = this.#toolCommands?.mountedNames;
-		if (!current) return;
-		const addedNames = [...current].filter(name => !previousMounted.has(name));
-		const removedNames = [...previousMounted].filter(name => !current.has(name));
+	#notifyToolCommandMountDelta(previous: ReadonlyMap<string, readonly string[]>): void {
+		if (!this.#toolCommands) return;
+		const current = this.#collectPresentedMounts();
+		this.#presentedMounts = current;
+		const addedNames = [...current.keys()].filter(name => !previous.has(name));
+		const removedNames = [...previous.keys()].filter(name => !current.has(name));
 		if (addedNames.length === 0 && removedNames.length === 0) return;
 		// Coalesce against the unannounced delta: an unmount cancels a pending
 		// mount the model never learned about, and a remount cancels a pending
@@ -2406,8 +2491,10 @@ export class SessionTools {
 		);
 		if (cfgStartupQuiet.get(this.#host.settings) || !cfgToolsCommandNotices.get(this.#host.settings)) return;
 		// The startup connect reports its servers itself ("MCP finished …"): their first mounts are no change to announce.
-		const shownAdded = addedNames.filter(name => !this.#host.mcpStartupMount(name));
-		const shownRemoved = removedNames.filter(name => !this.#host.mcpStartupMount(name));
+		const isStartupMount = (members: readonly string[] | undefined): boolean =>
+			members !== undefined && members.every(member => this.#host.mcpStartupMount(member));
+		const shownAdded = addedNames.filter(name => !isStartupMount(current.get(name)));
+		const shownRemoved = removedNames.filter(name => !isStartupMount(previous.get(name)));
 		if (shownAdded.length === 0 && shownRemoved.length === 0) return;
 		const parts: string[] = [];
 		if (shownAdded.length > 0) parts.push(`added ${shownAdded.join(", ")}`);
@@ -2908,10 +2995,12 @@ export class SessionTools {
 		if (!pending) return undefined;
 		const model = this.#host.model();
 		const selector = model ? formatModelString(model) : undefined;
-		const isAllowed = (name: string): boolean => {
-			const tool = this.#toolRegistry.get(name) ?? this.#modelExcludedTools.get(name);
-			return tool !== undefined && isMcpToolAllowed(this.#host.settings, selector, tool);
-		};
+		// A pending name may be an MCP server's command: its member tools decide.
+		const isAllowed = (name: string): boolean =>
+			(this.#presentedMounts.get(name) ?? [name]).some(member => {
+				const tool = this.#toolRegistry.get(member) ?? this.#modelExcludedTools.get(member);
+				return tool !== undefined && isMcpToolAllowed(this.#host.settings, selector, tool);
+			});
 		this.#ensureAnnouncedMountsSeeded();
 		const announcedMounts = new Set(this.#announcedMounts);
 		// A pending add for a command the outgoing base prompt already lists in its
@@ -2952,7 +3041,10 @@ export class SessionTools {
 		// it was never told about are both suppressed, keeping the provider prompt
 		// cache prefix byte-stable across resumes.
 		const addedNames = [...pending.added].filter(
-			name => isAllowed(name) && this.#toolCommands?.mountedNames.has(name) && !announcedMounts.has(name),
+			name =>
+				isAllowed(name) &&
+				(this.#presentedMounts.get(name) ?? [name]).some(member => this.#toolCommands?.mountedNames.has(member)) &&
+				!announcedMounts.has(name),
 		);
 		const removedNames = [...pending.removed].filter(name => announcedMounts.has(name));
 		for (const name of addedNames) announcedMounts.add(name);
@@ -3056,11 +3148,15 @@ export class SessionTools {
 		}, signal);
 	}
 
-	/** Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it. */
+	/**
+	 * Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it.
+	 * `leavingPlanMode` presents the roster without plan-mode special tools while the caller keeps plan state until the restore commits.
+	 */
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
 		nonMCPMountedToolNames: string[],
 		registeredToolNames: readonly string[],
+		options?: { leavingPlanMode?: boolean },
 	): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const registered = new Set(registeredToolNames);
@@ -3068,13 +3164,21 @@ export class SessionTools {
 				!isMCPToolName(name) && !this.hasBuiltInTool(name) && !registered.has(name);
 			const currentMCPToolNames = this.getSelectedMCPToolNames();
 			const currentMountedMCPToolNames = this.getMountedToolCommandNames().filter(isMCPToolName);
-			await this.setActiveToolPresentation(
-				[...nonMCPToolNames, ...currentMCPToolNames, ...this.getEnabledToolNames().filter(isLateNonBuiltIn)],
-				[
-					...nonMCPMountedToolNames,
-					...currentMountedMCPToolNames,
-					...this.getMountedToolCommandNames().filter(isLateNonBuiltIn),
-				],
+			await this.#applyToolPresentation(
+				normalizeToolNames([
+					...nonMCPToolNames,
+					...currentMCPToolNames,
+					...this.getEnabledToolNames().filter(isLateNonBuiltIn),
+				]),
+				new Set(
+					normalizeToolNames([
+						...nonMCPMountedToolNames,
+						...currentMountedMCPToolNames,
+						...this.getMountedToolCommandNames().filter(isLateNonBuiltIn),
+					]),
+				),
+				undefined,
+				options?.leavingPlanMode,
 			);
 		});
 	}
@@ -3089,13 +3193,14 @@ export class SessionTools {
 		normalized: string[],
 		mounted: ReadonlySet<string>,
 		signal?: AbortSignal,
+		leavingPlanMode?: boolean,
 	): Promise<void> {
 		const previousRuntimeSelectedToolNames = this.#runtimeSelectedToolNames;
 		this.#runtimeSelectedToolNames = new Set(
 			normalized.filter(name => !mounted.has(name) && !this.#transportDemotedNames.has(name)),
 		);
 		try {
-			await this.#applyActiveToolsByName(normalized, undefined, signal);
+			await this.#applyActiveToolsByName(normalized, undefined, signal, leavingPlanMode);
 		} catch (error) {
 			this.#runtimeSelectedToolNames = previousRuntimeSelectedToolNames;
 			throw error;
@@ -3565,6 +3670,11 @@ export class SessionTools {
 		}
 
 		for (const name of uniqueToolNames) {
+			// MCP refreshes replace every `mcp__` registry entry wholesale, so a host
+			// tool in that namespace would be dropped by the next catalog refresh.
+			if (isMCPToolName(name)) {
+				throw new Error(`RPC host tool "${name}" uses the "mcp__" prefix, which is reserved for MCP tools`);
+			}
 			if (this.#toolRegistry.has(name) && !this.#rpcHostToolNames.has(name)) {
 				throw new Error(`RPC host tool "${name}" conflicts with an existing tool`);
 			}

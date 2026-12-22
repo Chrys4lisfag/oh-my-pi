@@ -91,7 +91,10 @@ describe("status line model segment", () => {
 	});
 
 	it("shows the runtime model while the configured default resolves", () => {
-		const smol: StatusFacts = { ...opus, model: { id: "deepseek-flash", name: "DeepSeek V4 Flash", thinking: false } };
+		const smol: StatusFacts = {
+			...opus,
+			model: { id: "deepseek-flash", name: "DeepSeek V4 Flash", thinking: false },
+		};
 		expect(text(smol)).toBe("DeepSeek V4 Flash");
 	});
 

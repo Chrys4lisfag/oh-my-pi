@@ -46,9 +46,7 @@ const KEYS: KeybindingsConfig = {
 	"app.tools.expand": "ctrl+o",
 };
 
-function createContext<C extends object = object, S extends object = object>(
-	options: InputContextOptions<C, S> = {},
-) {
+function createContext<C extends object = object, S extends object = object>(options: InputContextOptions<C, S> = {}) {
 	return createInputContext<C, S>({ keys: KEYS, ...options });
 }
 

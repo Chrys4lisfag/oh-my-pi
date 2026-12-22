@@ -59,6 +59,7 @@ import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { PersistentThinking } from "./persistent-thinking";
 import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
+import type { ModelInstruction } from "./model-instructions";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
@@ -257,6 +258,12 @@ export interface AgentSessionConfig {
 	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** `--model` (or an SDK `model`/`modelPattern`): the model a fresh transcript starts on with `modelRoleStorage: session`. */
+	launchModel?: Model;
+	/** `--preset`: the preset a fresh transcript starts on with `modelRoleStorage: session`, over `modelPreset`. */
+	launchModelPreset?: string;
+	/** `--thinking` (or an SDK `thinkingLevel`): the selector a fresh transcript starts at with `modelRoleStorage: session`. */
+	launchThinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Validate a candidate for a model change against the session's dispatch restrictions. */
@@ -420,6 +427,8 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
+	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
 	/** Tools mounted as bash commands, for `/tools` display. */
@@ -430,6 +439,8 @@ export interface AgentSessionConfig {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
 	bindsMcpToEval?: () => boolean;
+	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
+	mcpNamespaceThreshold?: () => number;
 	/** MCP tools of the initial slate presented as eval namespace methods. */
 	evalBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
@@ -464,6 +475,13 @@ export interface AgentSessionConfig {
 	providerPromptCacheKeySource?: "explicit" | "fork";
 	/** Builds each advisor's own tool slate against a tool session no other advisor shares. */
 	advisorTools?: AdvisorToolFactory;
+	/**
+	 * Builds the tool slate of a side turn that may read (`EphemeralTurnOptions.readTools`), on its own tool
+	 * session and under its own agent identity, so main's tool state and attribution stay untouched.
+	 */
+	sideTools?: AdvisorToolFactory;
+	/** The execute-time context (approval mode and policies) for side-turn tools; see `advisorGetToolContext`. */
+	sideGetToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 	/**
 	 * The execute-time context for the advisor's loop and bridge tools.
 	 *
@@ -526,6 +544,11 @@ export interface PromptOptions {
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
+	/**
+	 * What the user typed when the caller already rewrote it (e.g. a builtin `/goal` that returned its
+	 * objective). Queued-message removal and promotion match it (default: `text`).
+	 */
+	typedText?: string;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -570,6 +593,12 @@ export interface PromptOptions {
 	 * failed before admission still only settles through the returned promise.
 	 */
 	onPromptAdmitted?: () => void;
+	/**
+	 * Called synchronously, just before {@link onPromptAdmitted}, when this prompt reaches the agent: it starts
+	 * its own turn or is pushed onto a steer/follow-up/aside queue. Unlike {@link onPromptAdmitted}, never called
+	 * for a prompt that an extension, custom or subagent command handles locally.
+	 */
+	onPromptReachedAgent?: () => void;
 	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
@@ -773,8 +802,16 @@ export interface EphemeralTurnOptions {
 	conversationKey?: string;
 	/** Opt into configured retry fallback chains without changing the main session's model. Defaults to false. */
 	retryFallback?: boolean;
-	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
+	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Without `readTools`, tool calls are never executed, even when this option is omitted. */
 	tools?: false;
+	/**
+	 * Built-in tools the turn may run, for up to `maxRounds` rounds of calls (absent: until the model stops
+	 * calling them or the turn is aborted); each round sends the context
+	 * again. They run from a fresh tool session (the advisor tool factory), so main's tool state (hashline
+	 * snapshots, read counts) is untouched; a call to any other tool is refused. Absent, or with no factory:
+	 * no tool runs. Not with `tools: false`.
+	 */
+	readTools?: { names: readonly string[]; maxRounds?: number };
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
 	maxTokens?: number;
 	/** Run at the model's lowest effort where the provider carries the change as a per-message control that keeps the prompt cache (Anthropic per-message effort, OpenAI `configuration_update`) and the session thinks. Elsewhere the session's reasoning applies, since changing request-level reasoning forfeits the cache. */
@@ -805,4 +842,10 @@ export interface EphemeralTurnOptions {
 export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	/**
+	 * What the turn added after its prompt, in order: each tool round's call and results (`readTools`), then the
+	 * final reply without tool calls. Replayed as `history` (after the prompt), a later side turn sees what this
+	 * one looked up, not only what it answered.
+	 */
+	messages: Message[];
 }

@@ -52,7 +52,7 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import { AUTO_THINKING, canTurnThinkingOff, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -321,15 +321,18 @@ export class ModelHubState {
 	#refreshingProviders = new Set<string>();
 	#scheduledRefreshes = new Map<string, Timer>();
 	#pendingCredentialRefreshes = new Set<string>();
-	#currentSelector: string | undefined;
+	readonly #currentSelector: ModelHubOptions["currentSelector"];
 	/** The opening freshness check is in flight (an empty scope shows as loading). */
 	#catalogRefreshing = false;
 	/** F5 on All models: providers refreshed so far of the batch. */
 	#allProviderRefresh: { completed: number; total: number } | undefined;
 	#registrySyncTimer: Timer | undefined;
 	#emptyRetryTimer: Timer | undefined;
-	#unsubscribeModelsUpdated: (() => void) | undefined;
-	/** The opening refresh; provider fetches wait for it. */
+	/** Stops following catalog landings (discovery here, in other hubs, and config reloads); set until the hub closes. */
+	#stopFollowing: (() => void) | undefined;
+	/** Startup discovery has settled; fetches the user asked for (F5) wait for it. */
+	#startupSettled: Promise<void> = Promise.resolve();
+	/** The opening refresh, as slow as the slowest provider; automatic provider fetches wait for it. */
 	#initialRefresh: Promise<void> = Promise.resolve();
 	/** Optional local endpoints (ollama, llama.cpp, lm-studio) the sidebar hides: discovery found nothing there. */
 	readonly #hiddenOptionalProviders = new Set<string>();
@@ -361,9 +364,11 @@ export class ModelHubState {
 			if (item?.selector !== this.#committed?.selector) this.#committed = null;
 		};
 
-		this.#unsubscribeModelsUpdated = registry.onModelsUpdated?.(() => this.#scheduleRegistrySync());
 		// `models.yml` edits made since startup show from the first paint (an unchanged file is a no-op).
 		registry.reloadConfigFromDisk?.();
+		// Each provider's models show as they land, not once the slowest one answered; the
+		// landings of a burst share one debounced rebuild.
+		this.#stopFollowing = registry.onCatalogLanded(() => this.#scheduleRegistrySync());
 		// Read the catalog as it is now, so the first Enter acts on cached models.
 		this.#sync();
 		const initial = options.initialProviderId;
@@ -374,17 +379,21 @@ export class ModelHubState {
 		// An explicit --models scope does not depend on catalog freshness.
 		if (this.#scopedModels.length === 0) {
 			this.#catalogRefreshing = true;
-			this.#initialRefresh = (async () => {
-				// Startup discovery first; then let the hub paint and queued input run before catalog work.
+			const showError = (error: unknown): void => {
+				this.#configError = errorMessage(error);
+			};
+			// Startup discovery first; then let the hub paint and queued input run before catalog work.
+			this.#startupSettled = (async () => {
 				await registry.awaitBackgroundRefresh?.();
 				await Bun.sleep(0);
-				if (this.#disposed) return;
-				if (await registry.refreshIfStale()) await this.#afterRegistryRefresh();
-			})()
-				.then(() => this.#reprobeHiddenOptionalProviders())
-				.catch(error => {
-					this.#configError = errorMessage(error);
+			})().catch(showError);
+			this.#initialRefresh = this.#startupSettled
+				.then(async () => {
+					if (this.#disposed) return;
+					if (await registry.refreshIfStale()) await this.#afterRegistryRefresh();
+					this.#reprobeHiddenOptionalProviders();
 				})
+				.catch(showError)
 				.finally(() => {
 					this.#catalogRefreshing = false;
 					this.#bump();
@@ -400,8 +409,8 @@ export class ModelHubState {
 		clearTimeout(this.#emptyRetryTimer);
 		this.#registrySyncTimer = undefined;
 		this.#emptyRetryTimer = undefined;
-		this.#unsubscribeModelsUpdated?.();
-		this.#unsubscribeModelsUpdated = undefined;
+		this.#stopFollowing?.();
+		this.#stopFollowing = undefined;
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
 		this.#refreshingProviders.clear();
@@ -489,7 +498,7 @@ export class ModelHubState {
 	}
 
 	get currentSelector(): string | undefined {
-		return this.#currentSelector;
+		return this.#currentSelector?.();
 	}
 
 	get catalogRefreshing(): boolean {
@@ -644,11 +653,12 @@ export class ModelHubState {
 	/** Thinking levels a role assignment can apply to `model` (none when it does not reason). */
 	thinkingOptionsFor(model: Model): ConfiguredThinkingLevel[] {
 		if (!model.reasoning) return [];
-		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ThinkingLevel.Off, ...getSupportedEfforts(model)];
-		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...getSupportedEfforts(model)];
+		const off = canTurnThinkingOff(model) ? [ThinkingLevel.Off] : [];
+		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ...off, ...getSupportedEfforts(model)];
+		return [ThinkingLevel.Inherit, ...off, AUTO_THINKING, ...getSupportedEfforts(model)];
 	}
 
-	/** What `t` on a role row edits: the role's model in its persisted scope; undefined when inert. */
+	/** `t` edits the effective model, except in project mode where it targets the persisted scope. */
 	roleThinkingTarget(role: string): { item: ModelBrowserItem; scope?: ModelRoleSelectionScope } | undefined {
 		const assignment = this.#roles[role];
 		if (!assignment) return undefined;
@@ -1246,13 +1256,14 @@ export class ModelHubState {
 		);
 	}
 
-	/** Re-read after a refresh; `coalesce` (a bulk batch) folds the rebuild into the next registry sync. */
+	/** Re-read after a refresh; `coalesce` (an automatic fetch or a bulk batch) folds the rebuild into the next registry sync. */
 	async #afterRegistryRefresh(providerId?: string, coalesce = false): Promise<void> {
 		if (this.#disposed) return;
 		const scope = await this.callbacks.onCatalogRefreshed?.(providerId);
 		if (this.#disposed) return;
 		if (scope) this.#scopedModels = scope;
-		if (coalesce && !scope) this.#scheduleRegistrySync();
+		// The host always hands its scope back; a scope that really changed makes the pending sync a full one.
+		if (coalesce) this.#scheduleRegistrySync();
 		else this.#sync();
 	}
 
@@ -1300,7 +1311,8 @@ export class ModelHubState {
 	): Promise<void> {
 		let acquired = false;
 		try {
-			await this.#initialRefresh;
+			// The opening refresh can hang on one slow endpoint: that must not hold back an F5.
+			await (options.force || options.catalogOnly ? this.#startupSettled : this.#initialRefresh);
 			if (!(await this.#awaitProviderSlot(providerId))) return;
 			if (!options.force && options.providerWasEmpty) {
 				if (this.#providerHasModels(providerId)) {
@@ -1457,7 +1469,7 @@ export class ModelHubState {
 		const progress = { completed: 0, total: 0 };
 		this.#allProviderRefresh = progress;
 		try {
-			await this.#initialRefresh;
+			await this.#startupSettled;
 			if (this.#disposed) return;
 			this.registry.reloadConfigFromDisk?.();
 			this.#sync();
@@ -1585,7 +1597,7 @@ export class ModelHubState {
 		);
 	}
 
-	/** Persist `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
+	/** Assign `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
 	#assignRole(item: ModelBrowserItem, role: string, returnToRoles: boolean, scope?: ModelRoleSelectionScope): void {
 		if (this.source.modelRoleStorage === "project" && scope === undefined) {
 			this.#strip = {
@@ -1635,22 +1647,24 @@ export class ModelHubState {
 	/** The roles `item` can fill (in each storage scope), then its fallback chains. */
 	#openRoleStrip(item: ModelBrowserItem): void {
 		const chips: StripChip[] = [];
-		const scopedStorage = this.source.modelRoleStorage === "project";
-		const scopes: readonly ModelRoleSelectionScope[] = scopedStorage ? ["project", "global"] : ["global"];
+		const storage = this.source.modelRoleStorage;
+		const scopes: readonly (ModelRoleSelectionScope | undefined)[] =
+			storage === "project" ? ["project", "global"] : [storage === "global" ? "global" : undefined];
 		for (const role of this.visibleRoleIds()) {
 			const info = this.source.getRoleInfo(role);
 			if (!info.accepts(item.model)) continue;
 			const assignment = this.#roles[role];
+			const roleLabel = (info.tag ?? info.name ?? role).toLowerCase();
 			for (const scope of scopes) {
-				const model = scopedStorage
-					? this.#roleForScope(role, scope).model
-					: assignment && !assignment.autoSelected
-						? assignment.model
-						: undefined;
+				const model =
+					storage === "project" && scope
+						? this.#roleForScope(role, scope).model
+						: assignment && !assignment.autoSelected
+							? assignment.model
+							: undefined;
 				const here = !!model && model.provider === item.model.provider && model.id === item.model.id;
-				const roleLabel = (info.tag ?? info.name ?? role).toLowerCase();
 				chips.push({
-					label: scopedStorage ? `${scope} ${roleLabel}` : roleLabel,
+					label: storage === "global" ? roleLabel : `${scope ?? "session"} ${roleLabel}`,
 					role,
 					scope,
 					action: here ? "unassign" : "assign",
@@ -1732,7 +1746,7 @@ export class ModelHubState {
 		if (!resolved) return;
 		const options: ConfiguredThinkingLevel[] = [
 			ThinkingLevel.Inherit,
-			ThinkingLevel.Off,
+			...(canTurnThinkingOff(resolved.item.model) ? [ThinkingLevel.Off] : []),
 			...getSupportedEfforts(resolved.item.model),
 		];
 		const current =

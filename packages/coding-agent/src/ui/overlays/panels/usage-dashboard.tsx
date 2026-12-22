@@ -743,11 +743,11 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 				left:
 					fraction === undefined
 						? [
-							{
-								s: pressureTone(limit.status) ?? "muted",
-								t: amountText(absoluteAmount([limit]), limit.status, true),
-							},
-						]
+								{
+									s: pressureTone(limit.status) ?? "muted",
+									t: amountText(absoluteAmount([limit]), limit.status, true),
+								},
+							]
 						: leftSpans(fraction, limit.status),
 				reset:
 					resetsAt !== undefined && resetsAt > nowMs
@@ -786,16 +786,16 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 			{facts.length > 0 && <kv key="facts" items={facts} layout="grid" role="omp.usage.facts" />}
 			{card.provider === "google-ai-ultra"
 				? card.windows.map((row, index) => (
-					<col key={`account${index}`}>
-						<QuotaWindow model={model} row={row} index={index} />
-						{row.allowance?.modelUsages && <ModelShares shares={row.allowance.modelUsages} />}
-					</col>
-				))
+						<col key={`account${index}`}>
+							<QuotaWindow model={model} row={row} index={index} />
+							{row.allowance?.modelUsages && <ModelShares shares={row.allowance.modelUsages} />}
+						</col>
+					))
 				: buckets.size > 0
 					? [
-						<table key="limits" cols={LIMIT_COLUMNS} rows={rows} role="omp.usage.limits" />,
-						[...limitNotes].map(note => <text spans={[{ s: "muted", t: note }]} wrap="word" />),
-					]
+							<table key="limits" cols={LIMIT_COLUMNS} rows={rows} role="omp.usage.limits" />,
+							[...limitNotes].map(note => <text spans={[{ s: "muted", t: note }]} wrap="word" />),
+						]
 					: unavailable.length === 0 && <text spans={[{ s: "muted", t: "No quotas reported" }]} truncate="end" />}
 		</col>
 	);

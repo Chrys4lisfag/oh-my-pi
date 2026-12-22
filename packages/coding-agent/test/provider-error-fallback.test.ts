@@ -72,7 +72,7 @@ describe("provider errors are fallback-eligible", () => {
 			configWarnings: [],
 			agent: { state: { messages: [] } },
 			sessionId: () => "provider-error-session",
-			textOutputCommitted: () => textCommitted,
+			textOutput: () => (textCommitted ? "committed" : "buffered"),
 			contextFitsModel: () => true,
 		} as unknown as TurnRecoveryHost;
 		return new TurnRecovery(host);

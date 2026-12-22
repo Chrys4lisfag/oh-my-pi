@@ -1,6 +1,9 @@
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { resolveExtraCa, withExtraCaInit, withInsecureTlsInit } from "@oh-my-pi/pi-utils";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { piNativeTunnelUrl } from "../providers/pi-native-client";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
@@ -14,6 +17,32 @@ import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import { assertConfiguredNoLogRequest, getConfiguredExtraBody } from "./request-body-policy";
+import type * as TunnelFetchModule from "./tunnel-fetch";
+
+// Lazy loader: the delta tunnel brings node:zlib and the WebSocket channel, which only an
+// opted-in request needs.
+let tunnelFetchPromise: Promise<typeof TunnelFetchModule.tunnelFetch> | undefined;
+function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetchTarget): FetchImpl {
+	let tunneled: FetchImpl | undefined;
+	const fetch: FetchImpl = async (input, init) => {
+		if (!tunneled) {
+			tunnelFetchPromise ??= import("./tunnel-fetch").then(m => m.tunnelFetch);
+			tunneled = (await tunnelFetchPromise)(direct, target);
+		}
+		return tunneled(input, init);
+	};
+	if (direct.preconnect) fetch.preconnect = direct.preconnect;
+	return fetch;
+}
+
+/**
+ * The delta tunnel `model`'s inference POSTs may ride: the `omp auth-gateway` a pi-native provider
+ * streams through, or Stencil Cloud for a provider whose catalog rule marks one; else none.
+ */
+function deltaTunnelUrl(model: Model<Api>): string | undefined {
+	if (model.transport === "pi-native") return piNativeTunnelUrl(model);
+	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
+}
 
 /**
  * Stamped on a fetch already built by {@link transportFetch}: the identity of
@@ -66,6 +95,10 @@ function transportIdentity(model: Model<Api>): string {
  * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
  * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
  *
+ * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
+ * the provider's inference POSTs through its WebSocket delta tunnel when it has
+ * one ({@link deltaTunnelUrl}); without it no socket is ever opened.
+ *
  * Idempotent PER MODEL: the built fetch is stamped with its model identity and
  * returned as-is when re-entered for the SAME model. `streamSimple` re-enters
  * `stream`, and `streamSimpleRequest` re-enters itself on auth retries, so
@@ -81,6 +114,7 @@ export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch?: () => void,
+	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
 	const identity = transportIdentity(model);
@@ -91,13 +125,17 @@ export function transportFetch(
 		fetchImpl = given?.[TRANSPORT_FETCH_BASE];
 	}
 	const unwrapped = fetchImpl as TransportFetch | undefined;
-	const base =
+	const direct =
 		unwrapped ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	const configuredExtraBody = getConfiguredExtraBody(model);
 	// Cowork uses node:https, which does not read the standard proxy variables.
-	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
+	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
+	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
+	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
+	const base =
+		deltaTunnel && tunnelUrl ? lazyTunnelFetch(direct, { url: tunnelUrl, sessionId: deltaTunnel.sessionId }) : direct;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing
@@ -160,7 +198,15 @@ export function resetDispatchOriginsForTesting(): void {
 }
 
 /** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl }>(model: Model<Api>, options: T): T {
-	const fetch = transportFetch(model, options.fetch);
+export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
+	model: Model<Api>,
+	options: T,
+): T {
+	const fetch = transportFetch(
+		model,
+		options.fetch,
+		undefined,
+		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
+	);
 	return fetch === options.fetch ? options : { ...options, fetch };
 }

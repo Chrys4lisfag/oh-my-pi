@@ -131,9 +131,9 @@ describe("settings worker mirror", () => {
 		parent.onEffectiveChange([cfgModelRoles], () => snapshots.push({ ...cfgModelRoles.get(parent) }));
 
 		const expected = { default: "unit/default", smol: "unit/smol", slow: "unit/slow" };
-		expect(
-			await probe("writeEntries", "parent", cfgModelRoles.id, { smol: "unit/smol", slow: "unit/slow" }),
-		).toEqual(expected);
+		expect(await probe("writeEntries", "parent", cfgModelRoles.id, { smol: "unit/smol", slow: "unit/slow" })).toEqual(
+			expected,
+		);
 		expect(cfgModelRoles.get(parent)).toEqual(expected);
 		expect(snapshots).toEqual([expected]);
 	});

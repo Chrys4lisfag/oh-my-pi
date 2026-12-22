@@ -34,6 +34,8 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 		| undefined;
 	find(provider: string, id: string): Model | undefined;
 	refreshIfStale(): Promise<boolean>;
+	/** Follow discovered models as they land; returns the unsubscribe function. */
+	onCatalogLanded(listener: () => void): () => void;
 	refreshProvider(
 		provider: string,
 		strategy: "online",
@@ -43,8 +45,6 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 	reloadConfigFromDisk?(): boolean;
 	/** Settles once startup discovery is done, before another online refresh starts. */
 	awaitBackgroundRefresh?(): Promise<void>;
-	/** Subscribe to the host's model snapshot changes; returns the unsubscribe. */
-	onModelsUpdated?(listener: () => void): () => void;
 }
 
 /** A `--models` scope entry (mirrors the session's scoped model list). */
@@ -56,7 +56,7 @@ export interface ScopedModelItem {
 export type ModelRoleSelectionScope = "global" | "project";
 
 export interface ModelHubCallbacks {
-	/** Persist a role assignment. */
+	/** Assign a role in the active storage mode. Only project mode offers a choice of scopes. */
 	onAssign: (
 		model: Model,
 		role: string,
@@ -120,5 +120,5 @@ export interface ModelHubOptions {
 	/** Preselect this provider's sidebar entry (e.g. when reopening after /login). */
 	initialProviderId?: string;
 	/** `provider/id` of the session's model, marked current in the native picker. */
-	currentSelector?: string;
+	currentSelector?: () => string | undefined;
 }

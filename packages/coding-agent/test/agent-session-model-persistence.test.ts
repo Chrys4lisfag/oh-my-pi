@@ -1051,28 +1051,31 @@ describe("AgentSession model persistence", () => {
 			expect(settings.profileSnapshot("broken-profile")).toEqual(eduSnapshot);
 		});
 
-		it.each(["startup", "switch"])("returns to the bound primary after historic fallback on %s resume", async resume => {
-			const primary = anthropic("claude-sonnet-4-5");
-			const historic = anthropic("claude-sonnet-4-6");
-			const snapshot = { modelRoles: { default: modelValue(primary) }, defaultThinkingLevel: "medium" };
-			const target = await writeRoleModelSession(
-				modelValue(historic),
-				modelValue(historic),
-				EPHEMERAL_MODEL_CHANGE_ROLE,
-				{
-					name: "bound-primary",
-					snapshot,
-				},
-			);
-			if (resume === "startup") {
-				const result = await createStartupResumeSession(target);
-				expect(result.session.model?.id).toBe(primary.id);
-			} else {
-				const created = await createSession({ initialModel: historic, persist: true });
-				expect(await created.session.switchSession(target)).toBe(true);
-				expect(created.session.model?.id).toBe(primary.id);
-			}
-		});
+		it.each(["startup", "switch"])(
+			"returns to the bound primary after historic fallback on %s resume",
+			async resume => {
+				const primary = anthropic("claude-sonnet-4-5");
+				const historic = anthropic("claude-sonnet-4-6");
+				const snapshot = { modelRoles: { default: modelValue(primary) }, defaultThinkingLevel: "medium" };
+				const target = await writeRoleModelSession(
+					modelValue(historic),
+					modelValue(historic),
+					EPHEMERAL_MODEL_CHANGE_ROLE,
+					{
+						name: "bound-primary",
+						snapshot,
+					},
+				);
+				if (resume === "startup") {
+					const result = await createStartupResumeSession(target);
+					expect(result.session.model?.id).toBe(primary.id);
+				} else {
+					const created = await createSession({ initialModel: historic, persist: true });
+					expect(await created.session.switchSession(target)).toBe(true);
+					expect(created.session.model?.id).toBe(primary.id);
+				}
+			},
+		);
 
 		it("preserves a bound session's explicit temporary selection across restart", async () => {
 			const primary = anthropic("claude-sonnet-4-5");

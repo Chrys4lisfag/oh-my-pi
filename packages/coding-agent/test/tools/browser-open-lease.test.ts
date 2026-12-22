@@ -95,7 +95,7 @@ class ManagedWorker extends EventTarget {
 				this.#emit({
 					type: "ready",
 					info: { targetId: this.targetId, url: "about:blank", title: "", viewport: launch.DEFAULT_VIEWPORT },
-});
+				});
 			});
 		} else if (message.type === "close") {
 			if (!message.keepPage) this.pages.delete(this.targetId);
@@ -260,7 +260,7 @@ afterEach(async () => {
 		for (const cleanup of fixtureCleanup.splice(0)) await cleanup();
 		await drainAllTabs();
 	} finally {
-	vi.restoreAllMocks();
+		vi.restoreAllMocks();
 	}
 });
 
@@ -365,7 +365,7 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 		managed.connect
 			.mockImplementationOnce(async () => {
 				entered.resolve();
-			await stalledConnect.promise;
+				await stalledConnect.promise;
 				return abandoned.browser;
 			})
 			.mockResolvedValue(replacement.browser);
@@ -620,8 +620,8 @@ describe("browser open — relay failures never launch a substitute profile", ()
 			expect(acquire).not.toHaveBeenCalled();
 			expect(executable).not.toHaveBeenCalled();
 			expect(getTabsMapForTest().has("rejected-relay")).toBe(false);
-			},
-		);
+		},
+	);
 
 	it("does not acquire any browser when explicit relay is disabled by the environment", async () => {
 		const previousRelay = process.env.PI_BROWSER_RELAY;
@@ -639,7 +639,7 @@ describe("browser open — relay failures never launch a substitute profile", ()
 			if (previousRelay === undefined) delete process.env.PI_BROWSER_RELAY;
 			else process.env.PI_BROWSER_RELAY = previousRelay;
 		}
-		});
+	});
 
 	it("surfaces an unavailable relay without a Chromium or private-window fallback", async () => {
 		const previousRelay = process.env.PI_BROWSER_RELAY;
@@ -665,6 +665,6 @@ describe("browser open — relay failures never launch a substitute profile", ()
 		} finally {
 			if (previousRelay === undefined) delete process.env.PI_BROWSER_RELAY;
 			else process.env.PI_BROWSER_RELAY = previousRelay;
-			}
+		}
 	});
 });

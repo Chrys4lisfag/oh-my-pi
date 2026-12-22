@@ -59,7 +59,7 @@ describe("truncated transport close is replay-safe", () => {
 		tempDir.removeSync();
 	});
 
-	/** `textOutputCommitted` true = the text already rendered for the user. */
+	/** `textOutput` "committed" = the text already rendered for the user. */
 	function recovery(): TurnRecovery {
 		const host = {
 			settings: Settings.isolated({}),
@@ -68,7 +68,7 @@ describe("truncated transport close is replay-safe", () => {
 			configWarnings: [],
 			agent: { state: { messages: [] } },
 			sessionId: () => "transport-close-session",
-			textOutputCommitted: () => true,
+			textOutput: () => "committed",
 			contextFitsModel: () => true,
 		} as unknown as TurnRecoveryHost;
 		return new TurnRecovery(host);

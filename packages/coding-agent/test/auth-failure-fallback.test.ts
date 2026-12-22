@@ -95,7 +95,7 @@ describe("auth failure is recoverable", () => {
 			configWarnings: [],
 			agent: { state: { messages: [] } },
 			sessionId: () => "auth-failure-session",
-			textOutputCommitted: () => true,
+			textOutput: () => "committed",
 			contextFitsModel: () => true,
 		} as unknown as TurnRecoveryHost;
 		return new TurnRecovery(host);

@@ -118,9 +118,7 @@ export function CompactionSummaryBlock(props: {
 	};
 	const frames = props.frameCount ?? message.images?.length ?? 0;
 	const caption =
-		frames > 0
-			? `Summary · ${attachedImages(message, frames)} attached`
-			: "Summary of the earlier conversation";
+		frames > 0 ? `Summary · ${attachedImages(message, frames)} attached` : "Summary of the earlier conversation";
 	const tokenSuffix = amounts ? ` · ${amounts.before}→${amounts.after}` : "";
 	return (
 		<SummaryDivider

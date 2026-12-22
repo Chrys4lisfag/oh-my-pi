@@ -13,9 +13,14 @@ import { blockText, transcriptText } from "./helpers/transcript-text";
 function persistenceKey(view: AssistantView): string {
 	const message = view.message.peek();
 	if (!message) throw new Error("Expected an assistant message on the view");
-	return ["assistant", message.timestamp, message.provider, message.model, message.responseId ?? "", message.stopReason].join(
-		":",
-	);
+	return [
+		"assistant",
+		message.timestamp,
+		message.provider,
+		message.model,
+		message.responseId ?? "",
+		message.stopReason,
+	].join(":");
 }
 
 useEventControllerEnv();

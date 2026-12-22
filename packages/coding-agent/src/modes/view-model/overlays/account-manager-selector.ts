@@ -31,9 +31,7 @@ function priorityLabel(account: LogoutAccount): string {
 function accountRow(account: LogoutAccount): TspSpan[] {
 	const spans: TspSpan[] = [{ t: account.label }];
 	if (account.active) spans.push({ t: " (active)", s: "muted" });
-	spans.push(
-		account.routingDisabled ? { t: "  ⊘ routing off", s: "warning" } : { t: "  ● routing on", s: "accent" },
-	);
+	spans.push(account.routingDisabled ? { t: "  ⊘ routing off", s: "warning" } : { t: "  ● routing on", s: "accent" });
 	spans.push({ t: ` · priority ${priorityLabel(account)}`, s: "muted" });
 	if (account.detail) spans.push({ t: `  ${account.detail}`, s: "dim" });
 	return spans;

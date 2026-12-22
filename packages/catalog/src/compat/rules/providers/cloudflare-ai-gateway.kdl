@@ -19,7 +19,8 @@ provider "cloudflare-ai-gateway" {
 
 	// residue: the bare `deepseek/*` namespace rides the Anthropic route, whose
 	// ladder is the generic five-tier scale, unlike the workers-ai chat rows.
-	models "deepseek/*" {
+	// priority=1: this host contract outranks lineage effort rules (deepseek-v4.1-flash).
+	models "deepseek/*" priority=1 {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
 	class "anthropic" {

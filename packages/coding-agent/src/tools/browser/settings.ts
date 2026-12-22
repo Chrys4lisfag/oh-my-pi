@@ -137,7 +137,7 @@ export const cfgBrowserWebKitPath = register({
 		group: "Grep & Browser",
 		label: "Browser WebKit Path",
 		description:
-			"omp's WebKit engine for explicit app \"webkit\" opens: its host executable, or an ABKit engine directory (which holds it as ABHost; ABHost.exe on Windows). If unset, omp runs the installed engine, ~/.o2/lib/abkit/ABHost (ABHost.exe on Windows). Supports ~. PI_BROWSER_WEBKIT_PATH overrides it.",
+			'omp\'s WebKit engine for explicit app "webkit" opens: its host executable, or an ABKit engine directory (which holds it as ABHost; ABHost.exe on Windows). If unset, omp runs the installed engine, ~/.o2/lib/abkit/ABHost (ABHost.exe on Windows). Supports ~. PI_BROWSER_WEBKIT_PATH overrides it.',
 	},
 });
 

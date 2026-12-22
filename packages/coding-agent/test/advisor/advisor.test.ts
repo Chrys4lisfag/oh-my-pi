@@ -3005,7 +3005,9 @@ describe("advisor", () => {
 
 	describe("AdvisorRuntime quota classification", () => {
 		it("pauses on quota errors without retrying, skips later turns, and releases catch-up at once", async () => {
-			const { h, quotaNotified } = quotaAdvisor(() => "resource_exhausted: quota exceeded", { onTurnError: undefined });
+			const { h, quotaNotified } = quotaAdvisor(() => "resource_exhausted: quota exceeded", {
+				onTurnError: undefined,
+			});
 			h.turn();
 			await settleUntil(() => h.runtime.quotaExhausted && quotaNotified() === 1);
 			expect(h.inputs).toHaveLength(1);

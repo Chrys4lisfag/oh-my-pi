@@ -19,6 +19,8 @@ import { webpExclusionForModel } from "../../utils/image-input";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
+import { cursorAppearance, cursorSlot } from "../cursor-appearance";
+import { cfgAgentCursorStyle } from "../settings";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "../tool-errors";
@@ -1393,6 +1395,12 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				waitsForDownload: opts.waitsForDownload,
 				onNotice: opts.onNotice,
 			};
+	// Only the relay draws a cursor. Assign a slot to the caller, not the agent who opened the tab.
+	let cursor: SessionSnapshot["cursor"];
+	if (tabs.get(name)?.kindTag === "relay") {
+		const slot = cursorSlot(opts.session.getAgentId?.() ?? undefined);
+		cursor = { slot, appearance: cursorAppearance(slot, cfgAgentCursorStyle.get(opts.session.settings) === "umbra") };
+	}
 	const result = await runInTabWithSnapshot(name, invocation, {
 		cwd: opts.session.cwd,
 		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
@@ -1400,6 +1408,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 		screenshotLimits: model && screenshotLimits(model),
 		// Only a registered prelude defines the `computer` global the notice names; the setting alone does not.
 		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
+		cursor,
 	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
@@ -2213,7 +2222,8 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 	let count = 0;
 	for (const tab of owned) {
 		if (tabs.get(tab.name) !== tab) continue;
-		const keepPage = opts.keepPage ?? (isPersistentGlobalTab(tab) || (tab.persist === true && tab.kindTag === "relay"));
+		const keepPage =
+			opts.keepPage ?? (isPersistentGlobalTab(tab) || (tab.persist === true && tab.kindTag === "relay"));
 		if (await releaseTab(tab.name, { ...opts, keepPage })) count++;
 	}
 	// Apps this owner spawned and left running after their last tab close die with it too (issue #15953).

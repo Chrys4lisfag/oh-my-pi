@@ -397,37 +397,34 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(["completed", "failed"]).toContain(bash[0]!.status);
 	});
 
-	it(
-		"preserves live parent provider blocks and immutable child baselines without leaking between worker sessions",
-		async () => {
-			const parent = rootSession();
-			await parent.setForbiddenProviders(["openai"]);
-			expect(
-				(await runSubprocess(runOptions("Restricted", "ping", { modelRegistry: parent.modelRegistry }))).output,
-			).toBe("pong");
-			const child = mirrorOf(AgentRegistry.global().get("Restricted")?.session);
-			expect(child.getForbiddenProviders()).toEqual(["openai"]);
-			expect(child.getForbiddableProviders()).toContain("fake");
-			await parent.setForbiddenProviders([]);
-			await child.setForbiddenProviders([]);
-			expect(child.isProviderForbidden("openai")).toBe(true);
+	it("preserves live parent provider blocks and immutable child baselines without leaking between worker sessions", async () => {
+		const parent = rootSession();
+		await parent.setForbiddenProviders(["openai"]);
+		expect(
+			(await runSubprocess(runOptions("Restricted", "ping", { modelRegistry: parent.modelRegistry }))).output,
+		).toBe("pong");
+		const child = mirrorOf(AgentRegistry.global().get("Restricted")?.session);
+		expect(child.getForbiddenProviders()).toEqual(["openai"]);
+		expect(child.getForbiddableProviders()).toContain("fake");
+		await parent.setForbiddenProviders([]);
+		await child.setForbiddenProviders([]);
+		expect(child.isProviderForbidden("openai")).toBe(true);
 
-			expect((await runSubprocess(runOptions("Unrestricted", "ping"))).output).toBe("pong");
-			const sibling = mirrorOf(AgentRegistry.global().get("Unrestricted")?.session);
-			await child.setForbiddenProviders(["fake"]);
-			expect(child.isProviderForbidden("fake")).toBe(true);
-			expect(sibling.getForbiddenProviders()).toEqual([]);
-			expect(modelRegistry.find("fake", "fake-model")).toBeDefined();
+		expect((await runSubprocess(runOptions("Unrestricted", "ping"))).output).toBe("pong");
+		const sibling = mirrorOf(AgentRegistry.global().get("Unrestricted")?.session);
+		await child.setForbiddenProviders(["fake"]);
+		expect(child.isProviderForbidden("fake")).toBe(true);
+		expect(sibling.getForbiddenProviders()).toEqual([]);
+		expect(modelRegistry.find("fake", "fake-model")).toBeDefined();
 
-			await parent.setForbiddenProviders(["anthropic"]);
-			await child.setForbiddenProviders([]);
-			expect(child.getForbiddenProviders()).toEqual(["anthropic", "openai"]);
-			await parent.setForbiddenProviders([]);
-			await child.setForbiddenProviders([]);
-			expect(child.getForbiddenProviders()).toEqual(["anthropic", "openai"]);
-			expect(sibling.getForbiddenProviders()).toEqual([]);
-		},
-	);
+		await parent.setForbiddenProviders(["anthropic"]);
+		await child.setForbiddenProviders([]);
+		expect(child.getForbiddenProviders()).toEqual(["anthropic", "openai"]);
+		await parent.setForbiddenProviders([]);
+		await child.setForbiddenProviders([]);
+		expect(child.getForbiddenProviders()).toEqual(["anthropic", "openai"]);
+		expect(sibling.getForbiddenProviders()).toEqual([]);
+	});
 
 	it("holds a worker-homed child's pending wake while its run streams and aborts the run with main's signal", async () => {
 		const controller = new AbortController();

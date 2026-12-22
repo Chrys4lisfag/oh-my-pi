@@ -331,10 +331,7 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 			if (!isGroup(entry) && !entry.available) unavailable.push(entry.id);
 		}
 		const query = search();
-		const empty =
-			providers().length === 0
-				? emptyText
-				: "No matching providers";
+		const empty = providers().length === 0 ? emptyText : "No matching providers";
 		return {
 			look: "omp.oauth",
 			title:
@@ -361,9 +358,7 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 			<picker
 				key={PICKER_KEY}
 				role={() => sheetProp("role")}
-				title={() =>
-					group()?.title ?? sheetProp("title") ?? (login ? "Sign in" : manage ? "Accounts" : "Sign out")
-				}
+				title={() => group()?.title ?? sheetProp("title") ?? (login ? "Sign in" : manage ? "Accounts" : "Sign out")}
 				subtitle={() =>
 					group()
 						? "Choose how to connect"

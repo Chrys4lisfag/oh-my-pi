@@ -452,11 +452,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	// The page and the terminal look both start on the branch's tail: each turn they hold costs at
 	// open, however far above the screen it stands.
 	const restoring = props.initialSelectedEntryId !== undefined || Boolean(props.initialFilter);
-	const tail = restoring
-		? props.entries
-		: replay
-			? recentTranscriptEntries(props.entries)
-			: termTail(props.entries);
+	const tail = restoring ? props.entries : replay ? recentTranscriptEntries(props.entries) : termTail(props.entries);
 	/** Older history is not replayed yet. */
 	const truncated = signal(tail.length < props.entries.length);
 	const main = signal(laneOf(tail, truncated.peek()));

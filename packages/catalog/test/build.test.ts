@@ -258,6 +258,7 @@ describe("buildModel", () => {
 	it.each<[string, string, Array<"text" | "image">]>([
 		["jev-latest", "typesafe", ["text", "image"]],
 		["jev-1.14.0", "typesafe", ["text", "image"]],
+		["jev-1.16.0", "typesafe", ["text", "image"]],
 		["jev-fast", "typesafe", ["text"]],
 		["jev-1.13", "typesafe", ["text"]],
 		["jev-latest", "unrelated-provider", ["text"]],
@@ -296,7 +297,7 @@ describe("buildModel", () => {
 			["google-generative-ai", "google", 32_768],
 			["google-vertex", "google-vertex", 65_536],
 		] as const;
-		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen"]) {
+		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-helium"]) {
 			for (const [api, provider, maxTokens] of surfaces) {
 				expect(buildModel(spec(api, { id, provider, maxTokens, baseUrl: "" })).maxTokens).toBe(262_144);
 			}
@@ -379,7 +380,7 @@ describe("resolved compat detection", () => {
 	const thinkingHealer = { streamMarkupHealingPattern: "thinking" };
 	const clamp = { clampOutputToModelMax: true };
 	const noClamp = { clampOutputToModelMax: false };
-	const localStreams = { ...clamp, streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 300_000 };
+	const localStreams = { ...clamp, streamFirstEventTimeoutMs: undefined, streamIdleTimeoutMs: 300_000 };
 	const localQwen = { replayReasoningContent: true, qwenPreserveThinking: true, toolSchemaFlavor: "grammar" };
 	const qwenTemplate = {
 		id: "qwen3.8-27b",
@@ -433,11 +434,6 @@ describe("resolved compat detection", () => {
 		// Fireworks "Fast" variants route through the router namespace (like Fire Pass).
 		[chatSpec({ ...hosts.fireworks, id: "kimi-k2.6-fast" }), { wireModelIdMode: "firepass" }],
 		[chatSpec(hosts.openrouter), { wireModelIdMode: "openrouter", ...thinkingHealer }],
-		// DeepSeek special tokens leak raw only from NVIDIA and DeepSeek hosts.
-		[chatSpec({ ...hosts.nvidia, id: "deepseek-ai/deepseek-v3.1" }), { stripDeepseekSpecialTokens: true }],
-		[chatSpec({ provider: "deepseek", id: "deepseek-chat" }), { stripDeepseekSpecialTokens: true }],
-		[chatSpec({ ...hosts.openrouter, id: "deepseek/deepseek-v3.1" }), { stripDeepseekSpecialTokens: false }],
-		[chatSpec({ ...hosts.nvidia, id: "meta/llama-3.1" }), { stripDeepseekSpecialTokens: false }],
 		// DeepSeek V4.1 Flash is image-text-to-text although its id carries no `vision` token.
 		[visionOn("vllm", "deepseek-v4.1-flash"), { stripImageInput: false }],
 		[chatSpec({ ...hosts.openrouter, id: "deepseek/deepseek-v4.1-flash", ...vision }), { stripImageInput: false }],
@@ -517,22 +513,32 @@ describe("resolved compat detection", () => {
 			chatSpec({ provider: "llama.cpp", id: "qwen3", baseUrl: loopback }),
 			{ streamIdleTimeoutMs: 300_000, replayReasoningContent: true, ...clamp },
 		],
-		// Official OpenAI never leaks markup; other hosts keep the healer, DeepSeek gets its DSML grammar anywhere.
+		// Official OpenAI never leaks markup; other hosts keep the healer. DeepSeek and Kimi K2 get their own
+		// grammar on any host: hosted gateways and first-party APIs leak it too.
 		[chatSpec({ provider: "openai", baseUrl: "https://api.openai.com.evil/v1" }), thinkingHealer],
 		[chatSpec({ ...hosts.moonshot, id: "kimi-k2" }), { streamMarkupHealingPattern: "kimi" }],
-		[chatSpec({ ...litellm, id: "deepseek/deepseek-chat" }), dsml],
+		// Moonshot and Ollama's own API serve the K2 template for every Kimi model, not only K2 ids.
+		[chatSpec({ ...hosts.moonshot, id: "kimi-k3" }), { streamMarkupHealingPattern: "kimi" }],
 		[
-			chatSpec({
-				provider: "nous",
-				id: "deepseek/deepseek-v4-flash-0731",
-				baseUrl: "https://inference-api.nousresearch.com/v1",
-			}),
-			dsml,
+			spec("ollama-chat", { provider: "ollama", id: "kimi-k3", baseUrl: loopback }),
+			{ streamMarkupHealingPattern: "kimi" },
 		],
+		[chatSpec({ ...hosts.openrouter, id: "moonshotai/kimi-k3" }), thinkingHealer],
+		[chatSpec({ provider: "deepseek", id: "deepseek-chat" }), dsml],
+		[chatSpec({ ...litellm, id: "deepseek/deepseek-chat" }), dsml],
 		[chatSpec({ provider: "llama.cpp", id: "deepseek-v4-flash", baseUrl: "http://192.168.1.20:8080/v1" }), dsml],
-		[chatSpec({ provider: "vllm", id: "deepseek-ai/DeepSeek-V4-Flash", baseUrl: "http://10.0.0.5:8000/v1" }), dsml],
 		[chatSpec({ id: "deepseek-v4-pro" }), dsml],
 		[chatSpec({ provider: "llama.cpp", id: "qwen3-coder", baseUrl: loopback }), thinkingHealer],
+		// Qwen's text calls are Ollama's template: its own API under any provider id, no other endpoint.
+		[
+			spec("ollama-chat", { provider: "my-ollama", id: "qwen3-coder:30b", baseUrl: loopback }),
+			{ streamMarkupHealingPattern: "qwen" },
+		],
+		[spec("ollama-chat", { provider: "my-ollama", id: "deepseek-r1:14b", baseUrl: loopback }), dsml],
+		[
+			spec("ollama-chat", { provider: "my-ollama", id: "kimi-k2", baseUrl: loopback }),
+			{ streamMarkupHealingPattern: "kimi" },
+		],
 		// Azure mirrors the Responses schema but is not the OpenAI host.
 		[spec("azure-openai-responses", { provider: "azure", baseUrl: "" }), { supportsObfuscationOptOut: false }],
 		[
@@ -729,6 +735,7 @@ describe("OpenRouter model discovery", () => {
 		expect(model("deepseek/deepseek-v4-flash-0731").thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High, Effort.Max],
+			effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High },
 			defaultLevel: Effort.High,
 			requiresEffort: true,
 		});
@@ -1004,24 +1011,27 @@ describe("model cache materialized round trip", () => {
 		expect(source.fetches).toBe(3);
 	});
 
-	cacheTest("retries after an empty catalog refresh fails instead of hiding all models behind backoff", async dbPath => {
-		const recovered = chatSpec({ id: "recovered-model", provider: PROVIDER });
-		const source = discovery<ModelSpec[] | null>([]);
-		let currentTime = 1_000_000;
-		const options = authoritative(dbPath, source, () => currentTime);
-		const resolve = async () => ids((await resolveProviderModels(options, "online-if-uncached")).models);
-		expect(await resolveProviderModels(options, "online")).toMatchObject({ models: [], stale: false });
+	cacheTest(
+		"retries after an empty catalog refresh fails instead of hiding all models behind backoff",
+		async dbPath => {
+			const recovered = chatSpec({ id: "recovered-model", provider: PROVIDER });
+			const source = discovery<ModelSpec[] | null>([]);
+			let currentTime = 1_000_000;
+			const options = authoritative(dbPath, source, () => currentTime);
+			const resolve = async () => ids((await resolveProviderModels(options, "online-if-uncached")).models);
+			expect(await resolveProviderModels(options, "online")).toMatchObject({ models: [], stale: false });
 
-		currentTime += RETRY_MS;
-		source.result = null;
-		expect(await resolve()).toEqual([]);
-		expect(source.fetches).toBe(2);
+			currentTime += RETRY_MS;
+			source.result = null;
+			expect(await resolve()).toEqual([]);
+			expect(source.fetches).toBe(2);
 
-		// With no static models, an empty cache cannot serve a selectable model.
-		source.result = [recovered];
-		expect(await resolve()).toEqual([recovered.id]);
-		expect(source.fetches).toBe(3);
-	});
+			// With no static models, an empty cache cannot serve a selectable model.
+			source.result = [recovered];
+			expect(await resolve()).toEqual([recovered.id]);
+			expect(source.fetches).toBe(3);
+		},
+	);
 
 	cacheTest("caches no empty row on failed discovery so the next launch retries (#10964)", async dbPath => {
 		const recovered = chatSpec({ id: "vendor-7/model-7", provider: PROVIDER });

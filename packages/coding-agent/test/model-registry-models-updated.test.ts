@@ -1,6 +1,6 @@
 /**
  * Contract: `ModelRegistry.onModelsUpdated(listener) => unsubscribe` fires
- * subscribers once per top-level refresh settle (only when a rebuild actually
+ * subscribers once per rebuild of the model list (only when a rebuild actually
  * occurred), returns an unsubscribe fn, and isolates a throwing listener from
  * refresh + sibling listeners.
  *

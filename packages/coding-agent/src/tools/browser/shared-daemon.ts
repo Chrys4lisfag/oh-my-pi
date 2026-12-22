@@ -26,7 +26,13 @@ import { BROWSER_COOKIE_FLUSH_WORKER_ARG } from "../../cli/worker-selectors";
 import { daemonClient } from "../../daemon/client";
 import type { UnitPolicy, UnitScope, UnitSnapshot } from "../../daemon/daemon-types";
 import { canonicalProjectDir } from "../../daemon/paths";
-import { type DaemonClient, GLOBAL_SCOPE, type OpenRequest, type OpenResult, projectScope } from "../../daemon/protocol";
+import {
+	type DaemonClient,
+	GLOBAL_SCOPE,
+	type OpenRequest,
+	type OpenResult,
+	projectScope,
+} from "../../daemon/protocol";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../../subprocess/worker-client";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import { findProfileLockOwner, probeCdpStatus } from "./attach";
@@ -435,9 +441,8 @@ async function waitUnitReady(
 	signal?: AbortSignal,
 ): Promise<UnitSnapshot | undefined> {
 	try {
-		return (
-			await client.request({ op: "wait", unit: unit.id, for: "ready", timeoutMs: READY_TIMEOUT_MS }, signal)
-		).unit;
+		return (await client.request({ op: "wait", unit: unit.id, for: "ready", timeoutMs: READY_TIMEOUT_MS }, signal))
+			.unit;
 	} catch (error) {
 		throwIfAborted(signal);
 		logger.debug("Shared browser readiness wait failed", {

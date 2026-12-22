@@ -947,7 +947,11 @@ try {
 			const { run, attach } = prelude;
 			const name = uniqueName("attach-connection-scoped");
 			const url = "data:text/html,<title>connection-scoped-page</title>";
-			await attach(name, { kind: "connected", cdpUrl: proxy.url }, { url, initScripts: ["window.fromInit = 'yes';"] });
+			await attach(
+				name,
+				{ kind: "connected", cdpUrl: proxy.url },
+				{ url, initScripts: ["window.fromInit = 'yes';"] },
+			);
 			await run(name, "await tab.evaluate(() => { window.marker = 1; });");
 			// The supervisor's own connection cannot see the page, which is not a page that closed.
 			expect(listTabs().map(tab => tab.name)).toContain(name);
@@ -997,7 +1001,11 @@ try {
 			await using prelude = makePrelude("browser-attach-unlisted-targets");
 			const { run, attach } = prelude;
 			const name = uniqueName("attach-unlisted-targets");
-			await attach(name, { kind: "connected", cdpUrl: proxy.url }, { url: "data:text/html,<title>unlisted-targets</title>" });
+			await attach(
+				name,
+				{ kind: "connected", cdpUrl: proxy.url },
+				{ url: "data:text/html,<title>unlisted-targets</title>" },
+			);
 			await run(name, "await tab.evaluate(() => { window.marker = 1; });");
 			await rejectionOf(run(name, END_WORKER));
 			// A probe that failed proves nothing about scoping: the new worker adopted the same page, state intact.
@@ -1061,7 +1069,9 @@ try {
 		});
 		await using prelude = makePrelude("refused-websocket");
 		const cdpUrl = `http://127.0.0.1:${cdp.port}`;
-		const error = await rejectionOf(prelude.attach(uniqueName("refused"), { kind: "connected", cdpUrl }, { timeoutMs: 5_000 }));
+		const error = await rejectionOf(
+			prelude.attach(uniqueName("refused"), { kind: "connected", cdpUrl }, { timeoutMs: 5_000 }),
+		);
 		expect(error).toBeInstanceOf(Error);
 		expect(error).toMatchObject({
 			message: expect.stringContaining(`WebSocket connection to 'ws://127.0.0.1:${cdp.port}/devtools/browser/gone'`),
@@ -1156,6 +1166,11 @@ describe("pickElectronTarget relay path", () => {
 		relayTab("PAGE_1", "First", "https://x.test/PAGE_2"),
 		relayTab("PAGE_2", "Second", "about:blank"),
 	];
+	// PAGE_1's URL is a prefix of PAGE_10's, which is listed first.
+	const URL_PREFIX = [
+		relayTab("PAGE_10", "B", "https://x.test/docs/10"),
+		relayTab("PAGE_1", "A", "https://x.test/docs/1", { active: true }),
+	];
 	const BLANKS = [relayTab("PAGE_1", "", "about:blank"), relayTab("PAGE_2", "", "about:blank")];
 	const EXAMPLE = relayTab("PAGE_AVAILABLE", "Example", "https://example.com/");
 
@@ -1181,6 +1196,22 @@ describe("pickElectronTarget relay path", () => {
 			matcher: "PAGE_2",
 			picked: "PAGE_2",
 			untouched: ["PAGE_1"],
+		},
+		// #23563: the URL `browser.targets()` lists for a tab adopted the first tab whose URL contained it.
+		{
+			name: "adopts the tab a full URL names before an earlier tab whose URL contains it",
+			entries: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
+		},
+		{
+			name: "direct: adopts the tab a full URL names before an earlier tab whose URL contains it",
+			direct: true,
+			targets: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
 		},
 		{ name: "skips an active service worker page", entries: SW_TABS, picked: "PAGE_B", untouched: ["PAGE_A"] },
 		{

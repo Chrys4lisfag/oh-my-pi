@@ -117,7 +117,7 @@ interface RegistryOverrides {
 	getAll?: () => Model[];
 	getDiscoverableProviders?: () => string[];
 	getProviderDiscoveryState?: (providerId: string) => unknown;
-	onModelsUpdated?: (listener: () => void) => () => void;
+	onCatalogLanded?: (listener: () => void) => () => void;
 	find?: (provider: string, id: string) => Model | undefined;
 	hasAuth?: (providerId: string) => boolean;
 }
@@ -142,7 +142,7 @@ function makeRegistry(models: () => Model[], overrides: RegistryOverrides = {}):
 				)),
 		getDiscoverableProviders: overrides.getDiscoverableProviders ?? (() => []),
 		getProviderDiscoveryState: overrides.getProviderDiscoveryState ?? (() => undefined),
-		onModelsUpdated: overrides.onModelsUpdated ?? (() => () => {}),
+		onCatalogLanded: overrides.onCatalogLanded ?? (() => () => {}),
 		authStorage: {
 			keys: {
 				source: (providerId: string) =>
@@ -1481,7 +1481,7 @@ describe("ModelHub fork behaviors", () => {
 			models,
 			settings,
 			registry: {
-				onModelsUpdated: listener => {
+				onCatalogLanded: listener => {
 					notify = listener;
 					return () => {};
 				},
@@ -1560,7 +1560,7 @@ describe("ModelHub fork behaviors", () => {
 			registry: {
 				getAll,
 				refreshProvider,
-				onModelsUpdated: listener => {
+				onCatalogLanded: listener => {
 					notify = listener;
 					return () => {};
 				},
@@ -1833,7 +1833,7 @@ describe("ModelHub fork behaviors", () => {
 					status: "ok",
 					models: [model.id],
 				}),
-				onModelsUpdated: listener => {
+				onCatalogLanded: listener => {
 					notifyModelsUpdated = listener;
 					return () => {
 						notifyModelsUpdated = undefined;
@@ -1866,7 +1866,7 @@ describe("ModelHub fork behaviors", () => {
 				refreshProvider,
 				getDiscoverableProviders: () => ["prov-background"],
 				getProviderDiscoveryState: () => state,
-				onModelsUpdated: listener => {
+				onCatalogLanded: listener => {
 					notifyModelsUpdated = listener;
 					return () => {
 						notifyModelsUpdated = undefined;
@@ -1957,7 +1957,7 @@ describe("ModelHub fork behaviors", () => {
 			refreshProvider,
 			getDiscoverableProviders: () => ["prov-inflight"],
 			getProviderDiscoveryState: () => state,
-			onModelsUpdated: listener => {
+			onCatalogLanded: listener => {
 				listeners.add(listener);
 				return () => listeners.delete(listener);
 			},
