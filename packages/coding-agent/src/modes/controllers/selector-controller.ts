@@ -54,7 +54,7 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
@@ -90,7 +90,7 @@ import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import { AccountManagerSelector } from "../view-model/overlays/account-manager-selector";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
-import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
+import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
@@ -1188,6 +1188,7 @@ export class SelectorController {
 			agentTargets: targets?.length,
 			currentContextTokens,
 			currentSelector,
+			preferred: viewed.preferredModel,
 			taskModeKeys: targets ? undefined : this.ctx.keybindings.keysFor("app.model.selectTemporary"),
 			taskSelector,
 			quickRoles: quickRoleCycle?.models,
@@ -1806,7 +1807,7 @@ export class SelectorController {
 			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
 			return;
 		}
-		// No user request on the branch (a continue shortcut): still stop the unstarted turn.
+		// The prompt has not reached the branch yet: still stop the unstarted turn.
 		await this.ctx.session.abortForRewind();
 		await this.#rebuildEditedTranscript();
 	}
@@ -1943,7 +1944,7 @@ export class SelectorController {
 				this.ctx.showWorking("maintenance", {
 					label: "Summarizing branch…",
 					startedAt: Date.now(),
-					interruptKey: this.ctx.maintenanceInterruptKey(),
+					interruptKey: this.ctx.viewInterruptKey(),
 				});
 			}
 			let result = await this.ctx.session.navigateTree(entryId, {
@@ -2526,7 +2527,8 @@ export class SelectorController {
 				historyMatcher,
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
-				loadAllSessions: () => SessionManager.listAllForPicker(),
+				loadAllSessions: () =>
+					SessionManager.listAllForPicker(undefined, this.ctx.sessionManager.getLaunchSessionDir()),
 				loadFamilyTree: paths => readFamilyTree(paths),
 				pinnedIds,
 				// Tolerant of partial contexts and in-memory sessions (undefined file means no marker).
@@ -3175,7 +3177,7 @@ export class SelectorController {
 			);
 			return;
 		}
-		const accounts = toResetUsageAccounts(statuses);
+		const accounts = toResetSelectorAccounts(statuses);
 		if (accounts.length === 0) {
 			this.ctx.showStatus("No provider accounts found. Use /login to add one.");
 			return;
@@ -3327,7 +3329,7 @@ export class SelectorController {
 						? undefined
 						: () => {
 								const session = AgentRegistry.global().get(agentId)?.session;
-								return session && isLocalAgentSession(session) ? session.obfuscator : undefined;
+								return session ? localObfuscator(session) : undefined;
 							},
 					settings: this.ctx.settings,
 				});

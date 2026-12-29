@@ -172,6 +172,7 @@ export type AuthStorageProtocol = {
 	"credentials.isRoutingDisabled": RpcMethod<[credentialId: number], boolean>;
 	"credentials.setRoutingEnabled": RpcMethod<[provider: string, credentialId: number, enabled: boolean], void>;
 	"credentials.hasOAuth": RpcMethod<[provider: string], boolean>;
+	"credentials.isSealed": RpcMethod<[provider: string], boolean>;
 	"credentials.hasSubscription": RpcMethod<[provider: string], boolean>;
 	"credentials.getOAuth": RpcMethod<[provider: string], OAuthCredential | undefined>;
 	"credentials.set": RpcMethod<[provider: string, credential: AuthCredentialEntry], void>;

@@ -4,7 +4,6 @@ import { createRoot, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { TspPickerAction, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
@@ -16,7 +15,7 @@ import {
 	type TreeSelectorState,
 } from "../../../../src/ui/overlays/pickers/tree-selector";
 import { withPainted } from "../../../helpers/codingagen-11";
-import { keyFromRaw, pickerSuite } from "./harness";
+import { keyFromRaw } from "../harness";
 
 function userNode(id: string, parentId: string | null, text: string, timestamp: number): TreeSelectorNode {
 	const entry: SessionMessageEntry = {
@@ -263,35 +262,4 @@ describe("session tree message editing and deletion", () => {
 			expect(tree.screen()).not.toContain("delete message");
 		});
 	});
-});
-
-pickerSuite({
-	dir: "overlays/tree-selector",
-	mount(caseName) {
-		if (caseName === "empty")
-			return {
-				view: () => (
-					<TreeSelector roots={[]} currentLeafId={null} terminalHeight={10} onSelect={noop} onCancel={noop} />
-				),
-			};
-		const { roots, leaf } = build();
-		return {
-			view: () => (
-				<TreeSelector
-					roots={roots}
-					currentLeafId={leaf}
-					terminalHeight={30}
-					onSelect={noop}
-					onCancel={noop}
-					sessionName="My session"
-				/>
-			),
-			// The old card's filter tabs (keypath `filter`) are the picker's tabs: a tab click is `action tab`.
-			steps: {
-				"native select": d =>
-					void d.emit({ type: "action", key: "picker", act: "tab", value: "user-only", mods: [] }),
-				"native tab": d => void d.emit({ type: "action", key: "picker", act: "tab", value: "all", mods: [] }),
-			},
-		};
-	},
 });

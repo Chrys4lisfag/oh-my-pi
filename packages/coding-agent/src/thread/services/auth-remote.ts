@@ -202,6 +202,7 @@ class RemoteCredentials
 			isRoutingDisabled: "callSync",
 			setRoutingEnabled: "callSync",
 			hasOAuth: "callSync",
+			isSealed: "callSync",
 			hasSubscription: "callSync",
 			getOAuth: "callSync",
 			set: "call",

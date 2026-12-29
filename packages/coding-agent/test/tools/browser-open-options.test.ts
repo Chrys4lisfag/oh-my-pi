@@ -14,7 +14,6 @@ import {
 	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
 	launchHeadlessBrowser,
-	removeUserDataDir,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { resolveInitScriptSources } from "@oh-my-pi/pi-coding-agent/tools/browser/open-options";
 import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -767,7 +766,6 @@ await Promise.withResolvers().promise;`;
 			});
 		} finally {
 			await closeLaunchedBrowser({ browser, userDataDir });
-			if (userDataDir) await removeUserDataDir(userDataDir);
 		}
 	}, 30_000);
 

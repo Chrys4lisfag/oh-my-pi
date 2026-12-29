@@ -35,6 +35,7 @@ import {
 	OAuthError,
 	OAuthRefreshUnavailableError,
 	OnPromptRequiredError,
+	SealedCredentialError,
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
@@ -212,6 +213,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.setRoutingEnabled": (storage, provider, id, enabled) =>
 			storage.credentials.setRoutingEnabled(provider, id, enabled),
 		"credentials.hasOAuth": (storage, provider) => storage.credentials.hasOAuth(provider),
+		"credentials.isSealed": (storage, provider) => storage.credentials.isSealed(provider),
 		"credentials.hasSubscription": (storage, provider) => storage.credentials.hasSubscription(provider),
 		"credentials.getOAuth": (storage, provider) => storage.credentials.getOAuth(provider),
 		"credentials.set": (storage, provider, credential) => storage.credentials.set(provider, credential),
@@ -447,6 +449,11 @@ function registerAuthErrors(): void {
 	if (authErrorsRegistered) return;
 	authErrorsRegistered = true;
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
+	registerRpcError("SealedCredentialError", message => {
+		const error = new SealedCredentialError("");
+		error.message = message;
+		return error;
+	});
 	registerRpcError("OAuthRefreshUnavailableError", message => {
 		const error = new OAuthRefreshUnavailableError("", undefined);
 		error.message = message;

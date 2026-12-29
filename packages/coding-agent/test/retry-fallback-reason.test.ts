@@ -36,7 +36,7 @@ describe("describeFallbackReason", () => {
 
 	it("truncates a long error so the notice stays one line", () => {
 		const reason = describeFallbackReason("x".repeat(500));
-		expect(reason).toHaveLength(160);
+		expect(reason).toHaveLength(240);
 		expect(reason?.endsWith("…")).toBe(true);
 	});
 

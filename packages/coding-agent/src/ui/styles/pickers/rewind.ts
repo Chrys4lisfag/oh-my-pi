@@ -15,7 +15,7 @@ import { canonicalKeyId } from "../../../config/keybindings/key-id";
 import { expandKeyLabel, keyLabel } from "../../keys/hints";
 import { bindingGlyph, selectNavGlyphs, termOf } from "../panels/common";
 import { laneWindow } from "../../../modes/view-model/overlays/session-families";
-import { caretField } from "./common";
+import { filterFooter } from "./common";
 import { type Lane, type LaneItem, laneRows, transcriptScreen } from "./transcript-view";
 
 /** One branch of a fork, drawn as a column. */
@@ -110,9 +110,7 @@ function paintRewind(node: UiNode, cx: PaintContext): Block {
 		? `${steps}  ${rewind}  ${cancel} show all`
 		: `${steps}  ${keyLabel(theme, "f")} filter  ${rewind}${earlier}  ${expandKeyLabel(theme)} expand  ${cancel} cancel`;
 	const status = `${counter}  ${theme.style("dim", hints)}`;
-	const footer = term.filter
-		? `${caretField(theme, ` ${theme.style("accent", "filter:")} `, term.filter.text, term.filter.cursor, width)}  ${status}`
-		: ` ${status}`;
+	const footer = filterFooter(theme, term.filter, status, width);
 
 	let body: Lane;
 	if (term.empty !== undefined) body = { rows: [theme.style("muted", `  ${term.empty}`)] };

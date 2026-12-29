@@ -184,11 +184,15 @@ export class SessionProviderPolicy {
 	guardApiKey(provider: string, key: ApiKey | undefined): ApiKey | undefined {
 		this.assertAllowed(provider);
 		if (typeof key !== "function") return key;
-		return async context => {
+		return context => {
 			this.assertAllowed(provider);
-			const result = await key(context);
-			this.assertAllowed(provider);
-			return result;
+			const result = key(context);
+			// A seeded resolver answers synchronously; keep that, and recheck the policy after any wait.
+			if (!(result instanceof Promise)) return result;
+			return result.then(resolved => {
+				this.assertAllowed(provider);
+				return resolved;
+			});
 		};
 	}
 
